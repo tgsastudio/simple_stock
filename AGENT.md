@@ -115,7 +115,14 @@ cargo test -- --nocapture
 4. **等待 GitHub Actions 完成並更新 Release Notes**：
    - `.github/workflows/release.yml` 會以 Windows MSVC 自動編譯、打包安裝檔、產生 `SHA256SUMS.txt` 並建立 GitHub Release。
    - **資產規範**：僅提供 Windows 安裝檔（`StockTW-Setup-x64-vX.Y.Z.exe`）與 `SHA256SUMS.txt`，**不提供** Portable 免安裝版本。
-   - 監控 CI 完成（`gh run watch <run_id> --exit-status`）後，使用 `gh release edit vX.Y.Z` 撰寫簡潔清楚的繁體中文 Release Notes，並確認資產清單完整。
+   - 監控 CI 完成（`gh run watch <run_id> --exit-status`）後，**必須**撰寫繁體中文 Release Notes 並寫入該 Release，確認資產清單完整後才算發布完成。**不可只保留自動產生的 `Full Changelog` 連結。**
+    - **撰寫方式**：依本次實際變更內容（`git log vPREV..vX.Y.Z`、`git diff`）整理，寫入暫存檔後執行 `gh release edit vX.Y.Z --notes-file <notes.md>`。
+    - **內容格式**（精簡、面向使用者，無異動的區段可省略）：
+      - `## 🛠 vX.Y.Z 更新內容` 標題
+      - `### 新增`、`### 修正`、`### 改善`：條列使用者可感知的變化，說明「修了什麼、影響什麼情境」，不貼程式碼細節
+      - `### 內部`：測試、重構等非使用者可見的異動（選填）
+      - 結尾保留 `**Full Changelog**: https://github.com/tgsastudio/simple_stock/compare/vPREV...vX.Y.Z`
+    - 寫入後以 `gh release view vX.Y.Z --json body,assets` 確認內容與資產皆正確。
 
 ---
 
