@@ -43,6 +43,19 @@ pub enum WorkerEvent {
     Error(String),
 }
 
+/// 最大退避後的輪詢間隔上限（秒），確保網路恢復後最慢兩分鐘內就會重試
+const MAX_BACKOFF_SECS: u64 = 120;
+
+/// 依連續失敗次數計算實際輪詢間隔：base × 2^n（n 最多 3），且不超過 `MAX_BACKOFF_SECS`
+/// （基礎間隔本身若已更長則維持基礎間隔）。
+fn effective_interval(base_secs: u64, consecutive_errors: u32) -> Duration {
+    let backoff = 1u64 << consecutive_errors.min(3);
+    let secs = base_secs
+        .saturating_mul(backoff)
+        .min(MAX_BACKOFF_SECS.max(base_secs));
+    Duration::from_secs(secs)
+}
+
 pub struct QuoteWorker {
     pub tx: Sender<WorkerCommand>,
     pub rx: Receiver<WorkerEvent>,
@@ -83,9 +96,7 @@ impl QuoteWorker {
                 } else if minimized && config.pause_when_minimized {
                     false
                 } else if let Some(base_secs) = interval_secs {
-                    let backoff = (1u64 << consecutive_errors.min(3)).min(8);
-                    let effective_secs = base_secs.saturating_mul(backoff);
-                    last_fetch.elapsed() >= Duration::from_secs(effective_secs)
+                    last_fetch.elapsed() >= effective_interval(base_secs, consecutive_errors)
                 } else {
                     false
                 };
@@ -192,11 +203,17 @@ impl QuoteWorker {
                                 us: us_period,
                             });
                         }
-                        if !merged.is_empty() {
+                        if errors.is_empty() {
                             consecutive_errors = 0;
-                            let _ = evt_tx.send(WorkerEvent::QuotesUpdated(merged));
-                        } else if !errors.is_empty() {
+                        } else if merged.is_empty() {
+                            // 全部失敗：指數退避
                             consecutive_errors = consecutive_errors.saturating_add(1);
+                        } else {
+                            // 部分失敗：最多退避 1 級，避免壞掉的單一標的拖慢其他正常標的
+                            consecutive_errors = 1;
+                        }
+                        if !merged.is_empty() {
+                            let _ = evt_tx.send(WorkerEvent::QuotesUpdated(merged));
                         }
 
                         if !errors.is_empty() {
@@ -214,9 +231,7 @@ impl QuoteWorker {
                 let wait = if minimized && config.pause_when_minimized {
                     Duration::from_secs(5)
                 } else if let Some(base_secs) = interval_secs {
-                    let backoff = (1u64 << consecutive_errors.min(3)).min(8);
-                    let target = Duration::from_secs(base_secs.saturating_mul(backoff));
-                    target
+                    effective_interval(base_secs, consecutive_errors)
                         .checked_sub(last_fetch.elapsed())
                         .unwrap_or(Duration::from_millis(200))
                         .min(Duration::from_secs(2))
@@ -227,9 +242,17 @@ impl QuoteWorker {
                 match cmd_rx.recv_timeout(wait) {
                     Ok(WorkerCommand::UpdateConfig(new_cfg)) => {
                         let list_changed = new_cfg.watchlist != config.watchlist;
+                        let schedule_changed = new_cfg.refresh_mode != config.refresh_mode
+                            || new_cfg.smart_market_hours != config.smart_market_hours
+                            || new_cfg.include_us_extended != config.include_us_extended;
                         config = new_cfg;
                         if list_changed {
                             initial_fetch_done = false;
+                            consecutive_errors = 0;
+                        } else if schedule_changed {
+                            // 刷新設定變更後立即輪詢一次並重設退避，不必等待舊的間隔
+                            last_fetch = Instant::now() - Duration::from_secs(3600);
+                            consecutive_errors = 0;
                         }
                     }
                     Ok(WorkerCommand::ForceRefresh) => {
@@ -249,5 +272,22 @@ impl QuoteWorker {
             tx: cmd_tx,
             rx: evt_rx,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_is_capped_and_monotonic() {
+        assert_eq!(effective_interval(5, 0), Duration::from_secs(5));
+        assert_eq!(effective_interval(5, 1), Duration::from_secs(10));
+        assert_eq!(effective_interval(5, 3), Duration::from_secs(40));
+        assert_eq!(effective_interval(5, 99), Duration::from_secs(40));
+        // 60s 模式最慢 120 秒而非 480 秒
+        assert_eq!(effective_interval(60, 1), Duration::from_secs(120));
+        assert_eq!(effective_interval(60, 3), Duration::from_secs(120));
+        assert_eq!(effective_interval(30, 3), Duration::from_secs(120));
     }
 }

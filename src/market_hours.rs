@@ -57,7 +57,8 @@ impl TradingPeriod {
     }
 }
 
-/// Check if a UTC date is within US Eastern Daylight Time (2nd Sunday in March to 1st Sunday in November).
+/// Check if a UTC instant is within US Eastern Daylight Time
+/// (2nd Sunday in March 02:00 EST = 07:00 UTC, to 1st Sunday in November 02:00 EDT = 06:00 UTC).
 fn is_us_dst(utc: chrono::DateTime<Utc>) -> bool {
     let month = utc.month();
     if month < 3 || month > 11 {
@@ -68,22 +69,26 @@ fn is_us_dst(utc: chrono::DateTime<Utc>) -> bool {
     }
     let day = utc.day();
     let weekday_from_sun = utc.weekday().num_days_from_sunday();
+    // 本週日的日期（可能 <= 0，代表仍在上個月）
+    let prev_sunday = day as i32 - weekday_from_sun as i32;
     if month == 3 {
-        let prev_sunday = day as i32 - weekday_from_sun as i32;
-        if prev_sunday > 8 {
+        // 3 月第 2 個週日 = 本週日落在 8..=14
+        if prev_sunday > 14 {
             return true;
         }
-        if prev_sunday == 8 {
-            return utc.hour() >= 7;
+        if prev_sunday >= 8 {
+            // 切換當天（週日）07:00 UTC 前仍為 EST；週一之後必為 EDT
+            return weekday_from_sun > 0 || utc.hour() >= 7;
         }
         false
     } else {
-        let prev_sunday = day as i32 - weekday_from_sun as i32;
+        // 11 月第 1 個週日 = 本週日落在 1..=7
         if prev_sunday < 1 {
             return true;
         }
-        if prev_sunday == 1 && weekday_from_sun == 0 {
-            return utc.hour() < 6;
+        if prev_sunday <= 7 {
+            // 切換當天（週日）06:00 UTC 前仍為 EDT；週一之後必為 EST
+            return weekday_from_sun == 0 && utc.hour() < 6;
         }
         false
     }
@@ -125,5 +130,68 @@ pub fn current_market_status(include_us_extended: bool) -> MarketStatus {
         tw_open,
         us_open,
         us_phase,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn utc(y: i32, m: u32, d: u32, h: u32, mi: u32) -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, d, h, mi, 0).unwrap()
+    }
+
+    #[test]
+    fn dst_spring_forward_boundary() {
+        // 2025-03-09 (Sun) 07:00 UTC -> EDT
+        assert!(!is_us_dst(utc(2025, 3, 9, 6, 59)));
+        assert!(is_us_dst(utc(2025, 3, 9, 7, 0)));
+        // Monday right after the switch must be EDT
+        assert!(is_us_dst(utc(2025, 3, 10, 0, 0)));
+        // Week before is still EST
+        assert!(!is_us_dst(utc(2025, 3, 2, 12, 0)));
+        assert!(!is_us_dst(utc(2025, 3, 8, 23, 0)));
+        // 2026-03-08 is the 2nd Sunday
+        assert!(!is_us_dst(utc(2026, 3, 8, 6, 59)));
+        assert!(is_us_dst(utc(2026, 3, 8, 7, 0)));
+        assert!(is_us_dst(utc(2026, 3, 31, 0, 0)));
+    }
+
+    #[test]
+    fn dst_fall_back_boundary() {
+        // 2025-11-02 (Sun) 06:00 UTC -> EST
+        assert!(is_us_dst(utc(2025, 11, 2, 5, 59)));
+        assert!(!is_us_dst(utc(2025, 11, 2, 6, 0)));
+        assert!(!is_us_dst(utc(2025, 11, 3, 0, 0)));
+        // 2026-11-01 is the 1st Sunday (first day of month)
+        assert!(is_us_dst(utc(2026, 11, 1, 5, 59)));
+        assert!(!is_us_dst(utc(2026, 11, 1, 6, 0)));
+        // Before the switch it is still EDT
+        assert!(is_us_dst(utc(2025, 11, 1, 12, 0)));
+        assert!(is_us_dst(utc(2025, 10, 31, 12, 0)));
+        // Mid-Nov, Dec, Jan/Feb are EST
+        assert!(!is_us_dst(utc(2025, 11, 20, 12, 0)));
+        assert!(!is_us_dst(utc(2025, 12, 25, 12, 0)));
+        assert!(!is_us_dst(utc(2026, 2, 1, 12, 0)));
+    }
+
+    #[test]
+    fn trading_period_boundaries() {
+        let tp = TradingPeriod {
+            pre_start: 100,
+            pre_end: 200,
+            reg_start: 200,
+            reg_end: 300,
+            post_start: 300,
+            post_end: 400,
+        };
+        assert!(tp.is_tw_open(250));
+        assert!(!tp.is_tw_open(150));
+        assert_eq!(tp.us_phase(150, true), UsPhase::Extended);
+        assert_eq!(tp.us_phase(150, false), UsPhase::Closed);
+        assert_eq!(tp.us_phase(250, false), UsPhase::Regular);
+        assert_eq!(tp.us_phase(500, true), UsPhase::Closed);
+        assert!(!TradingPeriod::default().is_tw_open(0));
     }
 }
