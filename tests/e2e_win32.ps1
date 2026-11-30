@@ -99,7 +99,7 @@ function GetTopBarCoords([IntPtr]$main) {
     }
 }
 
-$exe = "D:\dev\stock widget\target\release\simple_stock.exe"
+$exe = Join-Path $PSScriptRoot "..\target\release\simple_stock.exe"
 $cfgPath = "$env:APPDATA\tgsastudio\simple_stock\config\config.dat"
 $backupPath = "$env:TEMP\stock_tw_config_e2e_backup.dat"
 $hadBackup = $false
