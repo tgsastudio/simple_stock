@@ -14,7 +14,6 @@ pub enum UsPhase {
 pub struct MarketStatus {
     pub tw_open: bool,
     pub us_open: bool,
-    pub us_phase: UsPhase,
 }
 
 /// 由 Yahoo Finance `meta.currentTradingPeriod` 解析出的實際交易時段（Unix 秒）
@@ -118,19 +117,9 @@ pub fn current_market_status(include_us_extended: bool) -> MarketStatus {
     let us_regular = us_weekday && (9 * 60 + 30..=16 * 60 + 5).contains(&us_mins);
     let us_extended = us_weekday && (4 * 60..=20 * 60).contains(&us_mins);
 
-    let (us_open, us_phase) = if us_regular {
-        (true, UsPhase::Regular)
-    } else if include_us_extended && us_extended {
-        (true, UsPhase::Extended)
-    } else {
-        (false, UsPhase::Closed)
-    };
+    let us_open = us_regular || (include_us_extended && us_extended);
 
-    MarketStatus {
-        tw_open,
-        us_open,
-        us_phase,
-    }
+    MarketStatus { tw_open, us_open }
 }
 
 #[cfg(test)]
