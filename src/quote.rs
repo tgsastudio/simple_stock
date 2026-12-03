@@ -26,6 +26,7 @@ pub struct QuoteData {
     pub updated_at: String,
     pub source: &'static str,
     pub trading_period: Option<TradingPeriod>,
+    pub intraday_points: Vec<IntradayPoint>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +35,32 @@ pub struct SearchResult {
     pub name: String,
     pub market: Market,
     pub exchange: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IntradayPoint {
+    pub ts: i64,
+    pub price: f64,
+    pub volume: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct IntradayChartData {
+    pub symbol: String,
+    pub display_name: String,
+    pub market: Market,
+    pub price: f64,
+    pub prev_close: f64,
+    pub change: f64,
+    pub change_percent: f64,
+    pub open: Option<f64>,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
+    pub volume: Option<u64>,
+    pub trading_period: Option<TradingPeriod>,
+    pub points: Vec<IntradayPoint>,
+    pub updated_at: String,
+    pub source: &'static str,
 }
 
 pub fn build_agent() -> ureq::Agent {
@@ -193,6 +220,7 @@ pub fn fetch_tw_batch(
                             updated_at: updated_at.clone(),
                             source: "TWSE",
                             trading_period: None,
+                            intraday_points: Vec::new(),
                         },
                     );
                 }
@@ -311,6 +339,7 @@ fn fetch_cnyes_tw_batch(
                     updated_at: updated_at.clone(),
                     source: "Cnyes",
                     trading_period: None,
+                    intraday_points: Vec::new(),
                 },
             );
         }
@@ -319,15 +348,13 @@ fn fetch_cnyes_tw_batch(
     Ok(result)
 }
 
-/// Fetch a single symbol from Yahoo Finance v8 chart API (no login / no crumb required).
-/// When `include_extended` is true, requests pre/post-market bars and uses the latest
-/// extended-hours close if its timestamp is newer than `regularMarketTime`.
-pub fn fetch_yahoo_single(
+/// Fetch raw Yahoo Finance v8 chart JSON and parse `QuoteData`.
+fn fetch_yahoo_raw_and_quote(
     agent: &ureq::Agent,
     yahoo_symbol: &str,
     item: &StockItem,
     include_extended: bool,
-) -> Result<QuoteData, String> {
+) -> Result<(QuoteData, Value), String> {
     let encoded = yahoo_symbol.replace('^', "%5E");
     let ext_param = if include_extended {
         "&includePrePost=true"
@@ -410,8 +437,9 @@ pub fn fetch_yahoo_single(
         .and_then(|v| v.as_u64());
 
     let trading_period = parse_trading_period(meta);
+    let intraday_points = parse_intraday_points(&body, trading_period, include_extended);
 
-    Ok(QuoteData {
+    let quote = QuoteData {
         symbol: item.symbol.to_uppercase(),
         display_name,
         market: item.market,
@@ -426,6 +454,101 @@ pub fn fetch_yahoo_single(
         updated_at: now_hms(),
         source: "Yahoo",
         trading_period,
+        intraday_points,
+    };
+    Ok((quote, body))
+}
+
+/// Fetch a single symbol from Yahoo Finance v8 chart API (no login / no crumb required).
+/// When `include_extended` is true, requests pre/post-market bars and uses the latest
+/// extended-hours close if its timestamp is newer than `regularMarketTime`.
+pub fn fetch_yahoo_single(
+    agent: &ureq::Agent,
+    yahoo_symbol: &str,
+    item: &StockItem,
+    include_extended: bool,
+) -> Result<QuoteData, String> {
+    fetch_yahoo_raw_and_quote(agent, yahoo_symbol, item, include_extended).map(|(q, _)| q)
+}
+
+/// Parse 1-minute intraday points `(timestamp, close, volume)` from Yahoo v8 chart JSON.
+fn parse_intraday_points(body: &Value, reg_period: Option<TradingPeriod>, include_extended: bool) -> Vec<IntradayPoint> {
+    let Some(timestamps) = body.pointer("/chart/result/0/timestamp").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let Some(closes) = body
+        .pointer("/chart/result/0/indicators/quote/0/close")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let volumes = body
+        .pointer("/chart/result/0/indicators/quote/0/volume")
+        .and_then(|v| v.as_array());
+
+    let n = timestamps.len().min(closes.len());
+    let mut points = Vec::with_capacity(n);
+    for i in 0..n {
+        let ts = match timestamps[i].as_i64() {
+            Some(t) if t > 0 => t,
+            _ => continue,
+        };
+        if !include_extended {
+            if let Some(tp) = reg_period {
+                if tp.reg_start > 0 && tp.reg_end > 0 && (ts < tp.reg_start || ts > tp.reg_end) {
+                    continue;
+                }
+            }
+        }
+        let price = match closes[i].as_f64().filter(|&p| p > 0.0) {
+            Some(p) => p,
+            None => continue,
+        };
+        let vol = volumes
+            .and_then(|vs| vs.get(i))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        points.push(IntradayPoint { ts, price, volume: vol });
+    }
+    points
+}
+
+/// Fetch intraday 1-minute chart data for a TW or US stock via Yahoo Finance v8 chart API.
+pub fn fetch_intraday_chart(
+    agent: &ureq::Agent,
+    item: &StockItem,
+    include_us_extended: bool,
+) -> Result<IntradayChartData, String> {
+    let code = sanitize_symbol(&item.symbol);
+    if code.is_empty() {
+        return Err("無效的股票代碼".to_string());
+    }
+    let (quote, _body) = match item.market {
+        Market::Tw => {
+            match fetch_yahoo_raw_and_quote(agent, &format!("{code}.TW"), item, false) {
+                Ok(res) => res,
+                Err(_) => fetch_yahoo_raw_and_quote(agent, &format!("{code}.TWO"), item, false)?,
+            }
+        }
+        Market::Us => fetch_yahoo_raw_and_quote(agent, &code, item, include_us_extended)?,
+    };
+
+    Ok(IntradayChartData {
+        symbol: quote.symbol,
+        display_name: quote.display_name,
+        market: quote.market,
+        price: quote.price,
+        prev_close: quote.prev_close,
+        change: quote.change,
+        change_percent: quote.change_percent,
+        open: quote.open,
+        high: quote.high,
+        low: quote.low,
+        volume: quote.volume,
+        trading_period: quote.trading_period,
+        points: quote.intraday_points,
+        updated_at: quote.updated_at,
+        source: quote.source,
     })
 }
 

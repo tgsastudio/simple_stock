@@ -93,6 +93,12 @@ fn is_us_dst(utc: chrono::DateTime<Utc>) -> bool {
     }
 }
 
+/// 回傳指定 UTC 時間對應的美東時區位移（自動判斷夏令/冬令時間）
+pub fn us_eastern_offset(utc: chrono::DateTime<Utc>) -> FixedOffset {
+    let secs = if is_us_dst(utc) { -4 * 3600 } else { -5 * 3600 };
+    FixedOffset::east_opt(secs).unwrap()
+}
+
 pub fn current_market_status(include_us_extended: bool) -> MarketStatus {
     let now_utc = Utc::now();
 
@@ -104,12 +110,7 @@ pub fn current_market_status(include_us_extended: bool) -> MarketStatus {
     let tw_open = tw_weekday && (8 * 60 + 55..=13 * 60 + 35).contains(&tw_mins);
 
     // US Eastern: UTC-4 (DST) or UTC-5 (EST)
-    let us_offset_secs = if is_us_dst(now_utc) {
-        -4 * 3600
-    } else {
-        -5 * 3600
-    };
-    let us_offset = FixedOffset::east_opt(us_offset_secs).unwrap();
+    let us_offset = us_eastern_offset(now_utc);
     let us_now = now_utc.with_timezone(&us_offset);
     let us_weekday = !matches!(us_now.weekday(), Weekday::Sat | Weekday::Sun);
     let us_mins = us_now.hour() * 60 + us_now.minute();

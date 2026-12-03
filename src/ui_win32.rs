@@ -5,13 +5,14 @@
 //! - 完整支援懸停回饋、手型游標、細緻捲軸、三種視窗模式、拖曳排序、持股收益與螢幕邊界保護
 
 use crate::config::{AppConfig, Market, MarketFilter, ViewMode, WindowRect};
+use crate::detail_window::{WM_APP_DETAIL_POS_SAVED, open_stock_detail_window};
 use crate::dialogs::{
     open_add_stock_dialog, open_edit_position_dialog, open_settings_dialog,
     open_update_prompt_dialog,
 };
 use crate::i18n::{Lang, resolve_lang};
 use crate::market_hours::{TradingPeriod, UsPhase};
-use crate::quote::{QuoteData, sanitize_symbol};
+use crate::quote::QuoteData;
 use crate::updater::{UpdateCheckResult, check_for_updates, should_auto_check_update};
 use crate::win32_util::{
     apply_dark_title_bar, font_bold, font_regular, font_semibold, format_number, format_shares,
@@ -1405,9 +1406,6 @@ impl AppState {
                             if let (Some(h), Some(l)) = (q.high, q.low) {
                                 ohl.push(format!("{}{h:.2}/{l:.2}", lang.high_low()));
                             }
-                            if let Some(v) = q.volume {
-                                ohl.push(format!("{}{v}", lang.volume()));
-                            }
                             if !ohl.is_empty() {
                                 lines.push(ohl.join("  "));
                             }
@@ -1643,6 +1641,19 @@ unsafe extern "system" fn main_wndproc(
             }
             0
         }
+        WM_APP_DETAIL_POS_SAVED => {
+            if lparam != 0 {
+                let payload = unsafe { Box::from_raw(lparam as *mut (f64, f64)) };
+                let (shares, avg_cost) = *payload;
+                if let Some(target) = st.config.watchlist.get_mut(wparam) {
+                    target.shares = shares;
+                    target.avg_cost = avg_cost;
+                    st.save_and_sync();
+                    st.repaint();
+                }
+            }
+            0
+        }
         WM_SETCURSOR => {
             if (lparam & 0xFFFF) == 1 /* HTCLIENT */ {
                 if let Some(t) = st.hover_target {
@@ -1844,17 +1855,9 @@ unsafe extern "system" fn main_wndproc(
                     st.open_edit_position(idx);
                 }
                 Some(HitTarget::OpenQuote(idx)) => {
-                    if let Some(item) = st.config.watchlist.get(idx) {
-                        let sym = sanitize_symbol(&item.symbol);
-                        if !sym.is_empty() {
-                            let url = match item.market {
-                                Market::Tw => format!("https://www.cnyes.com/twstock/{sym}"),
-                                Market::Us => {
-                                    format!("https://invest.cnyes.com/usstock/detail/{sym}")
-                                }
-                            };
-                            open_url_in_browser(&url);
-                        }
+                    if let Some(item) = st.config.watchlist.get(idx).cloned() {
+                        let initial_quote = st.quotes.get(&item.key()).cloned();
+                        open_stock_detail_window(hwnd, idx, item, initial_quote, st.config.clone());
                     }
                 }
                 Some(HitTarget::DragHandle(idx)) => {

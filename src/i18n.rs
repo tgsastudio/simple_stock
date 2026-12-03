@@ -886,4 +886,330 @@ impl Lang {
             ),
         }
     }
+
+    pub fn detail_window_title(self, sym: &str, name: &str) -> String {
+        match self {
+            Lang::ZhTw => format!("{sym} {name} — 個股詳情與當日走勢"),
+            Lang::ZhCn => format!("{sym} {name} — 个股详情与当日走势"),
+            Lang::En => format!("{sym} {name} — Stock Detail & Intraday"),
+            Lang::Ja => format!("{sym} {name} — 銘柄詳細・日中足"),
+            Lang::Ko => format!("{sym} {name} — 종목 상세 및 장중 차트"),
+            Lang::Es => format!("{sym} {name} — Detalle e Intradía"),
+        }
+    }
+
+    pub fn market_open_badge(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "開市中",
+            Lang::ZhCn => "开市中",
+            Lang::En => "Market Open",
+            Lang::Ja => "取引中",
+            Lang::Ko => "장중",
+            Lang::Es => "Abierto",
+        }
+    }
+
+    pub fn market_closed_badge(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "已休市",
+            Lang::ZhCn => "已休市",
+            Lang::En => "Closed",
+            Lang::Ja => "休場",
+            Lang::Ko => "장마감",
+            Lang::Es => "Cerrado",
+        }
+    }
+
+    pub fn market_extended_badge(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "盤前/盤後",
+            Lang::ZhCn => "盘前/盘后",
+            Lang::En => "Pre/Post",
+            Lang::Ja => "時間外",
+            Lang::Ko => "시간외",
+            Lang::Es => "Extendido",
+        }
+    }
+
+    pub fn btn_web_link(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "網頁 ↗",
+            Lang::ZhCn => "网页 ↗",
+            Lang::En => "Web ↗",
+            Lang::Ja => "Web ↗",
+            Lang::Ko => "웹 ↗",
+            Lang::Es => "Web ↗",
+        }
+    }
+
+    pub fn btn_refresh_icon(self) -> &'static str {
+        match self {
+            Lang::ZhTw | Lang::ZhCn => "刷",
+            Lang::En => "↻",
+            Lang::Ja => "更",
+            Lang::Ko => "새",
+            Lang::Es => "↻",
+        }
+    }
+
+    pub fn chart_loading(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "正在載入當日走勢...",
+            Lang::ZhCn => "正在加载当日走势...",
+            Lang::En => "Loading intraday chart...",
+            Lang::Ja => "日中チャート読込中...",
+            Lang::Ko => "장중 차트 불러오는 중...",
+            Lang::Es => "Cargando gráfico intradía...",
+        }
+    }
+
+    pub fn chart_no_data(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "暫無當日分時資料",
+            Lang::ZhCn => "暂无当日分时数据",
+            Lang::En => "No intraday data available",
+            Lang::Ja => "日中データがありません",
+            Lang::Ko => "장중 데이터가 없습니다",
+            Lang::Es => "Sin datos intradía",
+        }
+    }
+
+    pub fn chart_prev_close(self) -> &'static str {
+        match self {
+            Lang::ZhTw | Lang::ZhCn => "昨收",
+            Lang::En => "Prev",
+            Lang::Ja => "前日",
+            Lang::Ko => "전일",
+            Lang::Es => "Ant.",
+        }
+    }
+
+    pub fn chart_volume(self) -> &'static str {
+        match self {
+            Lang::ZhTw | Lang::ZhCn => "成交量",
+            Lang::En => "Vol",
+            Lang::Ja => "出来高",
+            Lang::Ko => "거래량",
+            Lang::Es => "Vol.",
+        }
+    }
+
+    pub fn crosshair_price(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "現價",
+            Lang::ZhCn => "现价",
+            Lang::En => "Price",
+            Lang::Ja => "現在値",
+            Lang::Ko => "현재가",
+            Lang::Es => "Precio",
+        }
+    }
+
+    pub fn crosshair_change(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "漲跌",
+            Lang::ZhCn => "涨跌",
+            Lang::En => "Chg",
+            Lang::Ja => "前日比",
+            Lang::Ko => "등락",
+            Lang::Es => "Var",
+        }
+    }
+
+    pub fn crosshair_vol(self) -> &'static str {
+        match self {
+            Lang::ZhTw | Lang::ZhCn => "量",
+            Lang::En => "Vol",
+            Lang::Ja => "出来高",
+            Lang::Ko => "량",
+            Lang::Es => "Vol",
+        }
+    }
+
+    pub fn detail_market_card(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "當日行情",
+            Lang::ZhCn => "当日行情",
+            Lang::En => "Day Summary",
+            Lang::Ja => "本日相場",
+            Lang::Ko => "당일 시세",
+            Lang::Es => "Resumen del día",
+        }
+    }
+
+    pub fn detail_position_card(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "持股與損益",
+            Lang::ZhCn => "持股与损益",
+            Lang::En => "Position & P&L",
+            Lang::Ja => "保有・損益",
+            Lang::Ko => "보유 및 손익",
+            Lang::Es => "Posición y P&L",
+        }
+    }
+
+    pub fn lbl_open_price(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "開盤價",
+            Lang::ZhCn => "开盘价",
+            Lang::En => "Open",
+            Lang::Ja => "始値",
+            Lang::Ko => "시가",
+            Lang::Es => "Apertura",
+        }
+    }
+
+    pub fn lbl_prev_close_price(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "昨收價",
+            Lang::ZhCn => "昨收价",
+            Lang::En => "Prev Close",
+            Lang::Ja => "前日終値",
+            Lang::Ko => "전일 종가",
+            Lang::Es => "Cierre ant.",
+        }
+    }
+
+    pub fn lbl_high_price(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "最高價",
+            Lang::ZhCn => "最高价",
+            Lang::En => "High",
+            Lang::Ja => "高値",
+            Lang::Ko => "고가",
+            Lang::Es => "Máximo",
+        }
+    }
+
+    pub fn lbl_low_price(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "最低價",
+            Lang::ZhCn => "最低价",
+            Lang::En => "Low",
+            Lang::Ja => "安値",
+            Lang::Ko => "저가",
+            Lang::Es => "Mínimo",
+        }
+    }
+
+    pub fn lbl_amplitude(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "當日振幅",
+            Lang::ZhCn => "当日振幅",
+            Lang::En => "Range",
+            Lang::Ja => "値幅率",
+            Lang::Ko => "변동폭",
+            Lang::Es => "Amplitud",
+        }
+    }
+
+    pub fn lbl_shares(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "持有股數",
+            Lang::ZhCn => "持有股数",
+            Lang::En => "Shares",
+            Lang::Ja => "保有株数",
+            Lang::Ko => "보유 수량",
+            Lang::Es => "Acciones",
+        }
+    }
+
+    pub fn lbl_avg_cost(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "平均成本",
+            Lang::ZhCn => "平均成本",
+            Lang::En => "Avg Cost",
+            Lang::Ja => "取得単価",
+            Lang::Ko => "평균 단가",
+            Lang::Es => "Costo prom.",
+        }
+    }
+
+    pub fn lbl_total_cost(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "總投入成本",
+            Lang::ZhCn => "总投入成本",
+            Lang::En => "Cost Basis",
+            Lang::Ja => "取得総額",
+            Lang::Ko => "총 매수금",
+            Lang::Es => "Costo total",
+        }
+    }
+
+    pub fn lbl_market_value(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "目前市值",
+            Lang::ZhCn => "目前市值",
+            Lang::En => "Market Value",
+            Lang::Ja => "評価額",
+            Lang::Ko => "평가금액",
+            Lang::Es => "Valor actual",
+        }
+    }
+
+    pub fn lbl_unrealized_pnl(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "未實現損益",
+            Lang::ZhCn => "未实现损益",
+            Lang::En => "Unrealized P&L",
+            Lang::Ja => "評価損益",
+            Lang::Ko => "평가손익",
+            Lang::Es => "Ganancia/Pérd.",
+        }
+    }
+
+    pub fn lbl_return_pct(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "報酬率",
+            Lang::ZhCn => "报酬率",
+            Lang::En => "Return %",
+            Lang::Ja => "騰落率",
+            Lang::Ko => "수익률",
+            Lang::Es => "Rendimiento",
+        }
+    }
+
+    pub fn btn_edit_position(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "編輯持股",
+            Lang::ZhCn => "编辑持股",
+            Lang::En => "Edit Pos",
+            Lang::Ja => "保有編集",
+            Lang::Ko => "보유 편집",
+            Lang::Es => "Editar pos.",
+        }
+    }
+
+    pub fn no_position_hint(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "尚未設定持股成本（點擊右上角「編輯持股」設定）",
+            Lang::ZhCn => "尚未设置持股成本（点击右上角「编辑持股」设置）",
+            Lang::En => "No position set (click \"Edit Pos\" to configure)",
+            Lang::Ja => "保有情報が未設定です（「保有編集」から設定）",
+            Lang::Ko => "보유 정보가 없습니다 (「보유 편집」에서 설정)",
+            Lang::Es => "Sin posición (pulsa \"Editar pos.\" para configurar)",
+        }
+    }
+
+    pub fn detail_footer_source(self, source: &str, updated: &str) -> String {
+        match self {
+            Lang::ZhTw => format!("資料來源：{source}（當日分時）  •  最後更新 {updated}"),
+            Lang::ZhCn => format!("数据来源：{source}（当日分时）  •  最后更新 {updated}"),
+            Lang::En => format!("Source: {source} (Intraday)  •  Updated {updated}"),
+            Lang::Ja => format!("データ元: {source}（日中足）  •  更新 {updated}"),
+            Lang::Ko => format!("출처: {source} (장중)  •  업데이트 {updated}"),
+            Lang::Es => format!("Fuente: {source} (Intradía)  •  Actualizado {updated}"),
+        }
+    }
+
+    pub fn esc_to_close(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "Esc 關閉視窗",
+            Lang::ZhCn => "Esc 关闭窗口",
+            Lang::En => "Esc to close",
+            Lang::Ja => "Esc で閉じる",
+            Lang::Ko => "Esc 닫기",
+            Lang::Es => "Esc para cerrar",
+        }
+    }
 }
