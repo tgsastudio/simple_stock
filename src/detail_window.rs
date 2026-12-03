@@ -10,7 +10,7 @@ use crate::market_hours::{UsPhase, current_market_status, us_eastern_offset};
 use crate::quote::{IntradayChartData, QuoteData, build_agent, fetch_intraday_chart, sanitize_symbol};
 use crate::win32_util::{
     apply_dark_title_bar, font_bold, font_regular, font_semibold, format_number, format_shares,
-    open_url_in_browser, rgb, to_wide, virtual_screen_bounds,
+    monitor_work_area, open_url_in_browser, rgb, to_wide,
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use std::ptr;
@@ -35,8 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetWindowLongPtrW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsIconic, IsWindow,
     KillTimer, LoadCursorW, LoadImageW, MINMAXINFO, PostMessageW, RegisterClassW, SIZE_MINIMIZED,
-    SW_RESTORE, SW_SHOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE,
     WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
@@ -1367,8 +1367,23 @@ unsafe extern "system" fn detail_wndproc(
             if new_dpi != st.fonts.dpi {
                 st.fonts.destroy();
                 st.fonts = DetailFonts::new(new_dpi);
-                st.repaint();
+                st.backbuf.destroy();
             }
+            if lparam != 0 {
+                let suggested = unsafe { *(lparam as *const RECT) };
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        ptr::null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            st.repaint();
             0
         }
         WM_PAINT => {
@@ -1614,17 +1629,18 @@ pub fn open_stock_detail_window(
 
         let owner_dpi = GetDpiForWindow(owner).max(96);
         let sc = |px: i32| ((px as f32) * (owner_dpi as f32) / 96.0).round() as i32;
-        let w = sc(700);
-        let h = sc(580);
-        let (vx, vy, vw, vh) = virtual_screen_bounds();
-        // 多視窗採階梯式錯開排列並限制於可視螢幕範圍內，避免完全重疊
+        let (wa_x, wa_y, wa_w, wa_h) = monitor_work_area(owner);
+        // 依所在螢幕可用工作區（扣除工作列）自動限制初始尺寸，避免低解析度螢幕被工作列遮蔽
+        let w = sc(700).min((wa_w - sc(24)).max(sc(480)));
+        let h = sc(580).min((wa_h - sc(24)).max(sc(380)));
+        // 多視窗採階梯式錯開排列並限制於所在螢幕工作區範圍內，避免完全重疊
         let cascade = ((open_count % MAX_OPEN_DETAIL_WINDOWS) as i32) * sc(28);
-        let base_x = vx + ((vw - w) / 2).max(0) - sc(40);
-        let base_y = vy + ((vh - h) / 2).max(0) - sc(40);
-        let max_x = (vx + vw - w).max(vx);
-        let max_y = (vy + vh - h).max(vy);
-        let x = (base_x + cascade).clamp(vx, max_x);
-        let y = (base_y + cascade).clamp(vy, max_y);
+        let base_x = wa_x + ((wa_w - w) / 2).max(0) - sc(40);
+        let base_y = wa_y + ((wa_h - h) / 2).max(0) - sc(40);
+        let max_x = (wa_x + wa_w - w).max(wa_x);
+        let max_y = (wa_y + wa_h - h).max(wa_y);
+        let x = (base_x + cascade).clamp(wa_x, max_x);
+        let y = (base_y + cascade).clamp(wa_y, max_y);
 
         let lang = resolve_lang(config.language);
         let disp_name = initial_quote

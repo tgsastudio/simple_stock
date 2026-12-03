@@ -18,7 +18,7 @@ use crate::quote::{FxQuoteData, QuoteData, format_fx_change, format_fx_rate};
 use crate::updater::{UpdateCheckResult, check_for_updates, should_auto_check_update};
 use crate::win32_util::{
     apply_dark_title_bar, font_bold, font_regular, font_semibold, format_number, format_shares,
-    open_url_in_browser, rgb, set_prevent_sleep, to_wide, virtual_screen_bounds,
+    monitor_work_area, open_url_in_browser, rgb, set_prevent_sleep, to_wide, virtual_screen_bounds,
 };
 use crate::worker::{QuoteWorker, WM_APP_WORKER_EVENT, WorkerCommand, WorkerEvent, WorkerStatus};
 use chrono::{Local, Utc};
@@ -49,7 +49,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IMAGE_ICON, LWA_ALPHA,
     LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostQuitMessage,
     RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -64,6 +64,7 @@ const WM_KILLFOCUS: u32 = 0x0008;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_DPICHANGED: u32 = 0x02E0;
 
 /// 計算指定市場（台股或美股）的總未實現損益與報酬率，完整防範 NaN / Inf / 0 價 / -0.0 等例外
 fn compute_market_total_pnl(
@@ -339,7 +340,10 @@ impl AppState {
                     (dw, dh, None)
                 };
 
-                let (ow, oh) = self.outer_size_for_client(lw, lh, style);
+                let (raw_ow, raw_oh) = self.outer_size_for_client(lw, lh, style);
+                let (_, _, wa_w, wa_h) = monitor_work_area(self.hwnd);
+                let ow = raw_ow.min((wa_w - 16).max(self.sc(230)));
+                let oh = raw_oh.min((wa_h - 16).max(self.sc(200)));
                 if let Some((px, py)) = pos {
                     SetWindowPos(
                         self.hwnd,
@@ -2204,6 +2208,30 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_CAPTURECHANGED => {
             st.end_drag();
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam & 0xFFFF) as u32).max(96);
+            if new_dpi != st.fonts.dpi {
+                st.fonts.destroy();
+                st.fonts = FontSet::new(new_dpi);
+            }
+            if lparam != 0 {
+                let suggested = unsafe { *(lparam as *const RECT) };
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        ptr::null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            st.update_floating_region();
+            st.repaint();
             0
         }
         WM_SIZE => {

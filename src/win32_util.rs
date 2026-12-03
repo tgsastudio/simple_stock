@@ -2,10 +2,11 @@
 //! 提供 UTF-16 字串轉換、GDI 色彩轉換、螢幕邊界查詢、Windows 11 深色標題列、瀏覽器開啟與千分位格式化。
 
 use std::ptr;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-    FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS,
+    FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HFONT, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SW_SHOWNORMAL};
@@ -30,6 +31,24 @@ pub fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
         let h = GetSystemMetrics(79).max(600); // SM_CYVIRTUALSCREEN
         (x, y, w, h)
     }
+}
+
+/// 查詢指定視窗所在螢幕的可用工作區 `(x, y, width, height)`（自動扣除 Windows 工作列）
+pub fn monitor_work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let r: RECT = mi.rcWork;
+                let w = (r.right - r.left).max(400);
+                let h = (r.bottom - r.top).max(300);
+                return (r.left, r.top, w, h);
+            }
+        }
+    }
+    virtual_screen_bounds()
 }
 
 /// 建立微軟正黑體 UI 字型（直接使用 Windows 內建 ClearType 字型引擎，零額外字型檔記憶體）

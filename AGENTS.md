@@ -56,7 +56,7 @@
    - 因 Agent 執行於非互動桌面，啟動的 GUI 不會出現在使用者畫面上；請先關閉執行中的 `simple_stock.exe`，再覆蓋本機安裝目錄：
    ```powershell
    taskkill /IM simple_stock.exe /F 2>$null
-   Copy-Item -Path "D:\dev\stock widget\target\release\simple_stock.exe" -Destination "$env:LOCALAPPDATA\Programs\Stock TW\simple_stock.exe" -Force
+   Copy-Item -Path "D:\dev\projects\stock widget\target\release\simple_stock.exe" -Destination "$env:LOCALAPPDATA\Programs\Stock TW\simple_stock.exe" -Force
    ```
 4. **回報使用者實測**
    - 以繁體中文簡潔說明本次異動內容與 E2E 驗證結果，請使用者雙擊桌面 **Stock TW** 圖示親自確認。
@@ -67,7 +67,7 @@
 
 ### A. 自動化全功能 Win32 E2E 測試（必跑）
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "D:\dev\stock widget\tests\e2e_win32.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "D:\dev\projects\stock widget\tests\e2e_win32.ps1"
 ```
 > 腳本會自動備份並在結束時完整還原使用者的 `config.dat`。
 
