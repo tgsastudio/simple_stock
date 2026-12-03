@@ -29,7 +29,7 @@
 - **個股詳情與當日走勢圖**：點擊個股開啟獨立詳情視窗，提供昨收基準上下分色折線圖、成交量、十字查價與開/休市狀態標記。
 - **標準 / 浮動雙模式**：支援桌面浮動小工具（25%–100% 透明度與置頂）、市場分頁、拖曳排序與多螢幕位置自動記憶。
 - **持股管理與即時損益**：支援線上搜尋加股，並依現價即時計算單檔與總投資組合（TWD / USD）未實現損益與報酬率。
-- **智慧省電與隱私安全**：台美股與外匯 24/5 開盤時段自動感知、休市與最小化自動暫停；設定與持股採 **Windows DPAPI** 本機加密儲存，支援 6 國語系與開機自動啟動。
+- **智慧省電與隱私安全**：台美股與外匯 24/5 開盤時段自動感知、休市與最小化自動暫停；設定與持股採 **Windows DPAPI** 本機加密儲存，支援 4 國語系（繁中 / 簡中 / 英文 / 日文，不符預設英文）與開機自動啟動。
 
 ## 建置與測試（開發者）
 ```powershell
@@ -53,7 +53,7 @@ ISCC.exe installer\simple_stock.iss
 1. 點擊提示視窗中的 **「其他資訊（More info）」** → **「仍要執行（Run anyway）」** 即可正常安裝。
 2. 每次 GitHub Release 皆由 GitHub Actions 公開原始碼自動編譯打包，並隨附 `SHA256SUMS.txt`，您可在 PowerShell 中驗證下載檔案完整性：
    ```powershell
-   Get-FileHash .\StockTW-Setup-x64-v1.4.2.exe -Algorithm SHA256
+   Get-FileHash .\StockTW-Setup-x64-v1.4.3.exe -Algorithm SHA256
    ```
 
 ## Privacy Notice & License

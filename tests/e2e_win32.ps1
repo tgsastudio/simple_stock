@@ -219,7 +219,11 @@ try {
         throw "FAIL: Non-active tab controls should be hidden on General tab!"
     }
 
-    # 勾選 Windows 自動啟動並切換語系為英文
+    # 驗證語系下拉選單僅含 5 項（Auto / 繁中 / 簡中 / En / 日文），勾選 Windows 自動啟動並切換語系為英文
+    $langCount = [int][E2EFull.U32]::SendMessageW($hLang, 0x0146, [IntPtr]::Zero, [IntPtr]::Zero) # CB_GETCOUNT
+    if ($langCount -ne 5) {
+        throw "FAIL: Expected 5 language options (Auto + 4 languages), got $langCount"
+    }
     [void][E2EFull.U32]::SendMessageW($hAuto, 0x00F1, [IntPtr]1, [IntPtr]::Zero) # BM_SETCHECK = BST_CHECKED
     [void][E2EFull.U32]::SendMessageW($hLang, 0x014E, [IntPtr]3, [IntPtr]::Zero) # CB_SETCURSEL = English
 

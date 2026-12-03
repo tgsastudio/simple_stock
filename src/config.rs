@@ -194,16 +194,15 @@ pub struct WindowRect {
     pub height: f32,
 }
 
-/// 介面語言設定（支援跟隨作業系統與六種語系）
+/// 介面語言設定（支援跟隨作業系統與四種語系；舊設定 Ko/Es 自動向下相容回退至英文）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LanguageSetting {
     Auto,
     ZhTw,
     ZhCn,
+    #[serde(alias = "Ko", alias = "Es")]
     En,
     Ja,
-    Ko,
-    Es,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1298,8 +1298,6 @@ unsafe extern "system" fn settings_wndproc(
                     2 => LanguageSetting::ZhCn,
                     3 => LanguageSetting::En,
                     4 => LanguageSetting::Ja,
-                    5 => LanguageSetting::Ko,
-                    6 => LanguageSetting::Es,
                     _ => LanguageSetting::Auto,
                 };
 
@@ -1480,8 +1478,6 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         LanguageSetting::ZhCn,
         LanguageSetting::En,
         LanguageSetting::Ja,
-        LanguageSetting::Ko,
-        LanguageSetting::Es,
     ] {
         let w = to_wide(lang.lang_setting_label(ls));
         unsafe {
@@ -1494,8 +1490,6 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         LanguageSetting::ZhCn => 2,
         LanguageSetting::En => 3,
         LanguageSetting::Ja => 4,
-        LanguageSetting::Ko => 5,
-        LanguageSetting::Es => 6,
     };
     unsafe {
         SendMessageW(cb_lang, CB_SETCURSEL, cur_lang, 0);
