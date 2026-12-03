@@ -121,7 +121,7 @@ cargo test -- --nocapture
       - `## 🛠 vX.Y.Z 更新內容` 標題
       - `### 新增`、`### 修正`、`### 改善`：條列使用者可感知的變化，說明「修了什麼、影響什麼情境」，不貼程式碼細節
       - `### 內部`：測試、重構等非使用者可見的異動（選填）
-      - 結尾保留 `**Full Changelog**: https://github.com/tgsastudio/simple_stock/compare/vPREV...vX.Y.Z`
+      - **不可**包含 `Full Changelog` 連結（結尾不放 `**Full Changelog**: ...`）
     - 寫入後以 `gh release view vX.Y.Z --json body,assets` 確認內容與資產皆正確。
 
 ---
