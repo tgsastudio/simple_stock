@@ -1,6 +1,6 @@
 # Stock TW
 
-輕量化 Windows 10 / 11 (x64) 即時看盤 Dashboard 軟體（支援台股與美股），以純原生 Rust + **Windows 原生 Win32 GDI** 開發，無須登入、零外部執行環境依賴。
+輕量化 Windows 10 / 11 (x64) 即時看盤 Dashboard 軟體（支援台股與美股），以純原生 Rust 開發，無須登入、零外部執行環境依賴，完全保護你的隱私．
 
 <div align="center">
 
