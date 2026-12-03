@@ -2,7 +2,7 @@
 //! - 台股：優先透過證交所/櫃買中心公開即時 API 單次批次查詢，查無資料時自動切換 Yahoo Finance 備援。
 //! - 美股：透過 Yahoo Finance v8 chart 公開端點查詢（無需登入或 crumb）。
 
-use crate::config::{Market, StockItem};
+use crate::config::{FxPair, Market, StockItem};
 use crate::market_hours::TradingPeriod;
 use chrono::{Local, Utc};
 use serde_json::Value;
@@ -713,6 +713,128 @@ pub fn guess_market(symbol: &str) -> Market {
     }
 }
 
+// ============================================================================
+// 貨幣匯率（FX）報價
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct FxQuoteData {
+    #[allow(dead_code)]
+    pub key: String,
+    pub rate: f64,
+    #[allow(dead_code)]
+    pub prev_close: f64,
+    pub change: f64,
+    pub change_percent: f64,
+    #[allow(dead_code)]
+    pub updated_at: String,
+}
+
+/// 依匯率數值量級動態決定顯示小數位數（避免日圓/韓元/越南盾精度不足）
+pub fn fx_decimals(rate: f64) -> usize {
+    let a = rate.abs();
+    if !a.is_finite() {
+        2
+    } else if a < 0.01 {
+        5
+    } else if a < 10.0 {
+        4
+    } else if a < 100.0 {
+        3
+    } else {
+        2
+    }
+}
+
+pub fn format_fx_rate(val: f64) -> String {
+    if !val.is_finite() || val <= 0.0 {
+        return "--".to_string();
+    }
+    let dec = fx_decimals(val);
+    format!("{val:.dec$}")
+}
+
+pub fn format_fx_change(change: f64, ref_rate: f64) -> String {
+    if !change.is_finite() {
+        return "--".to_string();
+    }
+    let dec = fx_decimals(ref_rate);
+    let sign = if change > 0.0 { "+" } else { "" };
+    format!("{sign}{change:.dec$}")
+}
+
+/// 抓取單一貨幣對之 Yahoo Finance 輕量即期匯率（`interval=1d&range=1d`）
+fn fetch_fx_single(agent: &ureq::Agent, pair: &FxPair) -> Result<FxQuoteData, String> {
+    if !pair.is_valid() {
+        return Err(format!("無效的貨幣對: {}", pair.key()));
+    }
+    let yahoo_sym = pair.yahoo_symbol();
+    let ts = Utc::now().timestamp_millis();
+    let url = format!(
+        "https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_sym}?interval=1d&range=1d&_={ts}"
+    );
+    let resp = agent
+        .get(&url)
+        .set("Cache-Control", "no-cache")
+        .call()
+        .map_err(|e| format!("FX ({}) 連線失敗: {e}", pair.key()))?;
+    let body: Value = resp
+        .into_json()
+        .map_err(|e| format!("FX ({}) JSON 解析失敗: {e}", pair.key()))?;
+
+    let meta = body
+        .pointer("/chart/result/0/meta")
+        .ok_or_else(|| format!("找不到 {} 匯率資料", pair.key()))?;
+
+    let rate = parse_f64_opt(meta.get("regularMarketPrice"))
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .ok_or_else(|| format!("{} 無有效匯率", pair.key()))?;
+
+    let prev_close = parse_f64_opt(meta.get("chartPreviousClose"))
+        .or_else(|| parse_f64_opt(meta.get("previousClose")))
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .unwrap_or(rate);
+
+    let change = rate - prev_close;
+    let change_percent = if prev_close > 0.0 {
+        (change / prev_close) * 100.0
+    } else {
+        0.0
+    };
+
+    Ok(FxQuoteData {
+        key: pair.key(),
+        rate,
+        prev_close,
+        change,
+        change_percent,
+        updated_at: now_hms(),
+    })
+}
+
+/// 批次抓取外匯清單（單一貨幣對失敗不影響其他貨幣對）
+pub fn fetch_fx_quotes(
+    agent: &ureq::Agent,
+    pairs: &[FxPair],
+) -> (HashMap<String, FxQuoteData>, Option<String>) {
+    let mut map = HashMap::new();
+    let mut last_err = None;
+    for pair in pairs {
+        if !pair.is_valid() {
+            continue;
+        }
+        match fetch_fx_single(agent, pair) {
+            Ok(q) => {
+                map.insert(pair.key(), q);
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    (map, last_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,6 +869,20 @@ mod tests {
         println!("US NVDA: {} @ {:.2} ({:+.2}%) via {}", us_q.display_name, us_q.price, us_q.change_percent, us_q.source);
         assert!(us_q.price > 0.0);
         let (us_pnl, us_pct) = us_item.pnl(us_q.price).expect("US pnl missing");
+        println!("US NVDA: {} @ {:.2} ({:+.2}%) via {}", us_q.display_name, us_q.price, us_q.change_percent, us_q.source);
         println!("US NVDA P&L: {:+.2} ({:+.2}%)", us_pnl, us_pct);
+    }
+
+    #[test]
+    fn test_fx_rate_formatting() {
+        assert_eq!(format_fx_rate(0.00128), "0.00128");
+        assert_eq!(format_fx_rate(0.2135), "0.2135");
+        assert_eq!(format_fx_rate(4.482), "4.4820");
+        assert_eq!(format_fx_rate(32.452), "32.452");
+        assert_eq!(format_fx_rate(154.25), "154.25");
+        assert_eq!(format_fx_rate(f64::NAN), "--");
+        assert_eq!(format_fx_rate(0.0), "--");
+        assert_eq!(format_fx_change(0.085, 32.452), "+0.085");
+        assert_eq!(format_fx_change(-0.0012, 0.2135), "-0.0012");
     }
 }

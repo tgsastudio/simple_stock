@@ -14,8 +14,8 @@ use crate::win32_util::{
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use std::ptr;
-use std::sync::Once;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -33,14 +33,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetWindowLongPtrW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer, LoadCursorW,
-    LoadImageW, MINMAXINFO, PostMessageW, RegisterClassW, SW_SHOW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    GetWindowLongPtrW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsIconic, IsWindow,
+    KillTimer, LoadCursorW, LoadImageW, MINMAXINFO, PostMessageW, RegisterClassW, SIZE_MINIMIZED,
+    SW_RESTORE, SW_SHOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
-/// 通知主視窗：在詳情視窗內編輯了持股資訊（`wparam = idx`, `lparam = Box::into_raw(Box::new((shares, avg_cost)))`）
+/// 通知主視窗：在詳情視窗內編輯了持股資訊（`lparam = Box::into_raw(Box::new((key, shares, avg_cost)))`）
 pub const WM_APP_DETAIL_POS_SAVED: u32 = WM_APP + 3;
 
 const WM_APP_DETAIL_DATA: u32 = WM_APP + 20;
@@ -50,9 +51,41 @@ const VK_ESCAPE: usize = 0x1B;
 const TIMER_REFRESH_ID: usize = 1;
 const ICON_SMALL: WPARAM = 0;
 const ICON_BIG: WPARAM = 1;
+/// 同時開啟個股詳情子視窗上限（避免多視窗雙緩衝 GDI 點陣圖與輪詢消耗過多記憶體）
+const MAX_OPEN_DETAIL_WINDOWS: usize = 6;
 
 static REGISTER_DETAIL_CLASS: Once = Once::new();
-static ACTIVE_DETAIL_HWND: AtomicUsize = AtomicUsize::new(0);
+/// 已開啟之個股詳情子視窗清單（依開啟／喚醒順序排列，`(stock_key, hwnd_usize)`）
+static OPEN_DETAIL_WINDOWS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
+/// 所有詳情子視窗共用之 HTTP/TLS 連線池，避免每次 30s 刷新重建 TLS Connector
+static DETAIL_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+fn open_windows_registry() -> &'static Mutex<Vec<(String, usize)>> {
+    OPEN_DETAIL_WINDOWS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn shared_detail_agent() -> ureq::Agent {
+    DETAIL_HTTP_AGENT.get_or_init(build_agent).clone()
+}
+
+/// 關閉所有已開啟之個股詳情子視窗（主視窗關閉時呼叫，釋放所有計時器與 GDI 資源）
+pub fn close_all_detail_windows() {
+    let hwnds: Vec<usize> = {
+        let mut guard = open_windows_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.drain(..).map(|(_, h)| h).collect()
+    };
+    for h in hwnds {
+        if h != 0 {
+            unsafe {
+                if IsWindow(h as HWND) != 0 {
+                    DestroyWindow(h as HWND);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefreshChoice {
@@ -205,6 +238,7 @@ impl BackBuffer {
 struct DetailState {
     hwnd: HWND,
     owner_hwnd: HWND,
+    #[allow(dead_code)]
     item_idx: usize,
     item: StockItem,
     config: AppConfig,
@@ -222,6 +256,7 @@ struct DetailState {
     plot_rect: RECT,
     hover_point_idx: Option<usize>,
     tracking_mouse: bool,
+    minimized: bool,
 }
 
 impl DetailState {
@@ -329,9 +364,9 @@ impl DetailState {
         let include_ext = self.config.include_us_extended;
         let hwnd_num = self.hwnd as usize;
         let alive = self.alive.clone();
+        let agent = shared_detail_agent();
 
         thread::spawn(move || {
-            let agent = build_agent();
             let res = fetch_intraday_chart(&agent, &item, include_ext);
             if alive.load(Ordering::Acquire) {
                 let _ = tx.send(res);
@@ -1317,7 +1352,14 @@ unsafe extern "system" fn detail_wndproc(
             0
         }
         WM_SIZE => {
-            st.repaint();
+            let is_min = wparam == SIZE_MINIMIZED as usize;
+            st.minimized = is_min;
+            if is_min {
+                // 最小化時立即釋放雙緩衝點陣圖記憶體，降低多視窗同時開啟時的記憶體佔用
+                st.backbuf.destroy();
+            } else {
+                st.repaint();
+            }
             0
         }
         WM_DPICHANGED => {
@@ -1339,7 +1381,7 @@ unsafe extern "system" fn detail_wndproc(
             0
         }
         WM_TIMER => {
-            if wparam == TIMER_REFRESH_ID && st.is_market_open_for_timer() {
+            if wparam == TIMER_REFRESH_ID && !st.minimized && st.is_market_open_for_timer() {
                 st.start_fetch();
             }
             0
@@ -1445,9 +1487,19 @@ unsafe extern "system" fn detail_wndproc(
                     {
                         st.item.shares = shares;
                         st.item.avg_cost = cost;
-                        let payload = Box::into_raw(Box::new((shares, cost))) as LPARAM;
                         unsafe {
-                            PostMessageW(st.owner_hwnd, WM_APP_DETAIL_POS_SAVED, st.item_idx, payload);
+                            if IsWindow(st.owner_hwnd) != 0 {
+                                let raw = Box::into_raw(Box::new((st.item.key(), shares, cost)));
+                                if PostMessageW(
+                                    st.owner_hwnd,
+                                    WM_APP_DETAIL_POS_SAVED,
+                                    0,
+                                    raw as LPARAM,
+                                ) == 0
+                                {
+                                    drop(Box::from_raw(raw));
+                                }
+                            }
                         }
                         st.repaint();
                     }
@@ -1473,12 +1525,12 @@ unsafe extern "system" fn detail_wndproc(
                 KillTimer(hwnd, TIMER_REFRESH_ID);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
-            let _ = ACTIVE_DETAIL_HWND.compare_exchange(
-                hwnd as usize,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            {
+                let mut guard = open_windows_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.retain(|(_, h)| *h != hwnd as usize);
+            }
             st.backbuf.destroy();
             st.fonts.destroy();
             unsafe {
@@ -1490,7 +1542,7 @@ unsafe extern "system" fn detail_wndproc(
     }
 }
 
-/// 開啟（或切換至）個股詳情與當日走勢圖視窗
+/// 開啟（或喚醒既有）個股詳情與當日走勢圖子視窗，支援多檔同時開啟（上限 6 窗、同檔自動喚醒）
 pub fn open_stock_detail_window(
     owner: HWND,
     item_idx: usize,
@@ -1498,10 +1550,47 @@ pub fn open_stock_detail_window(
     initial_quote: Option<QuoteData>,
     config: AppConfig,
 ) {
-    let old = ACTIVE_DETAIL_HWND.swap(0, Ordering::AcqRel);
-    if old != 0 {
+    let stock_key = item.key();
+
+    // 1. 清理失效控制代碼；若同檔已開啟則直接喚醒至最前景（不重複開啟）
+    let mut existing_hwnd: Option<HWND> = None;
+    let mut evict_hwnd: Option<HWND> = None;
+    let open_count: usize;
+    {
+        let mut guard = open_windows_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h as HWND) != 0 });
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &stock_key) {
+            let entry = guard.remove(pos);
+            existing_hwnd = Some(entry.1 as HWND);
+            guard.push(entry);
+            open_count = guard.len();
+        } else {
+            if guard.len() >= MAX_OPEN_DETAIL_WINDOWS {
+                let oldest = guard.remove(0);
+                evict_hwnd = Some(oldest.1 as HWND);
+            }
+            open_count = guard.len();
+        }
+    }
+
+    if let Some(h) = existing_hwnd {
         unsafe {
-            DestroyWindow(old as HWND);
+            if IsIconic(h) != 0 {
+                ShowWindow(h, SW_RESTORE);
+            }
+            SetForegroundWindow(h);
+        }
+        return;
+    }
+
+    // 釋放鎖後再銷毀最舊視窗，避免與 WM_DESTROY 產生互鎖
+    if let Some(old_h) = evict_hwnd {
+        unsafe {
+            if IsWindow(old_h) != 0 {
+                DestroyWindow(old_h);
+            }
         }
     }
 
@@ -1528,8 +1617,14 @@ pub fn open_stock_detail_window(
         let w = sc(700);
         let h = sc(580);
         let (vx, vy, vw, vh) = virtual_screen_bounds();
-        let x = vx + (vw - w) / 2;
-        let y = vy + (vh - h) / 2;
+        // 多視窗採階梯式錯開排列並限制於可視螢幕範圍內，避免完全重疊
+        let cascade = ((open_count % MAX_OPEN_DETAIL_WINDOWS) as i32) * sc(28);
+        let base_x = vx + ((vw - w) / 2).max(0) - sc(40);
+        let base_y = vy + ((vh - h) / 2).max(0) - sc(40);
+        let max_x = (vx + vw - w).max(vx);
+        let max_y = (vy + vh - h).max(vy);
+        let x = (base_x + cascade).clamp(vx, max_x);
+        let y = (base_y + cascade).clamp(vy, max_y);
 
         let lang = resolve_lang(config.language);
         let disp_name = initial_quote
@@ -1619,10 +1714,16 @@ pub fn open_stock_detail_window(
             plot_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             hover_point_idx: None,
             tracking_mouse: false,
+            minimized: false,
         });
         let raw_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
-        ACTIVE_DETAIL_HWND.store(hwnd as usize, Ordering::Release);
+        {
+            let mut guard = open_windows_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.push((stock_key, hwnd as usize));
+        }
 
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);

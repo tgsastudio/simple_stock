@@ -2,13 +2,14 @@
 //! 負責依照使用者設定的刷新頻率、雙市場開盤時段感知與視窗最小化狀態，
 //! 在背景批次抓取台股與美股報價，並在有新資料時透過 Win32 `PostMessageW` 喚醒主視窗重繪。
 
-use crate::config::{AppConfig, Market, StockItem};
-use crate::market_hours::{TradingPeriod, current_market_status};
+use crate::config::{AppConfig, FxPair, Market, MarketFilter, StockItem};
+use crate::market_hours::{TradingPeriod, current_market_status, is_fx_market_open};
 use crate::quote::{
-    QuoteData, build_agent, fetch_market_trading_period, fetch_tw_batch, fetch_us_quotes,
+    FxQuoteData, QuoteData, build_agent, fetch_fx_quotes, fetch_market_trading_period,
+    fetch_tw_batch, fetch_us_quotes,
 };
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,12 +36,41 @@ pub enum WorkerStatus {
 
 pub enum WorkerEvent {
     QuotesUpdated(HashMap<String, QuoteData>),
+    FxUpdated(HashMap<String, FxQuoteData>),
     MarketPeriods {
         tw: Option<TradingPeriod>,
         us: Option<TradingPeriod>,
     },
     Status(WorkerStatus),
     Error(String),
+}
+
+/// 判斷距上次時間點是否已達到指定間隔；`None` 代表尚未執行過或已要求立即刷新（完全避免 Windows 開機未滿 1 小時 `Instant` 減法溢位）
+fn is_elapsed(last: Option<Instant>, required: Duration) -> bool {
+    last.map_or(true, |t| t.elapsed() >= required)
+}
+
+/// 取得指定市場的股票代碼集合（不因排序、股數、成本或名稱補齊而觸發重抓）
+fn market_key_set(list: &[StockItem], market: Market) -> HashSet<String> {
+    list.iter()
+        .filter(|s| s.market == market)
+        .map(|s| s.key())
+        .collect()
+}
+
+/// 取得外匯貨幣對代碼集合（不因拖曳排序而觸發重抓）
+fn fx_key_set(list: &[FxPair]) -> HashSet<String> {
+    list.iter().map(|p| p.key()).collect()
+}
+
+/// 計算距離下次排程仍需等待的時間
+fn remaining_wait(last: Option<Instant>, required: Duration) -> Duration {
+    match last {
+        None => Duration::from_millis(200),
+        Some(t) => required
+            .checked_sub(t.elapsed())
+            .unwrap_or(Duration::from_millis(200)),
+    }
 }
 
 /// 最大退避後的輪詢間隔上限（秒），確保網路恢復後最慢兩分鐘內就會重試
@@ -79,161 +109,222 @@ impl QuoteWorker {
             let agent = build_agent();
             let mut config = initial_config;
             let mut minimized = false;
-            let mut initial_fetch_done = false;
-            let mut consecutive_errors: u32 = 0;
-            let mut last_fetch = Instant::now() - Duration::from_secs(3600);
+            let mut tw_initial_done = false;
+            let mut us_initial_done = false;
+            let mut fx_initial_done = false;
+            let mut tw_consecutive_errors: u32 = 0;
+            let mut us_consecutive_errors: u32 = 0;
+            let mut fx_consecutive_errors: u32 = 0;
+            let mut last_tw_fetch: Option<Instant> = None;
+            let mut last_us_fetch: Option<Instant> = None;
+            let mut last_fx_fetch: Option<Instant> = None;
             let mut tw_period: Option<TradingPeriod> = None;
             let mut us_period: Option<TradingPeriod> = None;
-            let mut last_tw_probe = Instant::now() - Duration::from_secs(3600);
-            let mut last_us_probe = Instant::now() - Duration::from_secs(3600);
+            let mut last_tw_probe: Option<Instant> = None;
+            let mut last_us_probe: Option<Instant> = None;
 
             loop {
                 let status = current_market_status(config.include_us_extended);
                 let interval_secs = config.refresh_mode.interval_secs();
 
-                let should_poll_now = if !initial_fetch_done {
-                    true
-                } else if minimized && config.pause_when_minimized {
-                    false
-                } else if let Some(base_secs) = interval_secs {
-                    last_fetch.elapsed() >= effective_interval(base_secs, consecutive_errors)
-                } else {
-                    false
+                let should_poll = |init_done: bool, last_t: Option<Instant>, errs: u32| -> bool {
+                    if !init_done {
+                        true
+                    } else if minimized && config.pause_when_minimized {
+                        false
+                    } else if let Some(base_secs) = interval_secs {
+                        is_elapsed(last_t, effective_interval(base_secs, errs))
+                    } else {
+                        false
+                    }
                 };
 
-                if should_poll_now {
-                    let now_ts = Utc::now().timestamp();
-                    let mut periods_dirty = false;
-
-                    if (!initial_fetch_done || status.tw_open)
-                        && !tw_period.is_some_and(|tp| tp.is_tw_open(now_ts))
-                        && last_tw_probe.elapsed() >= Duration::from_secs(60)
-                    {
-                        last_tw_probe = Instant::now();
-                        if let Some(tp) = fetch_market_trading_period(&agent, "^TWII") {
-                            if tw_period != Some(tp) {
-                                tw_period = Some(tp);
-                                periods_dirty = true;
-                            }
-                        }
-                    }
-
-                    let tw_open_now = tw_period.map_or(status.tw_open, |tp| tp.is_tw_open(now_ts));
-                    let us_open_now = us_period.map_or(status.us_open, |tp| {
-                        tp.is_us_open(now_ts, config.include_us_extended)
-                    });
-
-                    let force_all = !initial_fetch_done || !config.smart_market_hours;
-                    let tw_items: Vec<&StockItem> = config
-                        .watchlist
-                        .iter()
-                        .filter(|s| s.market == Market::Tw && (force_all || tw_open_now))
-                        .collect();
-                    let us_items: Vec<&StockItem> = config
-                        .watchlist
-                        .iter()
-                        .filter(|s| s.market == Market::Us && (force_all || us_open_now))
-                        .collect();
-
-                    if tw_items.is_empty() && us_items.is_empty() {
-                        if (!initial_fetch_done || status.us_open)
-                            && !us_period
-                                .is_some_and(|tp| tp.is_us_open(now_ts, config.include_us_extended))
-                            && last_us_probe.elapsed() >= Duration::from_secs(60)
-                        {
-                            last_us_probe = Instant::now();
-                            if let Some(tp) = fetch_market_trading_period(&agent, "^GSPC") {
-                                if us_period != Some(tp) {
-                                    us_period = Some(tp);
-                                    periods_dirty = true;
-                                }
-                            }
-                        }
-                        if periods_dirty {
-                            let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                tw: tw_period,
-                                us: us_period,
-                            });
-                        }
-                        let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::IdleClosed));
-                        wake_ui();
-                    } else {
-                        let mut merged = HashMap::new();
-                        let mut errors = Vec::new();
-
-                        if !tw_items.is_empty() {
-                            match fetch_tw_batch(&agent, &tw_items) {
-                                Ok(map) => merged.extend(map),
-                                Err(e) => errors.push(e),
-                            }
-                        }
-                        if !us_items.is_empty() {
-                            let (map, err) =
-                                fetch_us_quotes(&agent, &us_items, config.include_us_extended);
-                            for q in map.values() {
-                                if let Some(tp) = q.trading_period {
-                                    if us_period != Some(tp) {
-                                        us_period = Some(tp);
+                match config.market_filter {
+                    MarketFilter::TwOnly => {
+                        if should_poll(tw_initial_done, last_tw_fetch, tw_consecutive_errors) {
+                            let now_ts = Utc::now().timestamp();
+                            let mut periods_dirty = false;
+                            if (!tw_initial_done || status.tw_open)
+                                && !tw_period.is_some_and(|tp| tp.is_tw_open(now_ts))
+                                && is_elapsed(last_tw_probe, Duration::from_secs(60))
+                            {
+                                last_tw_probe = Some(Instant::now());
+                                if let Some(tp) = fetch_market_trading_period(&agent, "^TWII") {
+                                    if tw_period != Some(tp) {
+                                        tw_period = Some(tp);
                                         periods_dirty = true;
                                     }
-                                    break;
                                 }
                             }
-                            merged.extend(map);
-                            if let Some(e) = err {
-                                errors.push(e);
+                            let tw_open_now =
+                                tw_period.map_or(status.tw_open, |tp| tp.is_tw_open(now_ts));
+                            let force_tw = !tw_initial_done || !config.smart_market_hours;
+                            let tw_items: Vec<&StockItem> = config
+                                .watchlist
+                                .iter()
+                                .filter(|s| s.market == Market::Tw)
+                                .collect();
+
+                            if periods_dirty {
+                                let _ = evt_tx.send(WorkerEvent::MarketPeriods {
+                                    tw: tw_period,
+                                    us: us_period,
+                                });
                             }
-                        } else if (!initial_fetch_done || status.us_open)
-                            && !us_period
-                                .is_some_and(|tp| tp.is_us_open(now_ts, config.include_us_extended))
-                            && last_us_probe.elapsed() >= Duration::from_secs(60)
-                        {
-                            last_us_probe = Instant::now();
-                            if let Some(tp) = fetch_market_trading_period(&agent, "^GSPC") {
-                                if us_period != Some(tp) {
-                                    us_period = Some(tp);
-                                    periods_dirty = true;
+
+                            if tw_items.is_empty() {
+                                let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
+                                wake_ui();
+                            } else if !force_tw && !tw_open_now {
+                                let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::IdleClosed));
+                                wake_ui();
+                            } else {
+                                match fetch_tw_batch(&agent, &tw_items) {
+                                    Ok(map) => {
+                                        tw_consecutive_errors = 0;
+                                        if !map.is_empty() {
+                                            let _ = evt_tx.send(WorkerEvent::QuotesUpdated(map));
+                                        }
+                                        let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
+                                    }
+                                    Err(e) => {
+                                        tw_consecutive_errors =
+                                            tw_consecutive_errors.saturating_add(1);
+                                        let _ = evt_tx.send(WorkerEvent::Error(e));
+                                    }
                                 }
+                                wake_ui();
                             }
+                            tw_initial_done = true;
+                            last_tw_fetch = Some(Instant::now());
                         }
-
-                        if periods_dirty {
-                            let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                tw: tw_period,
-                                us: us_period,
-                            });
-                        }
-                        if errors.is_empty() {
-                            consecutive_errors = 0;
-                        } else if merged.is_empty() {
-                            // 全部失敗：指數退避
-                            consecutive_errors = consecutive_errors.saturating_add(1);
-                        } else {
-                            // 部分失敗：最多退避 1 級，避免壞掉的單一標的拖慢其他正常標的
-                            consecutive_errors = 1;
-                        }
-                        if !merged.is_empty() {
-                            let _ = evt_tx.send(WorkerEvent::QuotesUpdated(merged));
-                        }
-
-                        if !errors.is_empty() {
-                            let _ = evt_tx.send(WorkerEvent::Error(errors.join(" | ")));
-                        } else {
-                            let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
-                        }
-                        wake_ui();
                     }
+                    MarketFilter::UsOnly => {
+                        if should_poll(us_initial_done, last_us_fetch, us_consecutive_errors) {
+                            let now_ts = Utc::now().timestamp();
+                            let mut periods_dirty = false;
+                            let us_open_now = us_period.map_or(status.us_open, |tp| {
+                                tp.is_us_open(now_ts, config.include_us_extended)
+                            });
+                            let force_us = !us_initial_done || !config.smart_market_hours;
+                            let us_items: Vec<&StockItem> = config
+                                .watchlist
+                                .iter()
+                                .filter(|s| s.market == Market::Us)
+                                .collect();
 
-                    initial_fetch_done = true;
-                    last_fetch = Instant::now();
+                            if us_items.is_empty() || (!force_us && !us_open_now) {
+                                if (!us_initial_done || status.us_open)
+                                    && !us_period.is_some_and(|tp| {
+                                        tp.is_us_open(now_ts, config.include_us_extended)
+                                    })
+                                    && is_elapsed(last_us_probe, Duration::from_secs(60))
+                                {
+                                    last_us_probe = Some(Instant::now());
+                                    if let Some(tp) = fetch_market_trading_period(&agent, "^GSPC") {
+                                        if us_period != Some(tp) {
+                                            us_period = Some(tp);
+                                            periods_dirty = true;
+                                        }
+                                    }
+                                }
+                                if periods_dirty {
+                                    let _ = evt_tx.send(WorkerEvent::MarketPeriods {
+                                        tw: tw_period,
+                                        us: us_period,
+                                    });
+                                }
+                                let st = if us_items.is_empty() {
+                                    WorkerStatus::Updated
+                                } else {
+                                    WorkerStatus::IdleClosed
+                                };
+                                let _ = evt_tx.send(WorkerEvent::Status(st));
+                                wake_ui();
+                            } else {
+                                let (map, err) =
+                                    fetch_us_quotes(&agent, &us_items, config.include_us_extended);
+                                for q in map.values() {
+                                    if let Some(tp) = q.trading_period {
+                                        if us_period != Some(tp) {
+                                            us_period = Some(tp);
+                                            periods_dirty = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                                if periods_dirty {
+                                    let _ = evt_tx.send(WorkerEvent::MarketPeriods {
+                                        tw: tw_period,
+                                        us: us_period,
+                                    });
+                                }
+                                if err.is_none() {
+                                    us_consecutive_errors = 0;
+                                } else if map.is_empty() {
+                                    us_consecutive_errors = us_consecutive_errors.saturating_add(1);
+                                } else {
+                                    us_consecutive_errors = 1;
+                                }
+                                if !map.is_empty() {
+                                    let _ = evt_tx.send(WorkerEvent::QuotesUpdated(map));
+                                }
+                                if let Some(e) = err {
+                                    let _ = evt_tx.send(WorkerEvent::Error(e));
+                                } else {
+                                    let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
+                                }
+                                wake_ui();
+                            }
+                            us_initial_done = true;
+                            last_us_fetch = Some(Instant::now());
+                        }
+                    }
+                    MarketFilter::FxOnly => {
+                        if should_poll(fx_initial_done, last_fx_fetch, fx_consecutive_errors) {
+                            let force_fx = !fx_initial_done || !config.smart_market_hours;
+                            if config.fx_watchlist.is_empty() {
+                                let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
+                                wake_ui();
+                            } else if !force_fx && !is_fx_market_open() {
+                                let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::IdleClosed));
+                                wake_ui();
+                            } else {
+                                let (fx_map, fx_err) = fetch_fx_quotes(&agent, &config.fx_watchlist);
+
+                                if fx_err.is_none() {
+                                    fx_consecutive_errors = 0;
+                                } else if fx_map.is_empty() {
+                                    fx_consecutive_errors = fx_consecutive_errors.saturating_add(1);
+                                } else {
+                                    fx_consecutive_errors = 1;
+                                }
+
+                                if !fx_map.is_empty() {
+                                    let _ = evt_tx.send(WorkerEvent::FxUpdated(fx_map));
+                                }
+                                if let Some(e) = fx_err {
+                                    let _ = evt_tx.send(WorkerEvent::Error(e));
+                                } else {
+                                    let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
+                                }
+                                wake_ui();
+                            }
+                            fx_initial_done = true;
+                            last_fx_fetch = Some(Instant::now());
+                        }
+                    }
                 }
 
                 let wait = if minimized && config.pause_when_minimized {
                     Duration::from_secs(5)
                 } else if let Some(base_secs) = interval_secs {
-                    effective_interval(base_secs, consecutive_errors)
-                        .checked_sub(last_fetch.elapsed())
-                        .unwrap_or(Duration::from_millis(200))
+                    let (last_t, errs) = match config.market_filter {
+                        MarketFilter::TwOnly => (last_tw_fetch, tw_consecutive_errors),
+                        MarketFilter::UsOnly => (last_us_fetch, us_consecutive_errors),
+                        MarketFilter::FxOnly => (last_fx_fetch, fx_consecutive_errors),
+                    };
+                    remaining_wait(last_t, effective_interval(base_secs, errs))
                         .min(Duration::from_secs(2))
                 } else {
                     Duration::from_secs(5)
@@ -241,24 +332,81 @@ impl QuoteWorker {
 
                 match cmd_rx.recv_timeout(wait) {
                     Ok(WorkerCommand::UpdateConfig(new_cfg)) => {
-                        let list_changed = new_cfg.watchlist != config.watchlist;
+                        let tw_changed = market_key_set(&new_cfg.watchlist, Market::Tw)
+                            != market_key_set(&config.watchlist, Market::Tw);
+                        let us_changed = market_key_set(&new_cfg.watchlist, Market::Us)
+                            != market_key_set(&config.watchlist, Market::Us);
+                        let fx_changed =
+                            fx_key_set(&new_cfg.fx_watchlist) != fx_key_set(&config.fx_watchlist);
+                        let tab_changed = new_cfg.market_filter != config.market_filter;
                         let schedule_changed = new_cfg.refresh_mode != config.refresh_mode
                             || new_cfg.smart_market_hours != config.smart_market_hours
                             || new_cfg.include_us_extended != config.include_us_extended;
                         config = new_cfg;
-                        if list_changed {
-                            initial_fetch_done = false;
-                            consecutive_errors = 0;
-                        } else if schedule_changed {
-                            // 刷新設定變更後立即輪詢一次並重設退避，不必等待舊的間隔
-                            last_fetch = Instant::now() - Duration::from_secs(3600);
-                            consecutive_errors = 0;
+
+                        if tw_changed {
+                            tw_initial_done = false;
+                            tw_consecutive_errors = 0;
+                        }
+                        if us_changed {
+                            us_initial_done = false;
+                            us_consecutive_errors = 0;
+                        }
+                        if fx_changed {
+                            fx_initial_done = false;
+                            fx_consecutive_errors = 0;
+                        }
+                        if tab_changed {
+                            // 切換分頁時，若目標分頁尚未抓過或距上次超過 10 秒，立即刷新該分頁
+                            match config.market_filter {
+                                MarketFilter::TwOnly
+                                    if !tw_initial_done
+                                        || is_elapsed(last_tw_fetch, Duration::from_secs(10)) =>
+                                {
+                                    last_tw_fetch = None;
+                                    tw_consecutive_errors = 0;
+                                }
+                                MarketFilter::UsOnly
+                                    if !us_initial_done
+                                        || is_elapsed(last_us_fetch, Duration::from_secs(10)) =>
+                                {
+                                    last_us_fetch = None;
+                                    us_consecutive_errors = 0;
+                                }
+                                MarketFilter::FxOnly
+                                    if !fx_initial_done
+                                        || is_elapsed(last_fx_fetch, Duration::from_secs(10)) =>
+                                {
+                                    last_fx_fetch = None;
+                                    fx_consecutive_errors = 0;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if schedule_changed {
+                            // 刷新設定變更後立即輪詢目前分頁並重設退避
+                            last_tw_fetch = None;
+                            last_us_fetch = None;
+                            last_fx_fetch = None;
+                            tw_consecutive_errors = 0;
+                            us_consecutive_errors = 0;
+                            fx_consecutive_errors = 0;
                         }
                     }
-                    Ok(WorkerCommand::ForceRefresh) => {
-                        initial_fetch_done = false;
-                        consecutive_errors = 0;
-                    }
+                    Ok(WorkerCommand::ForceRefresh) => match config.market_filter {
+                        MarketFilter::TwOnly => {
+                            tw_initial_done = false;
+                            tw_consecutive_errors = 0;
+                        }
+                        MarketFilter::UsOnly => {
+                            us_initial_done = false;
+                            us_consecutive_errors = 0;
+                        }
+                        MarketFilter::FxOnly => {
+                            fx_initial_done = false;
+                            fx_consecutive_errors = 0;
+                        }
+                    },
                     Ok(WorkerCommand::SetMinimized(is_min)) => {
                         minimized = is_min;
                     }
@@ -289,5 +437,35 @@ mod tests {
         assert_eq!(effective_interval(60, 1), Duration::from_secs(120));
         assert_eq!(effective_interval(60, 3), Duration::from_secs(120));
         assert_eq!(effective_interval(30, 3), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn elapsed_helpers_never_underflow_and_handle_none() {
+        assert!(is_elapsed(None, Duration::from_secs(3600)));
+        assert_eq!(
+            remaining_wait(None, Duration::from_secs(30)),
+            Duration::from_millis(200)
+        );
+        let now = Some(Instant::now());
+        assert!(!is_elapsed(now, Duration::from_secs(3600)));
+        assert!(remaining_wait(now, Duration::from_secs(30)) <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn key_sets_ignore_order_position_and_name_changes() {
+        let a = vec![
+            StockItem { symbol: "2330".into(), name: "2330".into(), market: Market::Tw, shares: 0.0, avg_cost: 0.0 },
+            StockItem { symbol: "0050".into(), name: "0050".into(), market: Market::Tw, shares: 0.0, avg_cost: 0.0 },
+        ];
+        // 重新排序、補上中文名與修改持股數，不應被視為市場標的異動
+        let b = vec![
+            StockItem { symbol: "0050".into(), name: "元大台灣50".into(), market: Market::Tw, shares: 1000.0, avg_cost: 180.0 },
+            StockItem { symbol: "2330".into(), name: "台積電".into(), market: Market::Tw, shares: 500.0, avg_cost: 900.0 },
+        ];
+        assert_eq!(market_key_set(&a, Market::Tw), market_key_set(&b, Market::Tw));
+
+        let fx1 = vec![FxPair::new("USD", "TWD"), FxPair::new("JPY", "TWD")];
+        let fx2 = vec![FxPair::new("JPY", "TWD"), FxPair::new("USD", "TWD")];
+        assert_eq!(fx_key_set(&fx1), fx_key_set(&fx2));
     }
 }

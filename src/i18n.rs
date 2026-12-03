@@ -108,6 +108,7 @@ impl Lang {
         }
     }
 
+    #[allow(dead_code)]
     pub fn filter_all(self) -> &'static str {
         match self {
             Lang::ZhTw | Lang::ZhCn => "全部",
@@ -132,6 +133,16 @@ impl Lang {
             Lang::Ja => "米国",
             Lang::Ko => "미국",
             Lang::Es => "EEUU",
+        }
+    }
+    pub fn filter_fx(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "匯率",
+            Lang::ZhCn => "汇率",
+            Lang::En => "FX",
+            Lang::Ja => "為替",
+            Lang::Ko => "환율",
+            Lang::Es => "FX",
         }
     }
 
@@ -1210,6 +1221,291 @@ impl Lang {
             Lang::Ja => "Esc で閉じる",
             Lang::Ko => "Esc 닫기",
             Lang::Es => "Esc para cerrar",
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 貨幣匯率（FX）相關多語系
+    // ------------------------------------------------------------------------
+    pub fn empty_fx_watchlist(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "尚未設定匯率清單，請點擊右上角 ＋ 新增",
+            Lang::ZhCn => "尚未设置汇率列表，请点击右上角 ＋ 新增",
+            Lang::En => "No currency pairs. Click ＋ to add.",
+            Lang::Ja => "通貨ペアがありません。右上の ＋ から追加してください。",
+            Lang::Ko => "환율 목록이 비어 있습니다. 우측 상단 ＋로 추가하세요.",
+            Lang::Es => "Sin divisas. Pulsa ＋ para agregar.",
+        }
+    }
+
+    pub fn fx_converter_title(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "快速換匯計算機",
+            Lang::ZhCn => "快速换汇计算器",
+            Lang::En => "Quick FX Converter",
+            Lang::Ja => "かんたん為替計算",
+            Lang::Ko => "빠른 환율 계산기",
+            Lang::Es => "Conversor FX",
+        }
+    }
+
+    pub fn fx_add_title(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "新增貨幣對",
+            Lang::ZhCn => "新增货币对",
+            Lang::En => "Add Currency Pair",
+            Lang::Ja => "通貨ペアを追加",
+            Lang::Ko => "통화쌍 추가",
+            Lang::Es => "Agregar par FX",
+        }
+    }
+
+    pub fn fx_base_label(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "基準",
+            Lang::ZhCn => "基准",
+            Lang::En => "From",
+            Lang::Ja => "元通貨",
+            Lang::Ko => "기준",
+            Lang::Es => "De",
+        }
+    }
+
+    pub fn fx_quote_label(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "目標",
+            Lang::ZhCn => "目标",
+            Lang::En => "To",
+            Lang::Ja => "先通貨",
+            Lang::Ko => "대상",
+            Lang::Es => "A",
+        }
+    }
+
+    pub fn fx_swap_btn(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "⇄ 互換",
+            Lang::ZhCn => "⇄ 互换",
+            Lang::En => "⇄ Swap",
+            Lang::Ja => "⇄ 入替",
+            Lang::Ko => "⇄ 전환",
+            Lang::Es => "⇄ Invertir",
+        }
+    }
+
+    pub fn fx_popular_pairs(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "常用快速新增",
+            Lang::ZhCn => "常用快速新增",
+            Lang::En => "Popular Pairs",
+            Lang::Ja => "よく使う通貨ペア",
+            Lang::Ko => "자주 쓰는 통화쌍",
+            Lang::Es => "Pares populares",
+        }
+    }
+
+    pub fn fx_spot_short(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "即時",
+            Lang::ZhCn => "实时",
+            Lang::En => "Spot",
+            Lang::Ja => "実勢",
+            Lang::Ko => "실시간",
+            Lang::Es => "Spot",
+        }
+    }
+
+    pub fn ctx_fx_open_bot_web(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "開啟台銀官網牌告 ↗",
+            Lang::ZhCn => "打开台银官网牌价 ↗",
+            Lang::En => "Open Bank of Taiwan Rates ↗",
+            Lang::Ja => "台湾銀行レートを開く ↗",
+            Lang::Ko => "대만은행 고시환율 열기 ↗",
+            Lang::Es => "Abrir tasas de Bank of Taiwan ↗",
+        }
+    }
+
+    pub fn fx_err_same_currency(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "基準與目標幣別不可相同",
+            Lang::ZhCn => "基准与目标币种不可相同",
+            Lang::En => "Base and quote currencies must differ",
+            Lang::Ja => "元通貨と先通貨は異なるものを選択してください",
+            Lang::Ko => "기준 통화와 대상 통화는 달라야 합니다",
+            Lang::Es => "Las divisas origen y destino deben ser distintas",
+        }
+    }
+
+    pub fn fx_err_duplicate(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "此貨幣對已在清單中",
+            Lang::ZhCn => "此货币对已在列表中",
+            Lang::En => "This currency pair is already in your list",
+            Lang::Ja => "この通貨ペアは既に追加されています",
+            Lang::Ko => "이미 목록에 있는 통화쌍입니다",
+            Lang::Es => "Este par de divisas ya está en la lista",
+        }
+    }
+
+    pub fn fx_rate_unavailable(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "尚無即時匯率資料，請稍候或按刷新",
+            Lang::ZhCn => "暂无实时汇率数据，请稍候或按刷新",
+            Lang::En => "Live rate unavailable yet",
+            Lang::Ja => "為替レート未取得です",
+            Lang::Ko => "실시간 환율 데이터가 없습니다",
+            Lang::Es => "Tipo de cambio aún no disponible",
+        }
+    }
+
+    pub fn ctx_fx_convert(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "快速換匯試算",
+            Lang::ZhCn => "快速换汇试算",
+            Lang::En => "Quick Convert",
+            Lang::Ja => "為替計算",
+            Lang::Ko => "빠른 환율 계산",
+            Lang::Es => "Conversor rápido",
+        }
+    }
+
+    pub fn ctx_fx_open_web(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "開啟網頁走勢",
+            Lang::ZhCn => "打开网页走势",
+            Lang::En => "Open Web Chart",
+            Lang::Ja => "Webチャートを開く",
+            Lang::Ko => "웹 차트 열기",
+            Lang::Es => "Abrir gráfico web",
+        }
+    }
+
+    pub fn fx_btn_add(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "新增",
+            Lang::ZhCn => "添加",
+            Lang::En => "Add",
+            Lang::Ja => "追加",
+            Lang::Ko => "추가",
+            Lang::Es => "Agregar",
+        }
+    }
+
+    pub fn currency_name(self, code: &str) -> &'static str {
+        match (self, code) {
+            (Lang::ZhTw, "TWD") => "新台幣",
+            (Lang::ZhTw, "USD") => "美元",
+            (Lang::ZhTw, "JPY") => "日圓",
+            (Lang::ZhTw, "CNY") => "人民幣",
+            (Lang::ZhTw, "EUR") => "歐元",
+            (Lang::ZhTw, "HKD") => "港幣",
+            (Lang::ZhTw, "GBP") => "英鎊",
+            (Lang::ZhTw, "KRW") => "韓元",
+            (Lang::ZhTw, "AUD") => "澳幣",
+            (Lang::ZhTw, "CAD") => "加幣",
+            (Lang::ZhTw, "SGD") => "新加坡幣",
+            (Lang::ZhTw, "CHF") => "瑞士法郎",
+            (Lang::ZhTw, "THB") => "泰銖",
+            (Lang::ZhTw, "VND") => "越南盾",
+            (Lang::ZhTw, "MYR") => "馬來幣",
+            (Lang::ZhTw, "NZD") => "紐幣",
+
+            (Lang::ZhCn, "TWD") => "新台币",
+            (Lang::ZhCn, "USD") => "美元",
+            (Lang::ZhCn, "JPY") => "日元",
+            (Lang::ZhCn, "CNY") => "人民币",
+            (Lang::ZhCn, "EUR") => "欧元",
+            (Lang::ZhCn, "HKD") => "港币",
+            (Lang::ZhCn, "GBP") => "英镑",
+            (Lang::ZhCn, "KRW") => "韩元",
+            (Lang::ZhCn, "AUD") => "澳元",
+            (Lang::ZhCn, "CAD") => "加元",
+            (Lang::ZhCn, "SGD") => "新加坡元",
+            (Lang::ZhCn, "CHF") => "瑞士法郎",
+            (Lang::ZhCn, "THB") => "泰铢",
+            (Lang::ZhCn, "VND") => "越南盾",
+            (Lang::ZhCn, "MYR") => "林吉特",
+            (Lang::ZhCn, "NZD") => "纽元",
+
+            (Lang::Ja, "TWD") => "台湾ドル",
+            (Lang::Ja, "USD") => "米ドル",
+            (Lang::Ja, "JPY") => "日本円",
+            (Lang::Ja, "CNY") => "人民元",
+            (Lang::Ja, "EUR") => "ユーロ",
+            (Lang::Ja, "HKD") => "香港ドル",
+            (Lang::Ja, "GBP") => "英ポンド",
+            (Lang::Ja, "KRW") => "韓国ウォン",
+            (Lang::Ja, "AUD") => "豪ドル",
+            (Lang::Ja, "CAD") => "カナダドル",
+            (Lang::Ja, "SGD") => "シンガポールドル",
+            (Lang::Ja, "CHF") => "スイスフラン",
+            (Lang::Ja, "THB") => "タイバーツ",
+            (Lang::Ja, "VND") => "ベトナムドン",
+            (Lang::Ja, "MYR") => "リンギット",
+            (Lang::Ja, "NZD") => "NZドル",
+
+            (Lang::Ko, "TWD") => "대만 달러",
+            (Lang::Ko, "USD") => "미국 달러",
+            (Lang::Ko, "JPY") => "일본 엔",
+            (Lang::Ko, "CNY") => "중국 위안",
+            (Lang::Ko, "EUR") => "유로",
+            (Lang::Ko, "HKD") => "홍콩 달러",
+            (Lang::Ko, "GBP") => "영국 파운드",
+            (Lang::Ko, "KRW") => "한국 원",
+            (Lang::Ko, "AUD") => "호주 달러",
+            (Lang::Ko, "CAD") => "캐나다 달러",
+            (Lang::Ko, "SGD") => "싱가포르 달러",
+            (Lang::Ko, "CHF") => "스위스 프랑",
+            (Lang::Ko, "THB") => "태국 바트",
+            (Lang::Ko, "VND") => "베트남 동",
+            (Lang::Ko, "MYR") => "말레이시아 링깃",
+            (Lang::Ko, "NZD") => "뉴질랜드 달러",
+
+            (Lang::Es, "TWD") => "Dólar taiwanés",
+            (Lang::Es, "USD") => "Dólar EE.UU.",
+            (Lang::Es, "JPY") => "Yen japonés",
+            (Lang::Es, "CNY") => "Yuan chino",
+            (Lang::Es, "EUR") => "Euro",
+            (Lang::Es, "HKD") => "Dólar HK",
+            (Lang::Es, "GBP") => "Libra esterlina",
+            (Lang::Es, "KRW") => "Won surcoreano",
+            (Lang::Es, "AUD") => "Dólar australiano",
+            (Lang::Es, "CAD") => "Dólar canadiense",
+            (Lang::Es, "SGD") => "Dólar Singapur",
+            (Lang::Es, "CHF") => "Franco suizo",
+            (Lang::Es, "THB") => "Baht tailandés",
+            (Lang::Es, "VND") => "Dong vietnamita",
+            (Lang::Es, "MYR") => "Ringgit malayo",
+            (Lang::Es, "NZD") => "Dólar neozelandés",
+
+            (_, "TWD") => "New Taiwan Dollar",
+            (_, "USD") => "US Dollar",
+            (_, "JPY") => "Japanese Yen",
+            (_, "CNY") => "Chinese Yuan",
+            (_, "EUR") => "Euro",
+            (_, "HKD") => "Hong Kong Dollar",
+            (_, "GBP") => "British Pound",
+            (_, "KRW") => "South Korean Won",
+            (_, "AUD") => "Australian Dollar",
+            (_, "CAD") => "Canadian Dollar",
+            (_, "SGD") => "Singapore Dollar",
+            (_, "CHF") => "Swiss Franc",
+            (_, "THB") => "Thai Baht",
+            (_, "VND") => "Vietnamese Dong",
+            (_, "MYR") => "Malaysian Ringgit",
+            (_, "NZD") => "New Zealand Dollar",
+            _ => "",
+        }
+    }
+
+    pub fn fx_pair_name(self, base: &str, quote: &str) -> String {
+        let bn = self.currency_name(base);
+        let qn = self.currency_name(quote);
+        if !bn.is_empty() && !qn.is_empty() {
+            format!("{bn} / {qn}")
+        } else {
+            format!("{base} / {quote}")
         }
     }
 }

@@ -4,15 +4,17 @@
 //! - 雙緩衝（Double Buffering）GDI 繪製，視覺配色、卡片層次與圓角對齊原 egui 設計
 //! - 完整支援懸停回饋、手型游標、細緻捲軸、三種視窗模式、拖曳排序、持股收益與螢幕邊界保護
 
-use crate::config::{AppConfig, Market, MarketFilter, ViewMode, WindowRect};
-use crate::detail_window::{WM_APP_DETAIL_POS_SAVED, open_stock_detail_window};
+use crate::config::{AppConfig, FxPair, Market, MarketFilter, ViewMode, WindowRect};
+use crate::detail_window::{
+    WM_APP_DETAIL_POS_SAVED, close_all_detail_windows, open_stock_detail_window,
+};
 use crate::dialogs::{
-    open_add_stock_dialog, open_edit_position_dialog, open_settings_dialog,
-    open_update_prompt_dialog,
+    open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog, open_fx_converter_dialog,
+    open_settings_dialog, open_update_prompt_dialog,
 };
 use crate::i18n::{Lang, resolve_lang};
-use crate::market_hours::{TradingPeriod, UsPhase};
-use crate::quote::QuoteData;
+use crate::market_hours::{TradingPeriod, UsPhase, resolve_tw_open, resolve_us_phase};
+use crate::quote::{FxQuoteData, QuoteData, format_fx_change, format_fx_rate};
 use crate::updater::{UpdateCheckResult, check_for_updates, should_auto_check_update};
 use crate::win32_util::{
     apply_dark_title_bar, font_bold, font_regular, font_semibold, format_number, format_shares,
@@ -61,6 +63,53 @@ const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+
+/// 計算指定市場（台股或美股）的總未實現損益與報酬率，完整防範 NaN / Inf / 0 價 / -0.0 等例外
+fn compute_market_total_pnl(
+    watchlist: &[crate::config::StockItem],
+    quotes: &HashMap<String, QuoteData>,
+    market: Market,
+) -> Option<(f64, f64)> {
+    let mut total_cost = 0.0f64;
+    let mut total_val = 0.0f64;
+    for item in watchlist {
+        if item.market != market || !item.has_position() {
+            continue;
+        }
+        if !item.shares.is_finite() || !item.avg_cost.is_finite() {
+            continue;
+        }
+        let Some(q) = quotes.get(&item.key()) else {
+            continue;
+        };
+        if !q.price.is_finite() || q.price <= 0.0 {
+            continue;
+        }
+        let cost = item.shares * item.avg_cost;
+        let val = item.shares * q.price;
+        if !cost.is_finite() || cost <= 0.0 || !val.is_finite() || val <= 0.0 {
+            continue;
+        }
+        let next_cost = total_cost + cost;
+        let next_val = total_val + val;
+        if next_cost.is_finite() && next_val.is_finite() {
+            total_cost = next_cost;
+            total_val = next_val;
+        }
+    }
+    if !total_cost.is_finite() || total_cost <= 0.0 || !total_val.is_finite() {
+        return None;
+    }
+    let raw_profit = total_val - total_cost;
+    let raw_pct = (raw_profit / total_cost) * 100.0;
+    if !raw_profit.is_finite() || !raw_pct.is_finite() {
+        return None;
+    }
+    let profit = if raw_profit.abs() < 1e-9 { 0.0 } else { raw_profit };
+    let pct = if raw_pct.abs() < 1e-6 { 0.0 } else { raw_pct };
+    Some((profit, pct))
+}
 
 /// 將已儲存的視窗座標套用虛擬螢幕邊界保護（容許 Windows DWM 隱形邊框負座標）
 fn resolve_window_pos(saved: &WindowRect) -> (i32, i32) {
@@ -84,6 +133,15 @@ const CMD_CTX_UP: u32 = 1003;
 const CMD_CTX_DOWN: u32 = 1004;
 const CMD_CTX_DELETE: u32 = 1005;
 
+// 匯率卡片右鍵選單指令 ID
+const CMD_FX_CTX_CONVERT: u32 = 1101;
+const CMD_FX_CTX_WEB: u32 = 1102;
+const CMD_FX_CTX_BOT_WEB: u32 = 1107;
+const CMD_FX_CTX_TOP: u32 = 1103;
+const CMD_FX_CTX_UP: u32 = 1104;
+const CMD_FX_CTX_DOWN: u32 = 1105;
+const CMD_FX_CTX_DELETE: u32 = 1106;
+
 /// 畫面上可互動元件的命中目標
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HitTarget {
@@ -99,11 +157,17 @@ enum HitTarget {
     EditPos(usize),
     OpenQuote(usize),
     StockCard(usize),
+    FxConverterBar,
+    FxDragHandle(usize),
+    FxCard(usize),
 }
 
 impl HitTarget {
     fn is_button(self) -> bool {
-        !matches!(self, HitTarget::DragTitle | HitTarget::StockCard(_))
+        !matches!(
+            self,
+            HitTarget::DragTitle | HitTarget::StockCard(_) | HitTarget::FxCard(_)
+        )
     }
 }
 
@@ -160,6 +224,7 @@ struct AppState {
     hwnd: HWND,
     config: AppConfig,
     quotes: HashMap<String, QuoteData>,
+    fx_quotes: HashMap<String, FxQuoteData>,
     worker: Option<QuoteWorker>,
     worker_status: WorkerStatus,
     error_text: Option<String>,
@@ -176,6 +241,8 @@ struct AppState {
     hover_target: Option<HitTarget>,
     hover_card: Option<usize>,
     dragging_idx: Option<usize>,
+    dragging_fx_idx: Option<usize>,
+    drag_dirty: bool,
     tracking_mouse: bool,
     last_minimized: bool,
     is_focused: bool,
@@ -202,6 +269,20 @@ impl AppState {
     fn repaint(&self) {
         unsafe {
             InvalidateRect(self.hwnd, ptr::null(), 0);
+        }
+    }
+
+    /// 結束拖曳排序狀態；若拖曳期間有實際調整順序，於此時一次性存檔並同步
+    fn end_drag(&mut self) {
+        let was_dragging = self.dragging_idx.is_some() || self.dragging_fx_idx.is_some();
+        self.dragging_idx = None;
+        self.dragging_fx_idx = None;
+        if self.drag_dirty {
+            self.drag_dirty = false;
+            self.save_and_sync();
+        }
+        if was_dragging {
+            self.repaint();
         }
     }
 
@@ -380,12 +461,24 @@ impl AppState {
                     }
                     self.error_text = None;
                 }
+                WorkerEvent::FxUpdated(quotes) => {
+                    if !quotes.is_empty() {
+                        self.last_updated_hms = Some(Local::now().format("%H:%M:%S").to_string());
+                    }
+                    for (k, q) in quotes {
+                        self.fx_quotes.insert(k, q);
+                    }
+                    self.error_text = None;
+                }
                 WorkerEvent::MarketPeriods { tw, us } => {
                     self.tw_period = tw;
                     self.us_period = us;
                 }
                 WorkerEvent::Status(s) => {
                     self.worker_status = s;
+                    if matches!(s, WorkerStatus::Updated | WorkerStatus::IdleClosed) {
+                        self.error_text = None;
+                    }
                 }
                 WorkerEvent::Error(e) => {
                     self.error_text = Some(e);
@@ -403,9 +496,9 @@ impl AppState {
             .iter()
             .enumerate()
             .filter(|(_, item)| match self.config.market_filter {
-                MarketFilter::All => true,
                 MarketFilter::TwOnly => item.market == Market::Tw,
                 MarketFilter::UsOnly => item.market == Market::Us,
+                MarketFilter::FxOnly => false,
             })
             .map(|(i, _)| i)
             .collect()
@@ -461,6 +554,14 @@ impl AppState {
     }
 
     fn show_context_menu(&mut self, idx: usize) {
+        if idx >= self.config.watchlist.len() {
+            return;
+        }
+        let vis = self.visible_indices();
+        let vis_pos = vis.iter().position(|&i| i == idx);
+        let top_vis_idx = vis.first().copied();
+        let prev_vis_idx = vis_pos.and_then(|p| if p > 0 { Some(vis[p - 1]) } else { None });
+        let next_vis_idx = vis_pos.and_then(|p| vis.get(p + 1).copied());
         let lang = self.lang();
         unsafe {
             let menu = CreatePopupMenu();
@@ -472,12 +573,14 @@ impl AppState {
                 AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
             };
             add_item(CMD_CTX_EDIT, lang.ctx_edit_position());
-            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-            add_item(CMD_CTX_TOP, lang.ctx_pin_top());
-            if idx > 0 {
+            if prev_vis_idx.is_some() || next_vis_idx.is_some() {
+                AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            }
+            if prev_vis_idx.is_some() {
+                add_item(CMD_CTX_TOP, lang.ctx_pin_top());
                 add_item(CMD_CTX_UP, lang.ctx_move_up());
             }
-            if idx + 1 < self.config.watchlist.len() {
+            if next_vis_idx.is_some() {
                 add_item(CMD_CTX_DOWN, lang.ctx_move_down());
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -499,24 +602,121 @@ impl AppState {
 
             match cmd {
                 CMD_CTX_EDIT => self.open_edit_position(idx),
-                CMD_CTX_TOP if idx > 0 => {
-                    let it = self.config.watchlist.remove(idx);
-                    self.config.watchlist.insert(0, it);
-                    self.save_and_sync();
-                    self.repaint();
+                CMD_CTX_TOP => {
+                    if let Some(target_pos) = top_vis_idx {
+                        if idx > target_pos && idx < self.config.watchlist.len() {
+                            let it = self.config.watchlist.remove(idx);
+                            self.config.watchlist.insert(target_pos, it);
+                            self.save_and_sync();
+                            self.repaint();
+                        }
+                    }
                 }
-                CMD_CTX_UP if idx > 0 => {
-                    self.config.watchlist.swap(idx, idx - 1);
-                    self.save_and_sync();
-                    self.repaint();
+                CMD_CTX_UP => {
+                    if let Some(prev) = prev_vis_idx {
+                        self.config.watchlist.swap(idx, prev);
+                        self.save_and_sync();
+                        self.repaint();
+                    }
                 }
-                CMD_CTX_DOWN if idx + 1 < self.config.watchlist.len() => {
-                    self.config.watchlist.swap(idx, idx + 1);
-                    self.save_and_sync();
-                    self.repaint();
+                CMD_CTX_DOWN => {
+                    if let Some(next) = next_vis_idx {
+                        self.config.watchlist.swap(idx, next);
+                        self.save_and_sync();
+                        self.repaint();
+                    }
                 }
                 CMD_CTX_DELETE if idx < self.config.watchlist.len() => {
                     self.config.watchlist.remove(idx);
+                    self.hover_card = None;
+                    self.save_and_sync();
+                    self.repaint();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn open_fx_converter_for(&self, idx: Option<usize>) {
+        let pair = idx
+            .and_then(|i| self.config.fx_watchlist.get(i))
+            .or_else(|| self.config.fx_watchlist.first())
+            .cloned()
+            .unwrap_or_else(|| FxPair::new("USD", "TWD"));
+        open_fx_converter_dialog(self.hwnd, &pair, &self.fx_quotes, &self.config);
+    }
+
+    fn show_fx_context_menu(&mut self, idx: usize) {
+        if idx >= self.config.fx_watchlist.len() {
+            return;
+        }
+        let lang = self.lang();
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            let add_item = |id: u32, text: &str| {
+                let w = to_wide(text);
+                AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
+            };
+            add_item(CMD_FX_CTX_CONVERT, lang.ctx_fx_convert());
+            add_item(CMD_FX_CTX_WEB, lang.ctx_fx_open_web());
+            add_item(CMD_FX_CTX_BOT_WEB, lang.ctx_fx_open_bot_web());
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            if idx > 0 {
+                add_item(CMD_FX_CTX_TOP, lang.ctx_pin_top());
+                add_item(CMD_FX_CTX_UP, lang.ctx_move_up());
+            }
+            if idx + 1 < self.config.fx_watchlist.len() {
+                add_item(CMD_FX_CTX_DOWN, lang.ctx_move_down());
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            add_item(CMD_FX_CTX_DELETE, lang.ctx_delete());
+
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                ptr::null(),
+            ) as u32;
+            DestroyMenu(menu);
+
+            match cmd {
+                CMD_FX_CTX_CONVERT => self.open_fx_converter_for(Some(idx)),
+                CMD_FX_CTX_WEB => {
+                    if let Some(p) = self.config.fx_watchlist.get(idx) {
+                        let url = format!("https://finance.yahoo.com/quote/{}", p.yahoo_symbol());
+                        open_url_in_browser(&url);
+                    }
+                }
+                CMD_FX_CTX_BOT_WEB => {
+                    open_url_in_browser("https://rate.bot.com.tw/xrt?Lang=zh-TW");
+                }
+                CMD_FX_CTX_TOP if idx > 0 => {
+                    let it = self.config.fx_watchlist.remove(idx);
+                    self.config.fx_watchlist.insert(0, it);
+                    self.save_and_sync();
+                    self.repaint();
+                }
+                CMD_FX_CTX_UP if idx > 0 => {
+                    self.config.fx_watchlist.swap(idx, idx - 1);
+                    self.save_and_sync();
+                    self.repaint();
+                }
+                CMD_FX_CTX_DOWN if idx + 1 < self.config.fx_watchlist.len() => {
+                    self.config.fx_watchlist.swap(idx, idx + 1);
+                    self.save_and_sync();
+                    self.repaint();
+                }
+                CMD_FX_CTX_DELETE if idx < self.config.fx_watchlist.len() => {
+                    self.config.fx_watchlist.remove(idx);
                     self.hover_card = None;
                     self.save_and_sync();
                     self.repaint();
@@ -759,11 +959,10 @@ impl AppState {
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
             );
 
-            let now_ts = Utc::now().timestamp();
-            let tw_is_open = self.tw_period.is_some_and(|tp| tp.is_tw_open(now_ts));
-            let us_phase = self.us_period.map_or(UsPhase::Closed, |tp| {
-                tp.us_phase(now_ts, self.config.include_us_extended)
-            });
+            let now_utc = Utc::now();
+            let tw_is_open = resolve_tw_open(self.tw_period, now_utc);
+            let us_phase =
+                resolve_us_phase(self.us_period, now_utc, self.config.include_us_extended);
             let open_dot_col = if dark { rgb(52, 211, 130) } else { rgb(22, 163, 74) };
             let ext_dot_col = if dark { rgb(250, 204, 21) } else { rgb(202, 138, 4) };
 
@@ -803,16 +1002,16 @@ impl AppState {
             y += self.sc(6);
 
             // ----------------------------------------------------------------
-            // 2. 分頁篩選（所有模式皆可切換全部/台股/美股）與排序列（標準模式）
+            // 2. 分頁篩選（所有模式皆可切換台股/美股/匯率，樣式照舊）
             // ----------------------------------------------------------------
             {
                 let bar_h = self.sc(22);
                 let mut fx = pad;
                 let base_tab_w = self.sc(if is_compact { 42 } else { 48 });
                 for (f, lbl) in [
-                    (MarketFilter::All, lang.filter_all()),
                     (MarketFilter::TwOnly, lang.filter_tw()),
                     (MarketFilter::UsOnly, lang.filter_us()),
+                    (MarketFilter::FxOnly, lang.filter_fx()),
                 ] {
                     let dot_col = match f {
                         MarketFilter::TwOnly if tw_is_open => Some(open_dot_col),
@@ -871,29 +1070,82 @@ impl AppState {
 
                 y += bar_h + self.sc(6);
 
-                // 總收益摘要列（所有模式皆顯示，若有任一檔持股）
-                let mut tw_cost = 0.0;
-                let mut tw_val = 0.0;
-                let mut us_cost = 0.0;
-                let mut us_val = 0.0;
-                for item in &self.config.watchlist {
-                    if !item.has_position() {
-                        continue;
+                if self.config.market_filter == MarketFilter::FxOnly {
+                    // 快速換匯計算機入口列（標準模式顯示）
+                    if !is_compact {
+                        let bar2_h = self.sc(26);
+                        let conv_r = RECT {
+                            left: pad,
+                            top: y,
+                            right: width - pad,
+                            bottom: y + bar2_h,
+                        };
+                        let conv_hov = hover_target == Some(HitTarget::FxConverterBar);
+                        let conv_fill = if conv_hov { card_hover } else { card_col };
+                        let conv_bd = if conv_hov { accent_blue } else { card_border };
+                        draw_round_box(mem_dc, &conv_r, conv_fill, conv_bd, self.sc(6));
+
+                        let sample_txt = self
+                            .config
+                            .fx_watchlist
+                            .first()
+                            .and_then(|p| {
+                                self.fx_quotes.get(&p.key()).map(|q| {
+                                    format!(
+                                        "⇄ {}   1 {} ≈ {} {}",
+                                        lang.fx_converter_title(),
+                                        p.base,
+                                        format_fx_rate(q.rate),
+                                        p.quote
+                                    )
+                                })
+                            })
+                            .unwrap_or_else(|| format!("⇄ {}", lang.fx_converter_title()));
+
+                        let txt_r = RECT {
+                            left: conv_r.left + self.sc(8),
+                            top: conv_r.top,
+                            right: conv_r.right - self.sc(20),
+                            bottom: conv_r.bottom,
+                        };
+                        draw_text(
+                            mem_dc,
+                            &sample_txt,
+                            &txt_r,
+                            self.fonts.small,
+                            if conv_hov { text_primary } else { text_muted },
+                            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                        );
+                        let chev_r = RECT {
+                            left: conv_r.right - self.sc(18),
+                            top: conv_r.top,
+                            right: conv_r.right - self.sc(6),
+                            bottom: conv_r.bottom,
+                        };
+                        draw_text(
+                            mem_dc,
+                            "›",
+                            &chev_r,
+                            self.fonts.body,
+                            text_muted,
+                            DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                        );
+                        self.hits.push(HitRect {
+                            rect: conv_r,
+                            target: HitTarget::FxConverterBar,
+                        });
+                        y += bar2_h + self.sc(6);
                     }
-                    if let Some(q) = self.quotes.get(&item.key()) {
-                        match item.market {
-                            Market::Tw => {
-                                tw_cost += item.shares * item.avg_cost;
-                                tw_val += item.shares * q.price;
-                            }
-                            Market::Us => {
-                                us_cost += item.shares * item.avg_cost;
-                                us_val += item.shares * q.price;
-                            }
-                        }
-                    }
-                }
-                if tw_cost > 0.0 || us_cost > 0.0 {
+                } else {
+                // 總收益摘要列（依目前分頁獨立顯示 TWD 或 USD）
+                let active_market = match self.config.market_filter {
+                    MarketFilter::TwOnly => Market::Tw,
+                    MarketFilter::UsOnly => Market::Us,
+                    MarketFilter::FxOnly => unreachable!(),
+                };
+                if let Some((p, pct)) =
+                    compute_market_total_pnl(&self.config.watchlist, &self.quotes, active_market)
+                {
                     let sum_h = self.sc(26);
                     let sum_r = RECT {
                         left: pad,
@@ -902,24 +1154,21 @@ impl AppState {
                         bottom: y + sum_h,
                     };
                     draw_round_box(mem_dc, &sum_r, card_col, card_border, self.sc(6));
-                    let mut parts = vec![lang.label_total_pnl().to_string()];
                     let sum_col = if dark {
                         rgb(250, 204, 72)
                     } else {
                         rgb(180, 118, 8)
                     };
-                    if tw_cost > 0.0 {
-                        let p = tw_val - tw_cost;
-                        let pct = (p / tw_cost) * 100.0;
-                        let sign = if p > 0.0 { "+" } else { "" };
-                        parts.push(format!("TWD {sign}{} ({sign}{pct:.2}%)", format_number(p, 0)));
-                    }
-                    if us_cost > 0.0 {
-                        let p = us_val - us_cost;
-                        let pct = (p / us_cost) * 100.0;
-                        let sign = if p > 0.0 { "+" } else { "" };
-                        parts.push(format!("USD {sign}{} ({sign}{pct:.2}%)", format_number(p, 2)));
-                    }
+                    let (cur_code, dec) = match active_market {
+                        Market::Tw => ("TWD", 0),
+                        Market::Us => ("USD", 2),
+                    };
+                    let sign = if p > 0.0 { "+" } else { "" };
+                    let summary_txt = format!(
+                        "{}  |  {cur_code} {sign}{} ({sign}{pct:.2}%)",
+                        lang.label_total_pnl(),
+                        format_number(p, dec)
+                    );
                     let txt_r = RECT {
                         left: sum_r.left + self.sc(8),
                         top: sum_r.top,
@@ -928,7 +1177,7 @@ impl AppState {
                     };
                     draw_text(
                         mem_dc,
-                        &parts.join("  |  "),
+                        &summary_txt,
                         &txt_r,
                         self.fonts.small,
                         sum_col,
@@ -936,10 +1185,11 @@ impl AppState {
                     );
                     y += sum_h + self.sc(6);
                 }
+                }
             }
 
             // ----------------------------------------------------------------
-            // 3. 自選股捲動清單卡片（帶裁切區域與細緻捲軸）
+            // 3. 自選股／匯率捲動清單卡片（帶裁切區域與細緻捲軸）
             // ----------------------------------------------------------------
             let bottom_bar_h = if mode == ViewMode::FloatingWidget {
                 0
@@ -948,15 +1198,273 @@ impl AppState {
             };
             let list_top = y;
             let list_bottom = (height - bottom_bar_h - self.sc(4)).max(list_top + self.sc(40));
+
+            if self.config.market_filter == MarketFilter::FxOnly {
+                let fx_badge_bg = if dark { rgb(18, 72, 64) } else { rgb(209, 250, 229) };
+                let fx_badge_fg = if dark { rgb(52, 211, 153) } else { rgb(5, 150, 105) };
+                let gap = self.sc(if is_compact { 6 } else { 7 });
+                let card_h = self.sc(if is_compact { 48 } else { 54 });
+                let total_h = (self.config.fx_watchlist.len() as i32) * (card_h + gap);
+                let view_h = (list_bottom - list_top).max(1);
+                self.max_scroll = (total_h - view_h).max(0);
+                self.scroll_y = self.scroll_y.clamp(0, self.max_scroll);
+
+                let sb_reserve = if self.max_scroll > 0 { self.sc(8) } else { 0 };
+                let card_right_edge = width - pad - sb_reserve;
+
+                let saved_dc = SaveDC(mem_dc);
+                IntersectClipRect(mem_dc, 0, list_top, width, list_bottom);
+
+                fn push_fx_clipped_hit(
+                    hits: &mut Vec<HitRect>,
+                    r: RECT,
+                    clip_top: i32,
+                    clip_bottom: i32,
+                    target: HitTarget,
+                ) {
+                    let top = r.top.max(clip_top);
+                    let bottom = r.bottom.min(clip_bottom);
+                    if bottom > top && r.right > r.left {
+                        hits.push(HitRect {
+                            rect: RECT {
+                                left: r.left,
+                                top,
+                                right: r.right,
+                                bottom,
+                            },
+                            target,
+                        });
+                    }
+                }
+
+                if self.config.fx_watchlist.is_empty() {
+                    let empty_r = RECT {
+                        left: pad,
+                        top: list_top,
+                        right: width - pad,
+                        bottom: list_bottom,
+                    };
+                    draw_text(
+                        mem_dc,
+                        lang.empty_fx_watchlist(),
+                        &empty_r,
+                        self.fonts.body,
+                        text_muted,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                    );
+                } else {
+                    let mut cy = list_top - self.scroll_y;
+                    for (idx, pair) in self.config.fx_watchlist.iter().enumerate() {
+                        let key = pair.key();
+                        let quote = self.fx_quotes.get(&key);
+
+                        if cy + card_h >= list_top && cy <= list_bottom {
+                            let card_r = RECT {
+                                left: pad,
+                                top: cy,
+                                right: card_right_edge,
+                                bottom: cy + card_h,
+                            };
+                            let is_hovered = self.hover_card == Some(idx);
+                            let fill_c = if is_hovered { card_hover } else { card_col };
+                            let border_c = if self.dragging_fx_idx == Some(idx) {
+                                accent_blue
+                            } else if is_hovered {
+                                if dark { rgb(66, 80, 108) } else { rgb(180, 198, 224) }
+                            } else {
+                                card_border
+                            };
+                            draw_round_box(mem_dc, &card_r, fill_c, border_c, self.sc(8));
+                            push_fx_clipped_hit(
+                                &mut self.hits,
+                                card_r,
+                                list_top,
+                                list_bottom,
+                                HitTarget::FxCard(idx),
+                            );
+
+                            let mut lx = card_r.left + self.sc(10);
+                            if !is_compact {
+                                let drag_r = RECT {
+                                    left: lx - self.sc(2),
+                                    top: card_r.top + self.sc(10),
+                                    right: lx + self.sc(16),
+                                    bottom: card_r.top + self.sc(38),
+                                };
+                                draw_text(
+                                    mem_dc,
+                                    "☰",
+                                    &drag_r,
+                                    self.fonts.small,
+                                    text_muted,
+                                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                                );
+                                push_fx_clipped_hit(
+                                    &mut self.hits,
+                                    drag_r,
+                                    list_top,
+                                    list_bottom,
+                                    HitTarget::FxDragHandle(idx),
+                                );
+                                lx += self.sc(22);
+                            }
+
+                            let row1_top = card_r.top + self.sc(6);
+                            let row1_h = self.sc(20);
+                            let mut sx = lx;
+                            if !is_compact {
+                                let badge_r = RECT {
+                                    left: sx,
+                                    top: row1_top + self.sc(2),
+                                    right: sx + self.sc(24),
+                                    bottom: row1_top + row1_h - self.sc(2),
+                                };
+                                draw_round_box(mem_dc, &badge_r, fx_badge_bg, fx_badge_bg, self.sc(4));
+                                draw_text(
+                                    mem_dc,
+                                    "FX",
+                                    &badge_r,
+                                    self.fonts.badge,
+                                    fx_badge_fg,
+                                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                                );
+                                sx += self.sc(30);
+                            }
+
+                            let mid_x = card_r.left + (card_r.right - card_r.left) / 2 + self.sc(8);
+                            let code_r = RECT {
+                                left: sx,
+                                top: row1_top,
+                                right: mid_x,
+                                bottom: row1_top + row1_h,
+                            };
+                            draw_text(
+                                mem_dc,
+                                &key,
+                                &code_r,
+                                self.fonts.name,
+                                text_primary,
+                                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                            );
+
+                            let pair_name = lang.fx_pair_name(&pair.base, &pair.quote);
+                            let name_r = RECT {
+                                left: lx,
+                                top: row1_top + row1_h + self.sc(1),
+                                right: mid_x,
+                                bottom: row1_top + row1_h + self.sc(18),
+                            };
+                            draw_text(
+                                mem_dc,
+                                &pair_name,
+                                &name_r,
+                                self.fonts.small,
+                                text_muted,
+                                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                            );
+
+                            let right_pad = card_r.right - self.sc(10);
+                            let right_left = mid_x - self.sc(18);
+                            if let Some(q) = quote {
+                                let pcol = self.price_color(Market::Tw, q.change);
+                                let rate_r = RECT {
+                                    left: right_left,
+                                    top: row1_top,
+                                    right: right_pad,
+                                    bottom: row1_top + row1_h,
+                                };
+                                draw_text(
+                                    mem_dc,
+                                    &format_fx_rate(q.rate),
+                                    &rate_r,
+                                    self.fonts.price,
+                                    pcol,
+                                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                                );
+
+                                let sign = if q.change_percent > 0.0 { "+" } else { "" };
+                                let chg_str = if is_compact {
+                                    format!("{sign}{:.2}%", q.change_percent)
+                                } else {
+                                    format!(
+                                        "{} ({sign}{:.2}%)",
+                                        format_fx_change(q.change, q.rate),
+                                        q.change_percent
+                                    )
+                                };
+                                let chg_r = RECT {
+                                    left: right_left,
+                                    top: row1_top + row1_h + self.sc(1),
+                                    right: right_pad,
+                                    bottom: row1_top + row1_h + self.sc(18),
+                                };
+                                draw_text(
+                                    mem_dc,
+                                    &chg_str,
+                                    &chg_r,
+                                    self.fonts.small,
+                                    pcol,
+                                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                                );
+                            } else {
+                                let wait_r = RECT {
+                                    left: right_left,
+                                    top: row1_top,
+                                    right: right_pad,
+                                    bottom: row1_top + row1_h,
+                                };
+                                draw_text(
+                                    mem_dc,
+                                    "--",
+                                    &wait_r,
+                                    self.fonts.price,
+                                    text_muted,
+                                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                                );
+                            }
+                        }
+
+                        cy += card_h + gap;
+                    }
+                }
+
+                // 細緻捲軸（僅在 FX 內容超出高度時顯示）
+                if self.max_scroll > 0 {
+                    let sb_w = self.sc(4).max(3);
+                    let sb_x = width - pad - sb_w;
+                    let thumb_h = ((view_h as f32 * view_h as f32) / total_h.max(1) as f32)
+                        .round()
+                        .clamp(self.sc(24) as f32, view_h as f32)
+                        as i32;
+                    let track_span = (view_h - thumb_h).max(1);
+                    let thumb_y = list_top
+                        + ((self.scroll_y as f32 / self.max_scroll as f32) * track_span as f32)
+                            .round() as i32;
+                    let thumb_r = RECT {
+                        left: sb_x,
+                        top: thumb_y,
+                        right: sb_x + sb_w,
+                        bottom: thumb_y + thumb_h,
+                    };
+                    let sb_col = if dark { rgb(66, 78, 100) } else { rgb(184, 194, 210) };
+                    draw_round_box(mem_dc, &thumb_r, sb_col, sb_col, sb_w);
+                }
+
+                RestoreDC(mem_dc, saved_dc);
+            } else {
             let indices = self.visible_indices();
 
-            let allow_drag = self.config.market_filter == MarketFilter::All && !is_compact;
+            let allow_drag = !is_compact;
 
             let gap = self.sc(if is_compact { 6 } else { 7 });
             let mut total_h = 0;
             for &idx in &indices {
                 let item = &self.config.watchlist[idx];
-                let has_pnl = item.has_position() && self.quotes.contains_key(&item.key());
+                let has_pnl = self
+                    .quotes
+                    .get(&item.key())
+                    .and_then(|q| item.pnl(q.price))
+                    .is_some();
                 let card_h = self.sc(if is_compact {
                     if has_pnl { 72 } else { 48 }
                 } else if has_pnl {
@@ -1020,7 +1528,7 @@ impl AppState {
                 for &idx in &indices {
                     let item = &self.config.watchlist[idx];
                     let quote = self.quotes.get(&item.key());
-                    let has_pnl = item.has_position() && quote.is_some();
+                    let has_pnl = quote.and_then(|q| item.pnl(q.price)).is_some();
                     let card_h = self.sc(if is_compact {
                         if has_pnl { 72 } else { 48 }
                     } else if has_pnl {
@@ -1409,15 +1917,19 @@ impl AppState {
                             if !ohl.is_empty() {
                                 lines.push(ohl.join("  "));
                             }
-                            if item.has_position() {
-                                let dec = if item.market == Market::Tw { 0 } else { 2 };
-                                lines.push(format!(
-                                    "{}{}  {}{}",
-                                    lang.label_cost_basis(),
-                                    format_number(item.shares * item.avg_cost, dec),
-                                    lang.label_market_value(),
-                                    format_number(item.shares * q.price, dec)
-                                ));
+                            if item.pnl(q.price).is_some() {
+                                let cost_basis = item.shares * item.avg_cost;
+                                let market_val = item.shares * q.price;
+                                if cost_basis.is_finite() && market_val.is_finite() {
+                                    let dec = if item.market == Market::Tw { 0 } else { 2 };
+                                    lines.push(format!(
+                                        "{}{}  {}{}",
+                                        lang.label_cost_basis(),
+                                        format_number(cost_basis, dec),
+                                        lang.label_market_value(),
+                                        format_number(market_val, dec)
+                                    ));
+                                }
                             }
                             lines.push(lang.source_updated(q.source, &q.updated_at));
 
@@ -1456,6 +1968,7 @@ impl AppState {
                         }
                     }
                 }
+            }
             }
 
             // ----------------------------------------------------------------
@@ -1643,9 +2156,9 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_APP_DETAIL_POS_SAVED => {
             if lparam != 0 {
-                let payload = unsafe { Box::from_raw(lparam as *mut (f64, f64)) };
-                let (shares, avg_cost) = *payload;
-                if let Some(target) = st.config.watchlist.get_mut(wparam) {
+                let payload = unsafe { Box::from_raw(lparam as *mut (String, f64, f64)) };
+                let (key, shares, avg_cost) = *payload;
+                if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == key) {
                     target.shares = shares;
                     target.avg_cost = avg_cost;
                     st.save_and_sync();
@@ -1685,7 +2198,12 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_KILLFOCUS => {
             st.is_focused = false;
+            st.end_drag();
             st.sync_keep_awake();
+            0
+        }
+        WM_CAPTURECHANGED => {
+            st.end_drag();
             0
         }
         WM_SIZE => {
@@ -1736,7 +2254,22 @@ unsafe extern "system" fn main_wndproc(
                 }
             }
 
-            if let Some(from_idx) = st.dragging_idx {
+            if let Some(from_idx) = st.dragging_fx_idx {
+                if let Some(HitTarget::FxCard(to_idx) | HitTarget::FxDragHandle(to_idx)) =
+                    st.hit_test(x, y)
+                {
+                    if from_idx != to_idx
+                        && from_idx < st.config.fx_watchlist.len()
+                        && to_idx < st.config.fx_watchlist.len()
+                    {
+                        let item = st.config.fx_watchlist.remove(from_idx);
+                        st.config.fx_watchlist.insert(to_idx, item);
+                        st.dragging_fx_idx = Some(to_idx);
+                        st.drag_dirty = true;
+                        st.repaint();
+                    }
+                }
+            } else if let Some(from_idx) = st.dragging_idx {
                 if let Some(
                     HitTarget::StockCard(to_idx)
                     | HitTarget::DragHandle(to_idx)
@@ -1750,7 +2283,7 @@ unsafe extern "system" fn main_wndproc(
                         let item = st.config.watchlist.remove(from_idx);
                         st.config.watchlist.insert(to_idx, item);
                         st.dragging_idx = Some(to_idx);
-                        st.save_and_sync();
+                        st.drag_dirty = true;
                         st.repaint();
                     }
                 }
@@ -1761,7 +2294,9 @@ unsafe extern "system" fn main_wndproc(
                         HitTarget::StockCard(i)
                         | HitTarget::EditPos(i)
                         | HitTarget::OpenQuote(i)
-                        | HitTarget::DragHandle(i),
+                        | HitTarget::DragHandle(i)
+                        | HitTarget::FxCard(i)
+                        | HitTarget::FxDragHandle(i),
                     ) => Some(i),
                     _ => None,
                 };
@@ -1819,16 +2354,27 @@ unsafe extern "system" fn main_wndproc(
                     st.repaint();
                 }
                 Some(HitTarget::AddStock) => {
-                    let added = open_add_stock_dialog(hwnd, &st.config);
-                    if !added.is_empty() {
-                        for item in added {
-                            let k = item.key();
-                            if !st.config.watchlist.iter().any(|x| x.key() == k) {
-                                st.config.watchlist.push(item);
+                    if st.config.market_filter == MarketFilter::FxOnly {
+                        if let Some(pair) = open_add_fx_dialog(hwnd, &st.config) {
+                            let k = pair.key();
+                            if !st.config.fx_watchlist.iter().any(|x| x.key() == k) {
+                                st.config.fx_watchlist.push(pair);
+                                st.save_and_sync();
+                                st.repaint();
                             }
                         }
-                        st.save_and_sync();
-                        st.repaint();
+                    } else {
+                        let added = open_add_stock_dialog(hwnd, &st.config);
+                        if !added.is_empty() {
+                            for item in added {
+                                let k = item.key();
+                                if !st.config.watchlist.iter().any(|x| x.key() == k) {
+                                    st.config.watchlist.push(item);
+                                }
+                            }
+                            st.save_and_sync();
+                            st.repaint();
+                        }
                     }
                 }
                 Some(HitTarget::Settings) => {
@@ -1846,10 +2392,32 @@ unsafe extern "system" fn main_wndproc(
                     SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 },
                 Some(HitTarget::Filter(f)) => {
-                    st.config.market_filter = f;
-                    st.scroll_y = 0;
-                    st.save_and_sync();
-                    st.repaint();
+                    if st.config.market_filter != f {
+                        st.config.market_filter = f;
+                        st.scroll_y = 0;
+                        st.hover_card = None;
+                        st.error_text = None;
+                        let needs_initial = match f {
+                            MarketFilter::TwOnly => st
+                                .config
+                                .watchlist
+                                .iter()
+                                .any(|s| s.market == Market::Tw && !st.quotes.contains_key(&s.key())),
+                            MarketFilter::UsOnly => st
+                                .config
+                                .watchlist
+                                .iter()
+                                .any(|s| s.market == Market::Us && !st.quotes.contains_key(&s.key())),
+                            MarketFilter::FxOnly => {
+                                st.fx_quotes.is_empty() && !st.config.fx_watchlist.is_empty()
+                            }
+                        };
+                        if needs_initial {
+                            st.worker_status = WorkerStatus::Updating;
+                        }
+                        st.save_and_sync();
+                        st.repaint();
+                    }
                 }
                 Some(HitTarget::EditPos(idx)) => {
                     st.open_edit_position(idx);
@@ -1867,17 +2435,26 @@ unsafe extern "system" fn main_wndproc(
                     }
                     st.repaint();
                 }
+                Some(HitTarget::FxConverterBar) => {
+                    st.open_fx_converter_for(None);
+                }
+                Some(HitTarget::FxDragHandle(idx)) => {
+                    st.dragging_fx_idx = Some(idx);
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    st.repaint();
+                }
                 _ => {}
             }
             0
         }
         WM_LBUTTONUP => {
-            if st.dragging_idx.is_some() {
-                st.dragging_idx = None;
+            if st.dragging_idx.is_some() || st.dragging_fx_idx.is_some() {
                 unsafe {
                     ReleaseCapture();
                 }
-                st.repaint();
+                st.end_drag();
             }
             0
         }
@@ -1892,14 +2469,19 @@ unsafe extern "system" fn main_wndproc(
         WM_RBUTTONUP => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            if let Some(
-                HitTarget::StockCard(idx)
-                | HitTarget::EditPos(idx)
-                | HitTarget::OpenQuote(idx)
-                | HitTarget::DragHandle(idx),
-            ) = st.hit_test(x, y)
-            {
-                st.show_context_menu(idx);
+            match st.hit_test(x, y) {
+                Some(
+                    HitTarget::StockCard(idx)
+                    | HitTarget::EditPos(idx)
+                    | HitTarget::OpenQuote(idx)
+                    | HitTarget::DragHandle(idx),
+                ) => {
+                    st.show_context_menu(idx);
+                }
+                Some(HitTarget::FxCard(idx) | HitTarget::FxDragHandle(idx)) => {
+                    st.show_fx_context_menu(idx);
+                }
+                _ => {}
             }
             0
         }
@@ -1912,6 +2494,7 @@ unsafe extern "system" fn main_wndproc(
             0
         }
         WM_DESTROY => {
+            close_all_detail_windows();
             if st.preventing_sleep {
                 st.preventing_sleep = false;
                 set_prevent_sleep(false);
@@ -1989,6 +2572,7 @@ pub fn run_win32_app() {
             hwnd,
             config: initial_cfg.clone(),
             quotes: HashMap::new(),
+            fx_quotes: HashMap::new(),
             worker: None,
             worker_status: WorkerStatus::Initializing,
             error_text: None,
@@ -2003,6 +2587,8 @@ pub fn run_win32_app() {
             hover_target: None,
             hover_card: None,
             dragging_idx: None,
+            dragging_fx_idx: None,
+            drag_dirty: false,
             tracking_mouse: false,
             last_minimized: false,
             is_focused: false,
@@ -2040,5 +2626,76 @@ pub fn run_win32_app() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::StockItem;
+
+    fn mk_quote(sym: &str, market: Market, price: f64) -> QuoteData {
+        QuoteData {
+            symbol: sym.into(),
+            display_name: sym.into(),
+            market,
+            price,
+            prev_close: price,
+            change: 0.0,
+            change_percent: 0.0,
+            open: None,
+            high: None,
+            low: None,
+            volume: None,
+            updated_at: "12:00:00".into(),
+            source: "Test",
+            trading_period: None,
+            intraday_points: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_market_total_pnl_separation_and_edge_cases() {
+        let watchlist = vec![
+            StockItem { symbol: "2330".into(), name: "TSMC".into(), market: Market::Tw, shares: 1000.0, avg_cost: 900.0 },
+            // 零價與 NaN 報價應被安全忽略，不造成 -100% 或 NaN
+            StockItem { symbol: "2317".into(), name: "HH".into(), market: Market::Tw, shares: 1000.0, avg_cost: 150.0 },
+            StockItem { symbol: "0050".into(), name: "0050".into(), market: Market::Tw, shares: f64::NAN, avg_cost: 100.0 },
+            StockItem { symbol: "NVDA".into(), name: "NVDA".into(), market: Market::Us, shares: 10.0, avg_cost: 100.0 },
+            // 尚無報價之持股應被忽略
+            StockItem { symbol: "AAPL".into(), name: "AAPL".into(), market: Market::Us, shares: 5.0, avg_cost: 200.0 },
+            // 無限大溢位應被忽略
+            StockItem { symbol: "OVF".into(), name: "OVF".into(), market: Market::Us, shares: 1e308, avg_cost: 1e10 },
+        ];
+        let mut quotes = HashMap::new();
+        quotes.insert("Tw:2330".into(), mk_quote("2330", Market::Tw, 1000.0));
+        quotes.insert("Tw:2317".into(), mk_quote("2317", Market::Tw, 0.0));
+        quotes.insert("Tw:0050".into(), mk_quote("0050", Market::Tw, f64::NAN));
+        quotes.insert("Us:NVDA".into(), mk_quote("NVDA", Market::Us, 120.0));
+        quotes.insert("Us:OVF".into(), mk_quote("OVF", Market::Us, 10.0));
+
+        // 台股獨立計算：僅計入 2330（+100,000, +11.11%）
+        let (tw_p, tw_pct) = compute_market_total_pnl(&watchlist, &quotes, Market::Tw).unwrap();
+        assert!((tw_p - 100_000.0).abs() < 1e-6);
+        assert!((tw_pct - (100_000.0 / 900_000.0) * 100.0).abs() < 1e-6);
+
+        // 美股獨立計算：僅計入 NVDA（+200, +20.00%）
+        let (us_p, us_pct) = compute_market_total_pnl(&watchlist, &quotes, Market::Us).unwrap();
+        assert!((us_p - 200.0).abs() < 1e-6);
+        assert!((us_pct - 20.0).abs() < 1e-6);
+
+        // -0.0 正規化檢查
+        let eq_list = vec![StockItem { symbol: "2330".into(), name: "TSMC".into(), market: Market::Tw, shares: 10.0, avg_cost: 100.0 }];
+        let mut eq_q = HashMap::new();
+        eq_q.insert("Tw:2330".into(), mk_quote("2330", Market::Tw, 100.0 - 1e-13));
+        let (p0, pct0) = compute_market_total_pnl(&eq_list, &eq_q, Market::Tw).unwrap();
+        assert_eq!(p0, 0.0);
+        assert!(!p0.is_sign_negative());
+        assert_eq!(pct0, 0.0);
+        assert!(!pct0.is_sign_negative());
+
+        // 無有效持股或無報價回傳 None
+        assert_eq!(compute_market_total_pnl(&[], &quotes, Market::Tw), None);
+        assert_eq!(compute_market_total_pnl(&watchlist, &HashMap::new(), Market::Us), None);
     }
 }
