@@ -17,6 +17,7 @@
   - **視窗位置記憶**：包含標準模式與浮動模式獨立記憶、支援 Windows DWM 隱形邊框負座標、浮動 `✕` 須走 `WM_CLOSE`、`WM_EXITSIZEMOVE` 即時存檔。
   - **高 DPI 適配**：開發者實機為 **200% 縮放（192 DPI）**，所有介面、對話框、按鈕與文字排版皆須 Per-Monitor V2 DPI 感知，不得重疊或截斷。
   - **資料安全與保留**：所有設定與持股成本皆經 Windows DPAPI + 熵值加密儲存於 `%APPDATA%\tgsastudio\simple_stock\config\config.dat`；**嚴禁刪除或覆蓋使用者的個人 `config.dat`**。
+  - **最小權限原則**：`assets/app.manifest` 須維持 `requestedExecutionLevel level="asInvoker" uiAccess="false"`，`installer/simple_stock.iss` 須維持 `PrivilegesRequired=lowest`（不啟用 `PrivilegesRequiredOverridesAllowed=dialog`），確保執行檔與安裝程式皆不觸發 UAC 系統管理員提權。
 
 ---
 
@@ -39,6 +40,7 @@
 1. **先製作 UI 範例圖**：凡涉及介面外觀或排版調整，在修改程式碼之前，必須先產出 UI 範例圖供使用者檢視（未確認前**不得**先行實作）。
 2. **微調須重出圖確認**：若使用者對範例圖提出修改意見，須依意見重新產出範例圖並再次確認，直到使用者明確同意（例如「ok」）才可開始實作。
 3. **不擅動未提及的 UI**：實作時僅修改使用者明確指定並確認的項目，不得擅自更動其他既有的畫面樣式、標籤或排版。
+4. **真實圖示一致性**：任何新增視窗（含子視窗）及 `README.md` / Store 宣傳圖中的視窗標題列，皆須使用正式應用程式圖示（`assets/icon.ico` 或 `msix/Assets/Square150x150Logo.png`），不得使用佔位字元或失真縮圖。
 
 ### 實作與本機交付步驟
 
@@ -60,6 +62,8 @@
    ```
 4. **回報使用者實測**
    - 以繁體中文簡潔說明本次異動內容與 E2E 驗證結果，請使用者雙擊桌面 **Stock TW** 圖示親自確認。
+5. **分支同步**
+   - 若直接於 `main` 分支完成提交並推送，須同步將 `main` 合併進 `dev`（`git checkout -B dev origin/dev; git merge main; git push origin dev; git checkout main`），保持 `dev` 分支為最新狀態。
 
 ---
 
@@ -94,7 +98,7 @@ cargo test -- --nocapture
 
 ## 5. 封裝與發布流程（Release）
 
-> 僅在使用者明確要求（例如「可以 release」、「release 吧」）時執行。
+> 僅在使用者給出**明確包含「release」字樣**的指示（例如「可以 release」、「release 吧」）時才可執行；一般「ok」確認或單純 commit 請求不得自行觸發 Release。
 
 1. **同步更新版本號**（例如 `1.2.1`）：
    - `Cargo.toml`（`version`）
@@ -116,7 +120,8 @@ cargo test -- --nocapture
    - `.github/workflows/release.yml` 會以 Windows MSVC 自動編譯、打包安裝檔、產生 `SHA256SUMS.txt` 並建立 GitHub Release。
    - **資產規範**：僅提供 Windows 安裝檔（`StockTW-Setup-x64-vX.Y.Z.exe`）與 `SHA256SUMS.txt`，**不提供** Portable 免安裝版本。
    - 監控 CI 完成（`gh run watch <run_id> --exit-status`）後，**必須**撰寫繁體中文 Release Notes 並寫入該 Release，確認資產清單完整後才算發布完成。**不可只保留自動產生的 `Full Changelog` 連結。**
-    - **撰寫方式**：依本次實際變更內容（`git log vPREV..vX.Y.Z`、`git diff`）整理，寫入暫存檔後執行 `gh release edit vX.Y.Z --notes-file <notes.md>`。
+    - **撰寫方式**：依本次實際變更內容（`git log vPREV..vX.Y.Z`、`git diff`）整理，寫入暫存檔後執行 `gh release edit vX.Y.Z --title "vX.Y.Z" --notes-file <notes.md>`。
+    - **Release 標題格式**：GitHub Release 標題須固定為 `vX.Y.Z`（不可加上 `Stock TW ` 等前綴），以維持版本列表一致性。
     - **內容格式**（精簡、面向使用者，無異動的區段可省略）：
       - `## 🛠 vX.Y.Z 更新內容` 標題
       - `### 新增`、`### 修正`、`### 改善`：條列使用者可感知的變化，說明「修了什麼、影響什麼情境」，不貼程式碼細節
