@@ -8,7 +8,7 @@ use crate::config::{AppConfig, ColorScheme, FxPair, LanguageSetting, Market, Ref
 use crate::i18n::{Lang, resolve_lang};
 use crate::quote::{FxQuoteData, SearchResult, format_fx_rate, fx_decimals, guess_market, search_symbols};
 use crate::updater::{
-    STORE_PROTOCOL_URL, UpdateCheckResult, check_for_updates, is_microsoft_store_package,
+    UpdateCheckResult, check_for_updates, is_microsoft_store_package, open_store_update_page,
 };
 use crate::win32_util::{
     apply_dark_title_bar, font_regular, font_semibold, format_number, format_shares,
@@ -1372,7 +1372,13 @@ unsafe extern "system" fn settings_wndproc(
                 switch_settings_tab(hwnd, st, (id - ID_SET_TAB_GENERAL) as usize);
             } else if id == ID_SET_CHECK_UPD {
                 if st.is_store {
-                    open_url_in_browser(STORE_PROTOCOL_URL);
+                    if !open_store_update_page() {
+                        set_ctrl_text(
+                            hwnd,
+                            ID_SET_UPD_STATUS,
+                            &st.lang.update_failed("Microsoft Store unavailable"),
+                        );
+                    }
                 } else if st.update_rx.is_none() {
                     set_ctrl_text(hwnd, ID_SET_UPD_STATUS, st.lang.update_checking());
                     let (tx, rx) = mpsc::channel();

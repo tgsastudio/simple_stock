@@ -2,6 +2,7 @@
 //! 連線查詢 `tgsastudio/simple_stock` 最新 Release 版本並與目前版本比對。
 
 use crate::quote::build_agent;
+use crate::win32_util::open_url_in_browser;
 use serde_json::Value;
 
 const GITHUB_LATEST_RELEASE_URL: &str =
@@ -10,11 +11,18 @@ const GITHUB_LATEST_RELEASE_URL: &str =
 /// Microsoft Store 商品頁面協定連結（直接喚起 Store App 的 Stock TW 頁面）
 pub const STORE_PROTOCOL_URL: &str = "ms-windows-store://pdp/?productid=9MX5CQC9PMW0";
 
+/// Microsoft Store 網頁版商品頁面（當 Store App 無法喚起時作為備援）
+pub const STORE_WEB_URL: &str = "https://apps.microsoft.com/detail/9MX5CQC9PMW0";
+
+fn should_force_store_from_env(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
 /// 偵測目前是否執行於 Microsoft Store (MSIX) 套件容器中。
 /// 透過 Windows 原生 `GetCurrentPackageFullName` 判斷，零額外依賴；
 /// 亦支援透過環境變數 `STOCK_TW_FORCE_STORE=1` 模擬 Store 版以利本機測試。
 pub fn is_microsoft_store_package() -> bool {
-    if std::env::var_os("STOCK_TW_FORCE_STORE").is_some_and(|v| v == "1") {
+    if should_force_store_from_env(std::env::var_os("STOCK_TW_FORCE_STORE").as_deref()) {
         return true;
     }
     #[link(name = "kernel32")]
@@ -29,6 +37,14 @@ pub fn is_microsoft_store_package() -> bool {
     let mut len: u32 = 0;
     let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
     rc == ERROR_SUCCESS || rc == ERROR_INSUFFICIENT_BUFFER
+}
+
+/// 喚起 Microsoft Store 檢查更新；若系統未安裝或無法啟動 Store App，自動改以瀏覽器開啟網頁版商店頁面
+pub fn open_store_update_page() -> bool {
+    if open_url_in_browser(STORE_PROTOCOL_URL) {
+        return true;
+    }
+    open_url_in_browser(STORE_WEB_URL)
 }
 
 /// 自動檢查更新間隔：30 天（秒）
@@ -61,25 +77,7 @@ fn parse_semver(s: &str) -> (u32, u32, u32) {
     (major, minor, patch)
 }
 
-pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, String> {
-    let agent = build_agent();
-    let resp = match agent
-        .get(GITHUB_LATEST_RELEASE_URL)
-        .set("Accept", "application/vnd.github+json")
-        .call()
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => {
-            return Ok(UpdateCheckResult {
-                latest_version: current_version.to_string(),
-                download_url: "https://github.com/tgsastudio/simple_stock/releases".to_string(),
-                has_update: false,
-            });
-        }
-        Err(e) => return Err(format!("{e}")),
-    };
-
-    let body: Value = resp.into_json().map_err(|e| format!("{e}"))?;
+fn parse_github_release_json(body: &Value, current_version: &str) -> UpdateCheckResult {
     let tag = body
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -107,16 +105,39 @@ pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, Str
     }
 
     let has_update = parse_semver(&latest_clean) > parse_semver(current_version);
-    Ok(UpdateCheckResult {
+    UpdateCheckResult {
         latest_version: latest_clean,
         download_url,
         has_update,
-    })
+    }
+}
+
+pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, String> {
+    let agent = build_agent();
+    let resp = match agent
+        .get(GITHUB_LATEST_RELEASE_URL)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => {
+            return Ok(UpdateCheckResult {
+                latest_version: current_version.to_string(),
+                download_url: "https://github.com/tgsastudio/simple_stock/releases".to_string(),
+                has_update: false,
+            });
+        }
+        Err(e) => return Err(format!("{e}")),
+    };
+
+    let body: Value = resp.into_json().map_err(|e| format!("{e}"))?;
+    Ok(parse_github_release_json(&body, current_version))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[test]
     fn test_auto_update_interval_rule() {
@@ -137,5 +158,75 @@ mod tests {
     fn test_store_package_detection_does_not_panic() {
         // 本機 cargo test 環境為未封裝 Win32 執行檔，應回傳 false
         assert!(!is_microsoft_store_package());
+    }
+
+    #[test]
+    fn test_force_store_env_flag() {
+        assert!(!should_force_store_from_env(None));
+        assert!(!should_force_store_from_env(Some(OsStr::new(""))));
+        assert!(!should_force_store_from_env(Some(OsStr::new("0"))));
+        assert!(!should_force_store_from_env(Some(OsStr::new("true"))));
+        assert!(should_force_store_from_env(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn test_parse_semver_and_edge_cases() {
+        assert_eq!(parse_semver("1.4.3"), (1, 4, 3));
+        assert_eq!(parse_semver("v1.4.10"), (1, 4, 10));
+        assert_eq!(parse_semver("V2.0.1-rc1"), (2, 0, 1));
+        assert_eq!(parse_semver("1.5"), (1, 5, 0));
+        assert_eq!(parse_semver(""), (0, 0, 0));
+        assert_eq!(parse_semver("invalid"), (0, 0, 0));
+        assert!(parse_semver("v1.4.10") > parse_semver("v1.4.2"));
+    }
+
+    #[test]
+    fn test_parse_github_release_json_variants() {
+        // 1. 發現新版且有 .exe 安裝檔
+        let newer = serde_json::json!({
+            "tag_name": "v1.5.0",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0",
+            "assets": [
+                { "name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt" },
+                { "name": "StockTW-Setup-x64-v1.5.0.exe", "browser_download_url": "https://example.com/Setup.exe" }
+            ]
+        });
+        let res = parse_github_release_json(&newer, "1.4.3");
+        assert!(res.has_update);
+        assert_eq!(res.latest_version, "1.5.0");
+        assert_eq!(res.download_url, "https://example.com/Setup.exe");
+
+        // 2. 有新版但無 .exe 資產時，退回 html_url
+        let no_exe = serde_json::json!({
+            "tag_name": "v1.4.4",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.4.4",
+            "assets": [
+                { "name": "source.zip", "browser_download_url": "https://example.com/source.zip" }
+            ]
+        });
+        let res2 = parse_github_release_json(&no_exe, "1.4.3");
+        assert!(res2.has_update);
+        assert_eq!(
+            res2.download_url,
+            "https://github.com/tgsastudio/simple_stock/releases/tag/v1.4.4"
+        );
+
+        // 3. 遠端版本等於目前版本
+        let same = serde_json::json!({
+            "tag_name": "v1.4.3",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.4.3"
+        });
+        let res3 = parse_github_release_json(&same, "1.4.3");
+        assert!(!res3.has_update);
+
+        // 4. JSON 缺欄位時安全退回
+        let empty = serde_json::json!({});
+        let res4 = parse_github_release_json(&empty, "1.4.3");
+        assert!(!res4.has_update);
+        assert_eq!(res4.latest_version, "1.4.3");
+        assert_eq!(
+            res4.download_url,
+            "https://github.com/tgsastudio/simple_stock/releases"
+        );
     }
 }

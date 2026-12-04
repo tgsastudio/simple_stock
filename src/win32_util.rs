@@ -109,14 +109,19 @@ pub fn apply_dark_title_bar(hwnd: HWND, dark: bool) {
     }
 }
 
-/// 使用預設瀏覽器開啟指定網址（僅允許 `https://` 協定，防止非預期 URI scheme 執行）
-pub fn open_url_in_browser(url: &str) {
-    if !url.starts_with("https://") && !url.starts_with("ms-windows-store://") {
-        return;
+/// 檢查外部連結是否屬於允許開啟的安全協定（僅允許 `https://` 與 `ms-windows-store://`）
+pub fn is_allowed_external_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("ms-windows-store://")
+}
+
+/// 使用預設瀏覽器或系統協定開啟指定網址；回傳 `true` 表示 `ShellExecuteW` 成功派送
+pub fn open_url_in_browser(url: &str) -> bool {
+    if !is_allowed_external_url(url) {
+        return false;
     }
     let op = to_wide("open");
     let target = to_wide(url);
-    unsafe {
+    let rc = unsafe {
         ShellExecuteW(
             ptr::null_mut(),
             op.as_ptr(),
@@ -124,8 +129,9 @@ pub fn open_url_in_browser(url: &str) {
             ptr::null(),
             ptr::null(),
             SW_SHOWNORMAL,
-        );
-    }
+        )
+    };
+    (rc as isize) > 32
 }
 
 /// Windows 開機自動啟動（HKCU\...\Run）登錄檔存取，查詢與寫入共用同一組宣告
@@ -355,5 +361,27 @@ pub fn format_shares(shares: f64) -> String {
             .trim_end_matches('0')
             .trim_end_matches('.')
             .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_external_url_scheme_whitelist() {
+        assert!(is_allowed_external_url(
+            "https://github.com/tgsastudio/simple_stock/releases"
+        ));
+        assert!(is_allowed_external_url(
+            "ms-windows-store://pdp/?productid=9MX5CQC9PMW0"
+        ));
+
+        assert!(!is_allowed_external_url(""));
+        assert!(!is_allowed_external_url("http://example.com"));
+        assert!(!is_allowed_external_url("file:///C:/Windows/win.ini"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+        assert!(!is_allowed_external_url("ms-windows-store:invalid"));
+        assert!(!is_allowed_external_url(" https://example.com"));
     }
 }

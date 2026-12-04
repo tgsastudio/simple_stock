@@ -359,7 +359,49 @@ try {
     if (-not $proc.WaitForExit(4000)) { throw "FAIL: Third exit failed!" }
     Write-Host "[PASS] 10. Restart, window position & single-instance verified (($($r3.Left),$($r3.Top)), ExitCode=$($proc.ExitCode))"
 
-    Write-Host "`n=== ALL 10 FULL-FEATURE E2E TESTS PASSED! ==="
+    # 11. 驗證 Microsoft Store 模擬模式 (STOCK_TW_FORCE_STORE=1) 的「關於」介面與作者的話/FAQ
+    $prevForceStore = $env:STOCK_TW_FORCE_STORE
+    $env:STOCK_TW_FORCE_STORE = "1"
+    try {
+        $proc = Start-Process $exe -PassThru
+    } finally {
+        if ($null -eq $prevForceStore) {
+            Remove-Item Env:STOCK_TW_FORCE_STORE -ErrorAction SilentlyContinue
+        } else {
+            $env:STOCK_TW_FORCE_STORE = $prevForceStore
+        }
+    }
+    $main4 = Wait-Window "StockTW_MainWindow_v2" 5000
+    if ($main4 -eq [IntPtr]::Zero) { throw "FAIL: Store-simulated launch failed!" }
+    Start-Sleep -Milliseconds 300
+    $c4 = GetTopBarCoords $main4
+    ClickAt $main4 $c4.SetX $c4.TopY
+    $setDlg4 = Wait-Window "StockTW_SettingsDlg_v2" 4000
+    if ($setDlg4 -eq [IntPtr]::Zero) { throw "FAIL: Settings dialog did not open in Store mode!" }
+    [void][E2EFull.U32]::PostMessageW($setDlg4, 0x0111, [IntPtr]323, [IntPtr]::Zero) # ID_SET_TAB_ABOUT
+    Start-Sleep -Milliseconds 150
+
+    $hCheckStore = [E2EFull.U32]::GetDlgItem($setDlg4, 310)
+    $hDlStore = [E2EFull.U32]::GetDlgItem($setDlg4, 312)
+    $storeNote = GetCtrlText $setDlg4 311
+    $authorBody = GetCtrlText $setDlg4 325
+    $faqBody = GetCtrlText $setDlg4 327
+    if (-not [E2EFull.U32]::IsWindowVisible($hCheckStore)) { throw "FAIL: Store Check Update button should be visible!" }
+    if ($hDlStore -ne [IntPtr]::Zero -and [E2EFull.U32]::IsWindowVisible($hDlStore)) {
+        throw "FAIL: GitHub Download button should not exist/be visible in Store mode!"
+    }
+    if ($storeNote -notmatch "Microsoft Store") { throw "FAIL: Store status note mismatch! Got: '$storeNote'" }
+    if ([string]::IsNullOrWhiteSpace($authorBody) -or $faqBody -notmatch "Microsoft Store") {
+        throw "FAIL: Author note or FAQ body missing expected content!"
+    }
+
+    [void][E2EFull.U32]::PostMessageW($setDlg4, 0x0111, [IntPtr]314, [IntPtr]::Zero) # ID_SET_CANCEL
+    [void](Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000)
+    [void][E2EFull.U32]::PostMessageW($main4, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (-not $proc.WaitForExit(4000)) { throw "FAIL: Store-simulated exit failed!" }
+    Write-Host "[PASS] 11. Store-mode UI, single Check Update button, Author Note & FAQ verified"
+
+    Write-Host "`n=== ALL 11 FULL-FEATURE E2E TESTS PASSED! ==="
 }
 finally {
     if ($proc -and -not $proc.HasExited) {
