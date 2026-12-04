@@ -651,12 +651,52 @@ impl Lang {
             Lang::Ja => "🔒 データは Windows DPAPI で暗号化保存され、他アプリから保護されます",
         }
     }
+    pub fn about_author_title(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "作者的話",
+            Lang::ZhCn => "作者的话",
+            Lang::En => "Author's Note",
+            Lang::Ja => "開発者より",
+        }
+    }
+    pub fn about_author_body(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "本人是資深工程師也是股市小蝦米，沒有頻繁交易需求但會不時想要看盤，覺得一般券商網站要登入很麻煩，財金網站又充滿了推銷廣告，故開發了這個軟體，也完全開源給大家使用。除了持續完善功能，也花了很多精力針對 RAM、CPU、Network 的使用優化。",
+            Lang::ZhCn => "本人是资深工程师也是股市小散户，没有频繁交易需求但会不时想要看盘，觉得一般券商网站要登录很麻烦，财金网站又充满了推销广告，故开发了这个软件，也完全开源给大家使用。除了持续完善功能，也花了很多精力针对 RAM、CPU、Network 的使用优化。",
+            Lang::En => "I'm a senior software engineer and a casual retail investor. I don't trade frequently, I just like checking the market from time to time. Logging into brokerage sites felt tedious and finance portals are packed with ads, so I built this app and made it completely open source. Beyond adding features, I've put significant effort into optimizing RAM, CPU, and network usage.",
+            Lang::Ja => "本職はシニアエンジニア兼、ささやかな個人投資家です。頻繁な売買はしないものの時折相場を確認したく、証券会社のサイトはログインが面倒で金融サイトは広告だらけだったため本ソフトを開発し、完全オープンソースで公開しました。機能改善に加え、RAM・CPU・ネットワーク負荷の最適化にも注力しています。",
+        }
+    }
+    pub fn about_faq_title(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "常見問題（可捲動）",
+            Lang::ZhCn => "常见问题（可滚动）",
+            Lang::En => "FAQ (Scrollable)",
+            Lang::Ja => "よくある質問（スクロール可）",
+        }
+    }
+    pub fn about_faq_body(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "Q: 為何數字不能「即時更新」，而是「定時更新」？\r\nA: 各位看到數字閃爍的即時更新機制，背後代表著「電腦資源的消耗」，而我們一般人看盤其實定時刷新就很足夠了。本軟體主打的就是輕量無負擔，筆電在外也省電。\r\n\r\nQ: GitHub 版與 Microsoft Store 版本有何差異？\r\nA: 通常 GitHub 可以獲得更快的軟體新功能與除錯更新；而 Microsoft Store 會是穩定版本更新。您可以依照您的需求，透過不同管道來安裝。\r\n\r\nQ: 軟體真的沒有收集個人資訊嗎？\r\nA: 自選股與持股都是您自行輸入與設定，沒有要求登入帳號，故您實際證券帳戶沒有洩漏或被駭的可能。軟體也「不上傳任何用戶端資料」。\r\n\r\nQ: 儲存的資料安全嗎？\r\nA: 本軟體的相關資料都是存在您本機（沒有上傳雲端），採用 DPAPI 加密技術綁定您的電腦，即便其他人取得了您的設定檔，也無法解密讀取（但如果您的電腦被駭客控制就另當別論了）。\r\n\r\nQ: 這個軟體可靠嗎？會收費嗎？\r\nA: 本軟體完全開源，可透過 GitHub 看到公開原始碼，同時我花了不少時間在效能與可靠性優化，開源無營利，大家可以放心使用。",
+            Lang::ZhCn => "Q: 为何数字不能「即时更新」，而是「定时更新」？\r\nA: 各位看到数字闪烁的即时更新机制，背后代表着「电脑资源的消耗」，而我们一般人看盘其实定时刷新就很足够了。本软件主打的就是轻量无负担，笔记本在外也省电。\r\n\r\nQ: GitHub 版与 Microsoft Store 版本有何差异？\r\nA: 通常 GitHub 可以获得更快的软件新功能与除错更新；而 Microsoft Store 会是稳定版本更新。您可以依照您的需求，通过不同渠道来安装。\r\n\r\nQ: 软件真的没有收集个人资讯吗？\r\nA: 自选股与持股都是您自行输入与设定，没有要求登录账号，故您实际证券账户没有泄漏或被黑的可能。软件也「不上传任何客户端数据」。\r\n\r\nQ: 保存的数据安全吗？\r\nA: 本软件的相关数据都是存在您本地（没有上传云端），采用 DPAPI 加密技术绑定您的电脑，即便其他人取得了您的配置文件，也无法解密读取（但如果您的电脑被黑客控制就另当别论了）。\r\n\r\nQ: 这个软件可靠吗？会收费吗？\r\nA: 本软件完全开源，可通过 GitHub 看到公开源代码，同时我花了不少时间在性能与可靠性优化，开源无营利，大家可以放心使用。",
+            Lang::En => "Q: Why does it use scheduled updates instead of real-time ticking?\r\nA: Flashing real-time numbers consume extra CPU and battery in the background. For casual market checking, periodic refresh is plenty. This app focuses on being ultra-lightweight and battery-friendly on laptops.\r\n\r\nQ: What is the difference between the GitHub and Microsoft Store versions?\r\nA: The GitHub release receives new features and bug fixes faster, while the Microsoft Store version focuses on stable release updates. You can choose whichever channel best fits your needs.\r\n\r\nQ: Does the app really collect zero personal data?\r\nA: Your watchlist and holdings are entered and configured solely by you without any account login, so your real brokerage credentials are never at risk. The app never uploads any client data.\r\n\r\nQ: Is my saved data secure?\r\nA: All data is stored locally (never in the cloud) and encrypted with Windows DPAPI bound to your machine. Even if someone obtains your config file, it cannot be decrypted elsewhere (unless your PC itself is compromised).\r\n\r\nQ: Is this software trustworthy and free?\r\nA: It is completely open source on GitHub so anyone can inspect the code. A lot of care went into performance and reliability, with zero monetization—feel free to use it with confidence.",
+            Lang::Ja => "Q: なぜリアルタイム更新ではなく定時更新なのですか？\r\nA: 数値が点滅し続けるリアルタイム更新は裏で CPU と電力を消費します。普段の相場確認には定時更新で十分であり、本ソフトは軽量さとノート PC での省電力性を重視しています。\r\n\r\nQ: GitHub 版と Microsoft Store 版の違いは何ですか？\r\nA: 通常、GitHub 版では新機能や不具合修正をより早く受け取ることができ、Microsoft Store 版では安定版のアップデートが配信されます。ご希望に合わせてお好きな配布元からインストールできます。\r\n\r\nQ: 本当に個人情報を収集していませんか？\r\nA: ウォッチリストや保有情報はすべてご自身で入力・設定し、証券口座のログインも不要なため情報漏洩の心配はありません。クライアントデータの外部送信も一切行いません。\r\n\r\nQ: 保存されたデータは安全ですか？\r\nA: 関連データはすべてローカルに保存され（クラウド送信なし）、PC に紐づく Windows DPAPI で暗号化されます。他人が設定ファイルを入手しても復号できません（PC 自体が乗っ取られた場合を除く）。\r\n\r\nQ: 信頼性や料金はどうなっていますか？\r\nA: GitHub でソースコードを完全公開しており、性能と信頼性の最適化にも力を入れています。非営利のオープンソースですので安心してお使いください。",
+        }
+    }
     pub fn btn_check_update(self) -> &'static str {
         match self {
             Lang::ZhTw => "檢查更新",
             Lang::ZhCn => "检查更新",
             Lang::En => "Check Updates",
             Lang::Ja => "更新を確認",
+        }
+    }
+    pub fn store_update_note(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "更新由 Microsoft Store 自動管理，可點擊按鈕前往確認",
+            Lang::ZhCn => "更新由 Microsoft Store 自动管理，可点击按钮前往确认",
+            Lang::En => "Updates are managed by Microsoft Store; click to check",
+            Lang::Ja => "更新は Microsoft Store で自動管理されます（クリックで確認）",
         }
     }
     pub fn update_checking(self) -> &'static str {

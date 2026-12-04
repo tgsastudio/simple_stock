@@ -15,7 +15,9 @@ use crate::dialogs::{
 use crate::i18n::{Lang, resolve_lang};
 use crate::market_hours::{TradingPeriod, UsPhase, resolve_tw_open, resolve_us_phase};
 use crate::quote::{FxQuoteData, QuoteData, format_fx_change, format_fx_rate};
-use crate::updater::{UpdateCheckResult, check_for_updates, should_auto_check_update};
+use crate::updater::{
+    UpdateCheckResult, check_for_updates, is_microsoft_store_package, should_auto_check_update,
+};
 use crate::win32_util::{
     apply_dark_title_bar, font_bold, font_regular, font_semibold, format_number, format_shares,
     monitor_work_area, open_url_in_browser, rgb, set_prevent_sleep, to_wide, virtual_screen_bounds,
@@ -2631,9 +2633,11 @@ pub fn run_win32_app() {
         SetForegroundWindow(hwnd);
         state.repaint();
 
-        // 啟動時若已超過 1 個月未曾檢查更新，於背景主動檢查
+        // 啟動時若非 Microsoft Store 版且已超過 1 個月未曾檢查更新，於背景主動檢查
         let now_ts = Utc::now().timestamp();
-        if should_auto_check_update(state.config.last_update_check, now_ts) {
+        if !is_microsoft_store_package()
+            && should_auto_check_update(state.config.last_update_check, now_ts)
+        {
             let (tx, rx) = mpsc::channel();
             state.update_rx = Some(rx);
             let hwnd_num = hwnd as usize;

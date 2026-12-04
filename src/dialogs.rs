@@ -7,7 +7,9 @@
 use crate::config::{AppConfig, ColorScheme, FxPair, LanguageSetting, Market, RefreshMode, StockItem};
 use crate::i18n::{Lang, resolve_lang};
 use crate::quote::{FxQuoteData, SearchResult, format_fx_rate, fx_decimals, guess_market, search_symbols};
-use crate::updater::{UpdateCheckResult, check_for_updates};
+use crate::updater::{
+    STORE_PROTOCOL_URL, UpdateCheckResult, check_for_updates, is_microsoft_store_package,
+};
 use crate::win32_util::{
     apply_dark_title_bar, font_regular, font_semibold, format_number, format_shares,
     is_autostart_supported, is_windows_autostart_enabled, open_url_in_browser, rgb, set_windows_autostart, to_wide,
@@ -22,7 +24,7 @@ use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
-    FillRect, HBRUSH, HDC, HFONT, InvalidateRect, SelectObject, SetBkColor, SetBkMode,
+    FillRect, HBRUSH, HDC, HFONT, InvalidateRect, OPAQUE, SelectObject, SetBkColor, SetBkMode,
     SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,14 +34,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON,
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetDlgItem,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
-    IDC_ARROW, IsDialogMessageW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY,
-    LoadCursorW, MSG, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SendMessageW,
-    MB_ICONWARNING, MB_OK, MessageBoxW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetDlgCtrlID,
+    GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LBS_NOTIFY, LoadCursorW, MB_ICONWARNING, MB_OK, MSG, MessageBoxW,
+    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_DLG_ASYNC: u32 = WM_APP + 10;
@@ -51,6 +55,11 @@ const LBN_DBLCLK: u16 = 2;
 const LBN_SELCHANGE: u16 = 1;
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 const SS_NOPREFIX: u32 = 0x0000_0080;
+const ES_MULTILINE_STYLE: u32 = 0x0004;
+const ES_READONLY_STYLE: u32 = 0x0800;
+const EM_SETMARGINS_MSG: u32 = 0x00D3;
+const EC_LEFTMARGIN_FLAG: usize = 0x0001;
+const EC_RIGHTMARGIN_FLAG: usize = 0x0002;
 
 /// 套用 Windows 10/11 原生深色控制項主題（按鈕、下拉選單與捲軸）
 fn apply_ctrl_theme(ctrl: HWND, dark: bool, class: &str) {
@@ -1034,6 +1043,10 @@ const ID_SET_TAB_GENERAL: i32 = 320;
 const ID_SET_TAB_APPEARANCE: i32 = 321;
 const ID_SET_TAB_REFRESH: i32 = 322;
 const ID_SET_TAB_ABOUT: i32 = 323;
+const ID_SET_ABOUT_AUTHOR_LBL: i32 = 324;
+const ID_SET_ABOUT_AUTHOR: i32 = 325;
+const ID_SET_ABOUT_FAQ_LBL: i32 = 326;
+const ID_SET_ABOUT_FAQ: i32 = 327;
 
 const OPACITY_STEPS: [f32; 8] = [1.0, 0.92, 0.85, 0.75, 0.65, 0.50, 0.35, 0.25];
 
@@ -1041,7 +1054,9 @@ struct SettingsState {
     cfg: AppConfig,
     lang: Lang,
     dark: bool,
+    is_store: bool,
     dpi: u32,
+    dlg_w: i32,
     theme: DlgTheme,
     tab_font: HFONT,
     tab_font_active: HFONT,
@@ -1056,12 +1071,52 @@ struct SettingsState {
     download_url: Option<String>,
 }
 
-fn switch_settings_tab(st: &mut SettingsState, tab: usize) {
+fn switch_settings_tab(dlg: HWND, st: &mut SettingsState, tab: usize) {
     if tab >= 4 {
         return;
     }
     st.active_tab = tab;
+    let (target_h, btn_y) = if tab == 3 {
+        (sc(st.dpi, 540), sc(st.dpi, 460))
+    } else {
+        (sc(st.dpi, 286), sc(st.dpi, 206))
+    };
+    let btn_w = sc(st.dpi, 84);
+    let btn_h = sc(st.dpi, 26);
     unsafe {
+        SetWindowPos(
+            dlg,
+            ptr::null_mut(),
+            0,
+            0,
+            st.dlg_w,
+            target_h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let save_btn = GetDlgItem(dlg, ID_SET_SAVE);
+        if !save_btn.is_null() {
+            SetWindowPos(
+                save_btn,
+                ptr::null_mut(),
+                sc(st.dpi, 250),
+                btn_y,
+                btn_w,
+                btn_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let cancel_btn = GetDlgItem(dlg, ID_SET_CANCEL);
+        if !cancel_btn.is_null() {
+            SetWindowPos(
+                cancel_btn,
+                ptr::null_mut(),
+                sc(st.dpi, 342),
+                btn_y,
+                btn_w,
+                btn_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
         for (i, ctrls) in st.tab_ctrls.iter().enumerate() {
             let cmd = if i == tab { SW_SHOW } else { SW_HIDE };
             for &h in ctrls {
@@ -1075,6 +1130,7 @@ fn switch_settings_tab(st: &mut SettingsState, tab: usize) {
                 InvalidateRect(tb, ptr::null(), 0);
             }
         }
+        InvalidateRect(dlg, ptr::null(), 1);
     }
 }
 
@@ -1195,16 +1251,69 @@ unsafe extern "system" fn settings_wndproc(
                 bottom: sc(st.dpi, 42) + div_h,
             };
             FillRect(hdc, &top_div, div_brush);
+            if st.active_tab == 3 {
+                let mid_div = RECT {
+                    left: sc(st.dpi, 18),
+                    top: sc(st.dpi, 186),
+                    right: rc.right - sc(st.dpi, 18),
+                    bottom: sc(st.dpi, 186) + div_h,
+                };
+                FillRect(hdc, &mid_div, div_brush);
+            }
+            let bot_y = if st.active_tab == 3 {
+                sc(st.dpi, 448)
+            } else {
+                sc(st.dpi, 194)
+            };
             let bot_div = RECT {
                 left: sc(st.dpi, 16),
-                top: sc(st.dpi, 194),
+                top: bot_y,
                 right: rc.right - sc(st.dpi, 16),
-                bottom: sc(st.dpi, 194) + div_h,
+                bottom: bot_y + div_h,
             };
             FillRect(hdc, &bot_div, div_brush);
             DeleteObject(div_brush as _);
         }
         return 1;
+    }
+
+    if msg == WM_CTLCOLORSTATIC && lparam != 0 {
+        let ctrl_id = unsafe { GetDlgCtrlID(lparam as HWND) };
+        let hdc = wparam as HDC;
+        if ctrl_id == ID_SET_ABOUT_AUTHOR || ctrl_id == ID_SET_ABOUT_FAQ {
+            unsafe {
+                SetTextColor(hdc, st.theme.text_col);
+                SetBkColor(hdc, st.theme.edit_bg);
+                SetBkMode(hdc, OPAQUE as i32);
+            }
+            return st.theme.edit_brush as LRESULT;
+        }
+        if ctrl_id == ID_SET_ABOUT_AUTHOR_LBL || ctrl_id == ID_SET_ABOUT_FAQ_LBL {
+            let lbl_col = if st.dark {
+                rgb(245, 175, 55)
+            } else {
+                rgb(22, 92, 192)
+            };
+            unsafe {
+                SetTextColor(hdc, lbl_col);
+                SetBkColor(hdc, st.theme.bg_col);
+                SetBkMode(hdc, TRANSPARENT as i32);
+            }
+            return st.theme.bg_brush as LRESULT;
+        }
+        if ctrl_id == ID_SET_UPD_STATUS && st.is_store {
+            let note_col = if st.dark {
+                rgb(56, 189, 248)
+            } else {
+                rgb(22, 92, 192)
+            };
+            unsafe {
+                SetTextColor(hdc, note_col);
+                SetBkColor(hdc, st.theme.bg_col);
+                SetBkMode(hdc, TRANSPARENT as i32);
+            }
+            return st.theme.bg_brush as LRESULT;
+        }
     }
 
     if let Some(res) = st.theme.handle_color_msg(hwnd, msg, wparam) {
@@ -1260,9 +1369,11 @@ unsafe extern "system" fn settings_wndproc(
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
             if (ID_SET_TAB_GENERAL..=ID_SET_TAB_ABOUT).contains(&id) {
-                switch_settings_tab(st, (id - ID_SET_TAB_GENERAL) as usize);
+                switch_settings_tab(hwnd, st, (id - ID_SET_TAB_GENERAL) as usize);
             } else if id == ID_SET_CHECK_UPD {
-                if st.update_rx.is_none() {
+                if st.is_store {
+                    open_url_in_browser(STORE_PROTOCOL_URL);
+                } else if st.update_rx.is_none() {
                     set_ctrl_text(hwnd, ID_SET_UPD_STATUS, st.lang.update_checking());
                     let (tx, rx) = mpsc::channel();
                     st.update_rx = Some(rx);
@@ -1796,7 +1907,12 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
     set_checked(dlg, ID_SET_US_EXT, cfg.include_us_extended);
 
     // --- Tab 3: 關於（版本、檢查更新、DPAPI 加密提示、設定檔路徑）---
-    let ver_str = format!("Stock TW v{}", env!("CARGO_PKG_VERSION"));
+    let is_store = is_microsoft_store_package();
+    let ver_str = if is_store {
+        format!("Stock TW v{} (Store)", env!("CARGO_PKG_VERSION"))
+    } else {
+        format!("Stock TW v{} (GitHub)", env!("CARGO_PKG_VERSION"))
+    };
     tab_ctrls[3].push(create_ctrl(
         dlg,
         dpi,
@@ -1806,49 +1922,66 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         SS_NOPREFIX,
         18,
         61,
-        140,
+        206,
         22,
         0,
         font,
     ));
-    tab_ctrls[3].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.btn_check_update(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
-        234,
-        58,
-        92,
-        26,
-        ID_SET_CHECK_UPD,
-        font,
-    ));
-    let btn_dl = create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.btn_download_update(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
-        334,
-        58,
-        92,
-        26,
-        ID_SET_DOWNLOAD,
-        font,
-    );
-    unsafe {
-        EnableWindow(btn_dl, 0);
+    if is_store {
+        tab_ctrls[3].push(create_ctrl(
+            dlg,
+            dpi,
+            dark,
+            "BUTTON",
+            lang.btn_check_update(),
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            316,
+            58,
+            110,
+            26,
+            ID_SET_CHECK_UPD,
+            font,
+        ));
+    } else {
+        tab_ctrls[3].push(create_ctrl(
+            dlg,
+            dpi,
+            dark,
+            "BUTTON",
+            lang.btn_check_update(),
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            234,
+            58,
+            92,
+            26,
+            ID_SET_CHECK_UPD,
+            font,
+        ));
+        let btn_dl = create_ctrl(
+            dlg,
+            dpi,
+            dark,
+            "BUTTON",
+            lang.btn_download_update(),
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            334,
+            58,
+            92,
+            26,
+            ID_SET_DOWNLOAD,
+            font,
+        );
+        unsafe {
+            EnableWindow(btn_dl, 0);
+        }
+        tab_ctrls[3].push(btn_dl);
     }
-    tab_ctrls[3].push(btn_dl);
     tab_ctrls[3].push(create_ctrl(
         dlg,
         dpi,
         dark,
         "STATIC",
-        "",
+        if is_store { lang.store_update_note() } else { "" },
         SS_NOPREFIX,
         18,
         92,
@@ -1891,6 +2024,86 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         small_font,
     ));
 
+    // 作者的話區塊
+    tab_ctrls[3].push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.about_author_title(),
+        SS_NOPREFIX,
+        18,
+        196,
+        408,
+        20,
+        ID_SET_ABOUT_AUTHOR_LBL,
+        font_semi,
+    ));
+    let author_edit = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "EDIT",
+        lang.about_author_body(),
+        WS_BORDER | ES_MULTILINE_STYLE | ES_READONLY_STYLE,
+        18,
+        218,
+        408,
+        88,
+        ID_SET_ABOUT_AUTHOR,
+        small_font,
+    );
+    let margin_px = sc(dpi, 8) as usize;
+    let margins = (margin_px << 16) | (margin_px & 0xFFFF);
+    unsafe {
+        SendMessageW(
+            author_edit,
+            EM_SETMARGINS_MSG,
+            EC_LEFTMARGIN_FLAG | EC_RIGHTMARGIN_FLAG,
+            margins as LPARAM,
+        );
+    }
+    tab_ctrls[3].push(author_edit);
+
+    // 常見問題區塊（可垂直捲動）
+    tab_ctrls[3].push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.about_faq_title(),
+        SS_NOPREFIX,
+        18,
+        316,
+        408,
+        20,
+        ID_SET_ABOUT_FAQ_LBL,
+        font_semi,
+    ));
+    let faq_edit = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "EDIT",
+        lang.about_faq_body(),
+        WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_READONLY_STYLE | WS_TABSTOP,
+        18,
+        338,
+        408,
+        102,
+        ID_SET_ABOUT_FAQ,
+        small_font,
+    );
+    unsafe {
+        SendMessageW(
+            faq_edit,
+            EM_SETMARGINS_MSG,
+            EC_LEFTMARGIN_FLAG | EC_RIGHTMARGIN_FLAG,
+            margins as LPARAM,
+        );
+    }
+    tab_ctrls[3].push(faq_edit);
+
     // 底部操作按鈕（跨分頁固定顯示）
     create_ctrl(
         dlg,
@@ -1925,7 +2138,9 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         cfg: cfg.clone(),
         lang,
         dark,
+        is_store,
         dpi,
+        dlg_w,
         theme: DlgTheme::new(cfg.dark_mode),
         tab_font: font,
         tab_font_active: font_semi,
@@ -1939,7 +2154,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         update_rx: None,
         download_url: None,
     });
-    switch_settings_tab(&mut state, 0);
+    switch_settings_tab(dlg, &mut state, 0);
 
     unsafe {
         SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut *state as *mut SettingsState) as isize);

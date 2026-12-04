@@ -7,6 +7,30 @@ use serde_json::Value;
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/tgsastudio/simple_stock/releases/latest";
 
+/// Microsoft Store 商品頁面協定連結（直接喚起 Store App 的 Stock TW 頁面）
+pub const STORE_PROTOCOL_URL: &str = "ms-windows-store://pdp/?productid=9MX5CQC9PMW0";
+
+/// 偵測目前是否執行於 Microsoft Store (MSIX) 套件容器中。
+/// 透過 Windows 原生 `GetCurrentPackageFullName` 判斷，零額外依賴；
+/// 亦支援透過環境變數 `STOCK_TW_FORCE_STORE=1` 模擬 Store 版以利本機測試。
+pub fn is_microsoft_store_package() -> bool {
+    if std::env::var_os("STOCK_TW_FORCE_STORE").is_some_and(|v| v == "1") {
+        return true;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentPackageFullName(
+            package_full_name_length: *mut u32,
+            package_full_name: *mut u16,
+        ) -> i32;
+    }
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    let mut len: u32 = 0;
+    let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+    rc == ERROR_SUCCESS || rc == ERROR_INSUFFICIENT_BUFFER
+}
+
 /// 自動檢查更新間隔：30 天（秒）
 pub const AUTO_UPDATE_INTERVAL_SECS: i64 = 30 * 24 * 60 * 60;
 
@@ -107,5 +131,11 @@ mod tests {
             now - AUTO_UPDATE_INTERVAL_SECS - 1,
             now
         ));
+    }
+
+    #[test]
+    fn test_store_package_detection_does_not_panic() {
+        // 本機 cargo test 環境為未封裝 Win32 執行檔，應回傳 false
+        assert!(!is_microsoft_store_package());
     }
 }
