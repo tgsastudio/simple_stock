@@ -16,7 +16,6 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesInstallIn64BitMode=x64compatible
 ShowLanguageDialog=auto
 ; Seamless in-place upgrade via Windows Restart Manager (no taskkill heuristics)
