@@ -6,7 +6,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/tgsastudio/simple_stock?style=flat-square&color=2563EB&label=Download)](https://github.com/tgsastudio/simple_stock/releases/latest)
 [![Total Downloads](https://img.shields.io/github/downloads/tgsastudio/simple_stock/total?style=flat-square&color=10B981&label=Total%20Downloads)](https://somsubhra.github.io/github-release-stats/?username=tgsastudio&repository=simple_stock)
-[![Latest Downloads](https://img.shields.io/github/downloads/tgsastudio/simple_stock/latest/total?style=flat-square&color=6366F1&label=Latest%20Downloads)](https://github.com/tgsastudio/simple_stock/releases/latest)
+
 [![Release Date](https://img.shields.io/github/release-date/tgsastudio/simple_stock?style=flat-square&color=F59E0B&label=Updated)](https://github.com/tgsastudio/simple_stock/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0EA5E9?style=flat-square)](https://github.com/tgsastudio/simple_stock/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
