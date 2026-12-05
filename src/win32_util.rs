@@ -111,7 +111,19 @@ pub fn apply_dark_title_bar(hwnd: HWND, dark: bool) {
 
 /// 檢查外部連結是否屬於允許開啟的安全協定（僅允許 `https://` 與 `ms-windows-store://`）
 pub fn is_allowed_external_url(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("ms-windows-store://")
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("ms-windows-store://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    !url.chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
 }
 
 /// 使用預設瀏覽器或系統協定開啟指定網址；回傳 `true` 表示 `ShellExecuteW` 成功派送
@@ -146,7 +158,7 @@ mod autostart_reg {
     pub const REG_SZ: u32 = 1;
     pub const REG_EXPAND_SZ: u32 = 2;
     pub const ERROR_FILE_NOT_FOUND: i32 = 2;
-    const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 
     pub const SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     pub const VALUE_NAME: &str = "Stock TW";
@@ -199,7 +211,8 @@ mod autostart_reg {
     /// 是否以 MSIX 封裝身分執行（封裝應用程式的 HKCU Run 寫入會被虛擬化而不生效）
     pub fn is_packaged() -> bool {
         let mut len: u32 = 0;
-        unsafe { GetCurrentPackageFullName(&mut len, ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
+        let rc = unsafe { GetCurrentPackageFullName(&mut len, ptr::null_mut()) };
+        rc == 0 || rc == ERROR_INSUFFICIENT_BUFFER
     }
 
     /// 讀取目前登錄的啟動命令（未設定時回傳 `None`）
@@ -345,7 +358,9 @@ pub fn format_number(val: f64, decimals: usize) -> String {
     }
     let int_commas: String = with_commas.chars().rev().collect();
 
-    let prefix = if neg { "-" } else { "" };
+    let is_zero = int_part.bytes().all(|b| b == b'0')
+        && dec_part.map_or(true, |d| d.bytes().all(|b| b == b'0'));
+    let prefix = if neg && !is_zero { "-" } else { "" };
     match dec_part {
         Some(d) => format!("{prefix}{int_commas}.{d}"),
         None => format!("{prefix}{int_commas}"),
@@ -383,5 +398,24 @@ mod tests {
         assert!(!is_allowed_external_url("javascript:alert(1)"));
         assert!(!is_allowed_external_url("ms-windows-store:invalid"));
         assert!(!is_allowed_external_url(" https://example.com"));
+        assert!(!is_allowed_external_url("https://"));
+        assert!(!is_allowed_external_url("https:///path"));
+        assert!(!is_allowed_external_url("https://?q=1"));
+        assert!(!is_allowed_external_url("ms-windows-store://"));
+        assert!(!is_allowed_external_url("https://example.com/a b"));
+        assert!(!is_allowed_external_url("https://example.com/\n"));
+        assert!(!is_allowed_external_url("https://example.com/\"q\""));
+        assert!(!is_allowed_external_url("https://example.com/'q'"));
+        assert!(!is_allowed_external_url("https://example.com/<tag>"));
+    }
+
+    #[test]
+    fn test_format_number_no_negative_zero() {
+        assert_eq!(format_number(0.0, 2), "0.00");
+        assert_eq!(format_number(-0.0, 2), "0.00");
+        assert_eq!(format_number(-0.0001, 2), "0.00");
+        assert_eq!(format_number(-0.4, 0), "0");
+        assert_eq!(format_number(-1234.5, 2), "-1,234.50");
+        assert_eq!(format_number(1234.5, 2), "1,234.50");
     }
 }

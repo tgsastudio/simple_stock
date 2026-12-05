@@ -64,13 +64,14 @@ Copy-Item (Join-Path $PSScriptRoot "Assets\Square44x44Logo.png") (Join-Path $sta
 Copy-Item (Join-Path $PSScriptRoot "Assets\Square150x150Logo.png") (Join-Path $stageDir "Assets\") -Force
 Copy-Item (Join-Path $PSScriptRoot "Assets\Wide310x150Logo.png") (Join-Path $stageDir "Assets\") -Force
 
+$esc = { param([string]$value) [System.Security.SecurityElement]::Escape($value) }
 $manifest = Get-Content (Join-Path $PSScriptRoot "AppxManifest.xml") -Raw -Encoding UTF8
-$manifest = $manifest.Replace("__PACKAGE_IDENTITY_NAME__", $IdentityName)
-$manifest = $manifest.Replace("__PUBLISHER_CN__", $Publisher)
-$manifest = $manifest.Replace("__PUBLISHER_DISPLAY_NAME__", $PublisherDisplayName)
-$manifest = $manifest.Replace("__APP_DISPLAY_NAME__", $DisplayName)
-$manifest = $manifest.Replace("__APP_VERSION__", $Version)
-$manifest = $manifest.Replace("__ARCH__", $Arch)
+$manifest = $manifest.Replace("__PACKAGE_IDENTITY_NAME__", (& $esc $IdentityName))
+$manifest = $manifest.Replace("__PUBLISHER_CN__", (& $esc $Publisher))
+$manifest = $manifest.Replace("__PUBLISHER_DISPLAY_NAME__", (& $esc $PublisherDisplayName))
+$manifest = $manifest.Replace("__APP_DISPLAY_NAME__", (& $esc $DisplayName))
+$manifest = $manifest.Replace("__APP_VERSION__", (& $esc $Version))
+$manifest = $manifest.Replace("__ARCH__", (& $esc $Arch))
 [System.IO.File]::WriteAllText((Join-Path $stageDir "AppxManifest.xml"), $manifest, (New-Object System.Text.UTF8Encoding($false)))
 
 $distDir = Join-Path $repoRoot "dist"

@@ -31,7 +31,7 @@ pub struct TradingPeriod {
 impl TradingPeriod {
     /// 判斷此交易時段快取是否已過期（`reg_end` 早於目前時間超過 1 天）
     pub fn is_stale(self, now_ts: i64) -> bool {
-        self.reg_end <= 0 || now_ts > self.reg_end + 86_400
+        self.reg_end <= 0 || now_ts > self.reg_end.saturating_add(86_400)
     }
 
     /// 判斷目前時間是否處於台股正規交易時段

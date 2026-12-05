@@ -268,6 +268,8 @@ pub struct AppConfig {
     pub loss_alert_pct: f64,
     #[serde(default = "default_fx_watchlist")]
     pub fx_watchlist: Vec<FxPair>,
+    #[serde(skip)]
+    pub(crate) skip_save_on_unbacked: bool,
 }
 
 impl Default for AppConfig {
@@ -335,6 +337,7 @@ impl Default for AppConfig {
             last_update_check: 0,
             loss_alert_pct: 7.0,
             fx_watchlist: default_fx_watchlist(),
+            skip_save_on_unbacked: false,
         }
     }
 }
@@ -411,18 +414,76 @@ impl AppConfig {
         self.fx_watchlist = cleaned;
     }
 
-    pub fn load() -> Self {
-        let dat_path = Self::config_path();
+    /// 正規化並清理所有設定欄位（透明度、停損警示百分比、股號與名稱空白、外匯清單）
+    pub fn sanitize(&mut self) {
+        self.opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(0.25, 1.0)
+        } else {
+            0.92
+        };
+        self.loss_alert_pct = if self.loss_alert_pct.is_finite() {
+            self.loss_alert_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        for item in &mut self.watchlist {
+            let trimmed_sym = item.symbol.trim();
+            if trimmed_sym.len() != item.symbol.len() {
+                item.symbol = trimmed_sym.to_string();
+            }
+            let trimmed_name = item.name.trim();
+            if trimmed_name.len() != item.name.len() {
+                item.name = trimmed_name.to_string();
+            }
+        }
+        self.sanitize_fx_watchlist();
+    }
+
+    fn read_file_with_retry(path: &Path) -> Result<Vec<u8>, std::io::Error> {
+        for attempt in 0..=3 {
+            match fs::read(path) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e)
+                    if attempt < 3
+                        && (matches!(
+                            e.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Interrupted
+                        ) || matches!(e.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    fn load_from_path(dat_path: &Path) -> Self {
         if dat_path.exists() {
-            if let Ok(bytes) = storage::read_encrypted(&dat_path) {
-                if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
-                    cfg.sanitize_fx_watchlist();
-                    return cfg;
+            match Self::read_file_with_retry(dat_path) {
+                Ok(raw) => {
+                    if let Ok(bytes) = storage::decrypt_bytes(&raw) {
+                        if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
+                            cfg.sanitize();
+                            return cfg;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[Stock TW] Failed to read config {:?}: {e}", dat_path);
                 }
             }
-            // 解密或解析失敗：先備份原檔，避免後續 save() 直接覆蓋使用者資料
-            let _ = Self::backup_corrupted_file(&dat_path);
-            return Self::default();
+            // 解密、讀取或解析失敗：先備份原檔，避免後續 save() 直接覆蓋使用者資料
+            let mut cfg = Self::default();
+            if Self::backup_corrupted_file(dat_path).is_none() {
+                eprintln!(
+                    "[Stock TW] Failed to back up unreadable config {:?}; refusing to overwrite existing file.",
+                    dat_path
+                );
+                cfg.skip_save_on_unbacked = true;
+            }
+            cfg.sanitize();
+            return cfg;
         }
 
         // Seamless migration from legacy plaintext config.json -> encrypted config.dat
@@ -430,22 +491,42 @@ impl AppConfig {
         if legacy_json.exists() {
             if let Ok(text) = fs::read_to_string(&legacy_json) {
                 if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) {
-                    cfg.sanitize_fx_watchlist();
-                    cfg.save();
-                    let _ = fs::remove_file(&legacy_json);
+                    cfg.sanitize();
+                    if cfg.try_save_to_path(dat_path).is_ok() {
+                        let _ = fs::remove_file(&legacy_json);
+                    }
                     return cfg;
                 }
             }
         }
 
-        Self::default()
+        let mut cfg = Self::default();
+        cfg.sanitize();
+        cfg
+    }
+
+    pub fn load() -> Self {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    fn try_save_to_path(&self, path: &Path) -> Result<(), String> {
+        if self.skip_save_on_unbacked && path.exists() {
+            return Err(
+                "Refusing to overwrite config because backup of unreadable file failed".to_string(),
+            );
+        }
+        let bytes =
+            serde_json::to_vec(self).map_err(|e| format!("Serialize config failed: {e}"))?;
+        storage::write_encrypted(path, &bytes)
+    }
+
+    pub fn try_save(&self) -> Result<(), String> {
+        let path = Self::config_path();
+        self.try_save_to_path(&path)
     }
 
     pub fn save(&self) {
-        let path = Self::config_path();
-        if let Ok(bytes) = serde_json::to_vec(self) {
-            let _ = storage::write_encrypted(&path, &bytes);
-        }
+        let _ = self.try_save();
     }
 }
 
@@ -607,5 +688,81 @@ mod tests {
         let zero_cost = StockItem { shares: 10.0, avg_cost: 0.0, ..tw.clone() };
         assert!(!zero_cost.has_position());
         assert_eq!(zero_cost.pnl(120.0), None);
+    }
+
+    #[test]
+    fn sanitize_clamps_values_and_trims_watchlist() {
+        let mut cfg = AppConfig::default();
+        cfg.opacity = f32::NAN;
+        cfg.loss_alert_pct = f64::INFINITY;
+        cfg.watchlist = vec![StockItem {
+            symbol: "  2330 ".into(),
+            name: " 台積電  ".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        }];
+        cfg.fx_watchlist = vec![
+            FxPair { base: " usd ".into(), quote: "twd".into() },
+            FxPair { base: "BAD1".into(), quote: "TWD".into() },
+        ];
+        cfg.sanitize();
+        assert!((cfg.opacity - 0.92).abs() < f32::EPSILON);
+        assert_eq!(cfg.loss_alert_pct, 0.0);
+        assert_eq!(cfg.watchlist[0].symbol, "2330");
+        assert_eq!(cfg.watchlist[0].name, "台積電");
+        assert_eq!(cfg.fx_watchlist.len(), 1);
+
+        cfg.opacity = 0.05;
+        cfg.loss_alert_pct = 250.0;
+        cfg.sanitize();
+        assert!((cfg.opacity - 0.25).abs() < f32::EPSILON);
+        assert_eq!(cfg.loss_alert_pct, 100.0);
+
+        cfg.opacity = 1.8;
+        cfg.loss_alert_pct = -3.0;
+        cfg.sanitize();
+        assert!((cfg.opacity - 1.0).abs() < f32::EPSILON);
+        assert_eq!(cfg.loss_alert_pct, 0.0);
+    }
+
+    #[test]
+    fn load_from_path_migrates_legacy_json_and_protects_corrupted_dat() {
+        let dir = std::env::temp_dir().join(format!("stock_tw_cfg_load_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy config.json migration -> creates config.dat and deletes config.json
+        let dat_path = dir.join("config.dat");
+        let legacy_path = dir.join("config.json");
+        fs::write(
+            &legacy_path,
+            r#"{"opacity": 0.1, "loss_alert_pct": 150.0, "watchlist":[{"symbol":" 2330 ","name":" 台積電 ","market":"Tw"}]}"#,
+        )
+        .unwrap();
+
+        let migrated = AppConfig::load_from_path(&dat_path);
+        assert!(dat_path.exists());
+        assert!(!legacy_path.exists());
+        assert!((migrated.opacity - 0.25).abs() < f32::EPSILON);
+        assert_eq!(migrated.loss_alert_pct, 100.0);
+        assert_eq!(migrated.watchlist[0].symbol, "2330");
+
+        let reloaded = AppConfig::load_from_path(&dat_path);
+        assert_eq!(reloaded.watchlist[0].name, "台積電");
+
+        // 2. Corrupted config.dat -> backed up, original untouched if backup skipped
+        fs::write(&dat_path, b"not-valid-dpapi").unwrap();
+        let recovered = AppConfig::load_from_path(&dat_path);
+        assert!(!recovered.skip_save_on_unbacked);
+        assert!(dir.join("config.dat.bak").exists());
+
+        // 3. Guard when skip_save_on_unbacked is set: try_save_to_path must not wipe existing file
+        let mut protected = AppConfig::default();
+        protected.skip_save_on_unbacked = true;
+        assert!(protected.try_save_to_path(&dat_path).is_err());
+        assert_eq!(fs::read(&dat_path).unwrap(), b"not-valid-dpapi");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -368,6 +368,14 @@ impl Lang {
             Lang::Ja => "損失警告閾値",
         }
     }
+    pub fn loss_alert_hint(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "%  (0 = 關閉)",
+            Lang::ZhCn => "%  (0 = 关闭)",
+            Lang::En => "%  (0 = Off)",
+            Lang::Ja => "%  (0 = オフ)",
+        }
+    }
     pub fn chk_always_on_top(self) -> &'static str {
         match self {
             Lang::ZhTw => "視窗置頂 (Always on Top)",
@@ -670,7 +678,7 @@ impl Lang {
     pub fn about_faq_body(self) -> &'static str {
         match self {
             Lang::ZhTw => "Q: 為何數字不能「即時更新」，而是「定時更新」？\r\nA: 各位看到數字閃爍的即時更新機制，背後代表著「電腦資源的消耗」，而我們一般人看盤其實定時刷新就很足夠了。本軟體主打的就是輕量無負擔，筆電在外也省電。\r\n\r\nQ: GitHub 版與 Microsoft Store 版本有何差異？\r\nA: 通常 GitHub 可以獲得更快的軟體新功能與除錯更新；而 Microsoft Store 會是穩定版本更新。您可以依照您的需求，透過不同管道來安裝。\r\n\r\nQ: 軟體真的沒有收集個人資訊嗎？\r\nA: 自選股與持股都是您自行輸入與設定，沒有要求登入帳號，故您實際證券帳戶沒有洩漏或被駭的可能。軟體也「不上傳任何用戶端資料」。\r\n\r\nQ: 儲存的資料安全嗎？\r\nA: 本軟體的相關資料都是存在您本機（沒有上傳雲端），採用 DPAPI 加密技術綁定您的電腦，即便其他人取得了您的設定檔，也無法解密讀取（但如果您的電腦被駭客控制就另當別論了）。\r\n\r\nQ: 這個軟體可靠嗎？會收費嗎？\r\nA: 本軟體完全開源，可透過 GitHub 看到公開原始碼，同時我花了不少時間在效能與可靠性優化，開源無營利，大家可以放心使用。",
-            Lang::ZhCn => "Q: 为何数字不能「即时更新」，而是「定时更新」？\r\nA: 各位看到数字闪烁的即时更新机制，背后代表着「电脑资源的消耗」，而我们一般人看盘其实定时刷新就很足够了。本软件主打的就是轻量无负担，笔记本在外也省电。\r\n\r\nQ: GitHub 版与 Microsoft Store 版本有何差异？\r\nA: 通常 GitHub 可以获得更快的软件新功能与除错更新；而 Microsoft Store 会是稳定版本更新。您可以依照您的需求，通过不同渠道来安装。\r\n\r\nQ: 软件真的没有收集个人资讯吗？\r\nA: 自选股与持股都是您自行输入与设定，没有要求登录账号，故您实际证券账户没有泄漏或被黑的可能。软件也「不上传任何客户端数据」。\r\n\r\nQ: 保存的数据安全吗？\r\nA: 本软件的相关数据都是存在您本地（没有上传云端），采用 DPAPI 加密技术绑定您的电脑，即便其他人取得了您的配置文件，也无法解密读取（但如果您的电脑被黑客控制就另当别论了）。\r\n\r\nQ: 这个软件可靠吗？会收费吗？\r\nA: 本软件完全开源，可通过 GitHub 看到公开源代码，同时我花了不少时间在性能与可靠性优化，开源无营利，大家可以放心使用。",
+            Lang::ZhCn => "Q: 为何数字不能「即时更新」，而是「定时更新」？\r\nA: 各位看到数字闪烁的即时更新机制，背后代表着「电脑资源的消耗」，而我们一般人看盘其实定时刷新就很足够了。本软件主打的就是轻量无负担，笔记本在外也省电。\r\n\r\nQ: GitHub 版与 Microsoft Store 版本有何差异？\r\nA: 通常 GitHub 可以获得更快的软件新功能与除错更新；而 Microsoft Store 会是稳定版本更新。您可以依照您的需求，通过不同渠道来安装。\r\n\r\nQ: 软件真的没有收集个人信息吗？\r\nA: 自选股与持股都是您自行输入与设置，没有要求登录账号，故您实际证券账户没有泄漏或被黑的可能。软件也「不上传任何客户端数据」。\r\n\r\nQ: 保存的数据安全吗？\r\nA: 本软件的相关数据都是存在您本地（没有上传云端），采用 DPAPI 加密技术绑定您的电脑，即便其他人取得了您的配置文件，也无法解密读取（但如果您的电脑被黑客控制就另当别论了）。\r\n\r\nQ: 这个软件可靠吗？会收费吗？\r\nA: 本软件完全开源，可通过 GitHub 看到公开源代码，同时我花了不少时间在性能与可靠性优化，开源无营利，大家可以放心使用。",
             Lang::En => "Q: Why does it use scheduled updates instead of real-time ticking?\r\nA: Flashing real-time numbers consume extra CPU and battery in the background. For casual market checking, periodic refresh is plenty. This app focuses on being ultra-lightweight and battery-friendly on laptops.\r\n\r\nQ: What is the difference between the GitHub and Microsoft Store versions?\r\nA: The GitHub release receives new features and bug fixes faster, while the Microsoft Store version focuses on stable release updates. You can choose whichever channel best fits your needs.\r\n\r\nQ: Does the app really collect zero personal data?\r\nA: Your watchlist and holdings are entered and configured solely by you without any account login, so your real brokerage credentials are never at risk. The app never uploads any client data.\r\n\r\nQ: Is my saved data secure?\r\nA: All data is stored locally (never in the cloud) and encrypted with Windows DPAPI bound to your machine. Even if someone obtains your config file, it cannot be decrypted elsewhere (unless your PC itself is compromised).\r\n\r\nQ: Is this software trustworthy and free?\r\nA: It is completely open source on GitHub so anyone can inspect the code. A lot of care went into performance and reliability, with zero monetization—feel free to use it with confidence.",
             Lang::Ja => "Q: なぜリアルタイム更新ではなく定時更新なのですか？\r\nA: 数値が点滅し続けるリアルタイム更新は裏で CPU と電力を消費します。普段の相場確認には定時更新で十分であり、本ソフトは軽量さとノート PC での省電力性を重視しています。\r\n\r\nQ: GitHub 版と Microsoft Store 版の違いは何ですか？\r\nA: 通常、GitHub 版では新機能や不具合修正をより早く受け取ることができ、Microsoft Store 版では安定版のアップデートが配信されます。ご希望に合わせてお好きな配布元からインストールできます。\r\n\r\nQ: 本当に個人情報を収集していませんか？\r\nA: ウォッチリストや保有情報はすべてご自身で入力・設定し、証券口座のログインも不要なため情報漏洩の心配はありません。クライアントデータの外部送信も一切行いません。\r\n\r\nQ: 保存されたデータは安全ですか？\r\nA: 関連データはすべてローカルに保存され（クラウド送信なし）、PC に紐づく Windows DPAPI で暗号化されます。他人が設定ファイルを入手しても復号できません（PC 自体が乗っ取られた場合を除く）。\r\n\r\nQ: 信頼性や料金はどうなっていますか？\r\nA: GitHub でソースコードを完全公開しており、性能と信頼性の最適化にも力を入れています。非営利のオープンソースですので安心してお使いください。",
         }
@@ -689,6 +697,14 @@ impl Lang {
             Lang::ZhCn => "前往网站",
             Lang::En => "Website",
             Lang::Ja => "サイトへ",
+        }
+    }
+    pub fn btn_report_issue(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "問題回報",
+            Lang::ZhCn => "问题反馈",
+            Lang::En => "Report Issue",
+            Lang::Ja => "不具合報告",
         }
     }
     pub fn store_update_note(self) -> &'static str {
@@ -1017,7 +1033,7 @@ impl Lang {
             Lang::ZhTw => "報酬率",
             Lang::ZhCn => "报酬率",
             Lang::En => "Return %",
-            Lang::Ja => "騰落率",
+            Lang::Ja => "損益率",
         }
     }
 

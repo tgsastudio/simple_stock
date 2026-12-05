@@ -14,8 +14,11 @@ pub const STORE_PROTOCOL_URL: &str = "ms-windows-store://pdp/?productid=9MX5CQC9
 /// Microsoft Store 網頁版商品頁面（當 Store App 無法喚起時作為備援）
 pub const STORE_WEB_URL: &str = "https://apps.microsoft.com/detail/9MX5CQC9PMW0";
 
-/// GitHub Releases 網頁（供 Store 版「前往網站」按鈕開啟）
+/// GitHub Releases 網頁（安全退回連結使用）
 pub const GITHUB_RELEASES_WEB_URL: &str = "https://github.com/tgsastudio/simple_stock/releases";
+/// GitHub Wiki 網頁（供 Store 版「前往網站」與「問題回報」按鈕開啟）
+pub const GITHUB_WIKI_URL: &str = "https://github.com/tgsastudio/simple_stock/wiki";
+const GITHUB_REPO_URL_PREFIX: &str = "https://github.com/tgsastudio/simple_stock/";
 
 fn should_force_store_from_env(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_some_and(|v| v == "1")
@@ -53,9 +56,11 @@ pub fn open_store_update_page() -> bool {
 /// 自動檢查更新間隔：30 天（秒）
 pub const AUTO_UPDATE_INTERVAL_SECS: i64 = 30 * 24 * 60 * 60;
 
-/// 判斷距離上次檢查更新是否已超過 1 個月（30 天）
+/// 判斷距離上次檢查更新是否已超過 1 個月（30 天）；若系統時鐘曾往回調導致 `last_check_ts > now_ts` 亦重新檢查
 pub fn should_auto_check_update(last_check_ts: i64, now_ts: i64) -> bool {
-    last_check_ts <= 0 || now_ts.saturating_sub(last_check_ts) > AUTO_UPDATE_INTERVAL_SECS
+    last_check_ts <= 0
+        || last_check_ts > now_ts
+        || now_ts.saturating_sub(last_check_ts) > AUTO_UPDATE_INTERVAL_SECS
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +95,7 @@ fn parse_github_release_json(body: &Value, current_version: &str) -> UpdateCheck
     let mut download_url = body
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/tgsastudio/simple_stock/releases")
+        .unwrap_or(GITHUB_RELEASES_WEB_URL)
         .to_string();
 
     if let Some(assets) = body.get("assets").and_then(|v| v.as_array()) {
@@ -105,6 +110,10 @@ fn parse_github_release_json(body: &Value, current_version: &str) -> UpdateCheck
                 }
             }
         }
+    }
+
+    if !download_url.starts_with(GITHUB_REPO_URL_PREFIX) {
+        download_url = GITHUB_RELEASES_WEB_URL.to_string();
     }
 
     let has_update = parse_semver(&latest_clean) > parse_semver(current_version);
@@ -126,7 +135,7 @@ pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, Str
         Err(ureq::Error::Status(404, _)) => {
             return Ok(UpdateCheckResult {
                 latest_version: current_version.to_string(),
-                download_url: "https://github.com/tgsastudio/simple_stock/releases".to_string(),
+                download_url: GITHUB_RELEASES_WEB_URL.to_string(),
                 has_update: false,
             });
         }
@@ -146,6 +155,7 @@ mod tests {
     fn test_auto_update_interval_rule() {
         let now = 1_800_000_000i64;
         assert!(should_auto_check_update(0, now));
+        assert!(should_auto_check_update(now + 60, now));
         assert!(!should_auto_check_update(now - 100, now));
         assert!(!should_auto_check_update(
             now - AUTO_UPDATE_INTERVAL_SECS,
@@ -190,14 +200,17 @@ mod tests {
             "tag_name": "v1.5.0",
             "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0",
             "assets": [
-                { "name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt" },
-                { "name": "StockTW-Setup-x64-v1.5.0.exe", "browser_download_url": "https://example.com/Setup.exe" }
+                { "name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/tgsastudio/simple_stock/releases/download/v1.5.0/SHA256SUMS.txt" },
+                { "name": "StockTW-Setup-x64-v1.5.0.exe", "browser_download_url": "https://github.com/tgsastudio/simple_stock/releases/download/v1.5.0/StockTW-Setup-x64-v1.5.0.exe" }
             ]
         });
         let res = parse_github_release_json(&newer, "1.4.3");
         assert!(res.has_update);
         assert_eq!(res.latest_version, "1.5.0");
-        assert_eq!(res.download_url, "https://example.com/Setup.exe");
+        assert_eq!(
+            res.download_url,
+            "https://github.com/tgsastudio/simple_stock/releases/download/v1.5.0/StockTW-Setup-x64-v1.5.0.exe"
+        );
 
         // 2. 有新版但無 .exe 資產時，退回 html_url
         let no_exe = serde_json::json!({
@@ -229,7 +242,27 @@ mod tests {
         assert_eq!(res4.latest_version, "1.4.3");
         assert_eq!(
             res4.download_url,
-            "https://github.com/tgsastudio/simple_stock/releases"
+            GITHUB_RELEASES_WEB_URL
         );
+    }
+
+    #[test]
+    fn test_untrusted_download_url_falls_back_to_releases_page() {
+        let evil_asset = serde_json::json!({
+            "tag_name": "v1.5.0",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0",
+            "assets": [
+                { "name": "StockTW-Setup.exe", "browser_download_url": "https://evil.example.com/Setup.exe" }
+            ]
+        });
+        let res1 = parse_github_release_json(&evil_asset, "1.4.3");
+        assert_eq!(res1.download_url, GITHUB_RELEASES_WEB_URL);
+
+        let evil_html = serde_json::json!({
+            "tag_name": "v1.5.0",
+            "html_url": "http://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0"
+        });
+        let res2 = parse_github_release_json(&evil_html, "1.4.3");
+        assert_eq!(res2.download_url, GITHUB_RELEASES_WEB_URL);
     }
 }

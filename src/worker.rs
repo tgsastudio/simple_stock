@@ -3,13 +3,18 @@
 //! 在背景批次抓取台股與美股報價，並在有新資料時透過 Win32 `PostMessageW` 喚醒主視窗重繪。
 
 use crate::config::{AppConfig, FxPair, Market, MarketFilter, StockItem};
-use crate::market_hours::{TradingPeriod, current_market_status, is_fx_market_open};
+use crate::market_hours::{
+    TradingPeriod, UsPhase, current_market_status, is_fx_market_open, resolve_tw_open,
+    resolve_us_phase,
+};
 use crate::quote::{
-    FxQuoteData, QuoteData, build_agent, fetch_fx_quotes, fetch_market_trading_period,
-    fetch_tw_batch, fetch_us_quotes,
+    FxQuoteData, QuoteData, build_agent, fetch_fx_quotes_with_cancel,
+    fetch_market_trading_period, fetch_tw_batch_with_cancel, fetch_us_quotes_with_cancel,
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -86,9 +91,32 @@ fn effective_interval(base_secs: u64, consecutive_errors: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
+#[derive(Clone)]
+pub struct WorkerCommandSender {
+    inner: Sender<WorkerCommand>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl WorkerCommandSender {
+    pub fn send(&self, cmd: WorkerCommand) -> Result<(), mpsc::SendError<WorkerCommand>> {
+        if matches!(cmd, WorkerCommand::Shutdown) {
+            self.shutdown.store(true, Ordering::Release);
+        }
+        self.inner.send(cmd)
+    }
+}
+
 pub struct QuoteWorker {
-    pub tx: Sender<WorkerCommand>,
+    pub tx: WorkerCommandSender,
     pub rx: Receiver<WorkerEvent>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl Drop for QuoteWorker {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.tx.send(WorkerCommand::Shutdown);
+    }
 }
 
 impl QuoteWorker {
@@ -96,9 +124,12 @@ impl QuoteWorker {
     pub fn spawn(initial_config: AppConfig, notify_hwnd: usize) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_wake = Arc::clone(&shutdown);
+        let shutdown_worker = Arc::clone(&shutdown);
 
         let wake_ui = move || {
-            if notify_hwnd != 0 {
+            if notify_hwnd != 0 && !shutdown_wake.load(Ordering::Acquire) {
                 unsafe {
                     PostMessageW(notify_hwnd as HWND, WM_APP_WORKER_EVENT, 0, 0);
                 }
@@ -124,6 +155,10 @@ impl QuoteWorker {
             let mut last_us_probe: Option<Instant> = None;
 
             loop {
+                if shutdown_worker.load(Ordering::Acquire) {
+                    break;
+                }
+
                 let status = current_market_status(config.include_us_extended);
                 let interval_secs = config.refresh_mode.interval_secs();
 
@@ -142,10 +177,12 @@ impl QuoteWorker {
                 match config.market_filter {
                     MarketFilter::TwOnly => {
                         if should_poll(tw_initial_done, last_tw_fetch, tw_consecutive_errors) {
-                            let now_ts = Utc::now().timestamp();
+                            let now_utc = Utc::now();
+                            let now_ts = now_utc.timestamp();
                             let mut periods_dirty = false;
                             if (!tw_initial_done || status.tw_open)
-                                && !tw_period.is_some_and(|tp| tp.is_tw_open(now_ts))
+                                && !tw_period
+                                    .is_some_and(|tp| !tp.is_stale(now_ts) && tp.is_tw_open(now_ts))
                                 && is_elapsed(last_tw_probe, Duration::from_secs(60))
                             {
                                 last_tw_probe = Some(Instant::now());
@@ -155,9 +192,11 @@ impl QuoteWorker {
                                         periods_dirty = true;
                                     }
                                 }
+                                if shutdown_worker.load(Ordering::Acquire) {
+                                    break;
+                                }
                             }
-                            let tw_open_now =
-                                tw_period.map_or(status.tw_open, |tp| tp.is_tw_open(now_ts));
+                            let tw_open_now = resolve_tw_open(tw_period, now_utc);
                             let force_tw = !tw_initial_done || !config.smart_market_hours;
                             let tw_items: Vec<&StockItem> = config
                                 .watchlist
@@ -179,13 +218,22 @@ impl QuoteWorker {
                                 let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::IdleClosed));
                                 wake_ui();
                             } else {
-                                match fetch_tw_batch(&agent, &tw_items) {
+                                let res = fetch_tw_batch_with_cancel(
+                                    &agent,
+                                    &tw_items,
+                                    &shutdown_worker,
+                                );
+                                if shutdown_worker.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                match res {
                                     Ok(map) => {
                                         tw_consecutive_errors = 0;
                                         if !map.is_empty() {
                                             let _ = evt_tx.send(WorkerEvent::QuotesUpdated(map));
                                         }
-                                        let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
+                                        let _ =
+                                            evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
                                     }
                                     Err(e) => {
                                         tw_consecutive_errors =
@@ -201,11 +249,30 @@ impl QuoteWorker {
                     }
                     MarketFilter::UsOnly => {
                         if should_poll(us_initial_done, last_us_fetch, us_consecutive_errors) {
-                            let now_ts = Utc::now().timestamp();
+                            let now_utc = Utc::now();
+                            let now_ts = now_utc.timestamp();
                             let mut periods_dirty = false;
-                            let us_open_now = us_period.map_or(status.us_open, |tp| {
-                                tp.is_us_open(now_ts, config.include_us_extended)
-                            });
+                            if (!us_initial_done || status.us_open)
+                                && !us_period.is_some_and(|tp| {
+                                    !tp.is_stale(now_ts)
+                                        && tp.is_us_open(now_ts, config.include_us_extended)
+                                })
+                                && is_elapsed(last_us_probe, Duration::from_secs(60))
+                            {
+                                last_us_probe = Some(Instant::now());
+                                if let Some(tp) = fetch_market_trading_period(&agent, "^GSPC") {
+                                    if us_period != Some(tp) {
+                                        us_period = Some(tp);
+                                        periods_dirty = true;
+                                    }
+                                }
+                                if shutdown_worker.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
+                            let us_open_now =
+                                resolve_us_phase(us_period, now_utc, config.include_us_extended)
+                                    != UsPhase::Closed;
                             let force_us = !us_initial_done || !config.smart_market_hours;
                             let us_items: Vec<&StockItem> = config
                                 .watchlist
@@ -214,20 +281,6 @@ impl QuoteWorker {
                                 .collect();
 
                             if us_items.is_empty() || (!force_us && !us_open_now) {
-                                if (!us_initial_done || status.us_open)
-                                    && !us_period.is_some_and(|tp| {
-                                        tp.is_us_open(now_ts, config.include_us_extended)
-                                    })
-                                    && is_elapsed(last_us_probe, Duration::from_secs(60))
-                                {
-                                    last_us_probe = Some(Instant::now());
-                                    if let Some(tp) = fetch_market_trading_period(&agent, "^GSPC") {
-                                        if us_period != Some(tp) {
-                                            us_period = Some(tp);
-                                            periods_dirty = true;
-                                        }
-                                    }
-                                }
                                 if periods_dirty {
                                     let _ = evt_tx.send(WorkerEvent::MarketPeriods {
                                         tw: tw_period,
@@ -242,8 +295,15 @@ impl QuoteWorker {
                                 let _ = evt_tx.send(WorkerEvent::Status(st));
                                 wake_ui();
                             } else {
-                                let (map, err) =
-                                    fetch_us_quotes(&agent, &us_items, config.include_us_extended);
+                                let (map, err) = fetch_us_quotes_with_cancel(
+                                    &agent,
+                                    &us_items,
+                                    config.include_us_extended,
+                                    &shutdown_worker,
+                                );
+                                if shutdown_worker.load(Ordering::Acquire) {
+                                    break;
+                                }
                                 for q in map.values() {
                                     if let Some(tp) = q.trading_period {
                                         if us_period != Some(tp) {
@@ -259,19 +319,19 @@ impl QuoteWorker {
                                         us: us_period,
                                     });
                                 }
-                                if err.is_none() {
+                                if map.is_empty() {
+                                    if let Some(e) = err {
+                                        us_consecutive_errors =
+                                            us_consecutive_errors.saturating_add(1);
+                                        let _ = evt_tx.send(WorkerEvent::Error(e));
+                                    } else {
+                                        us_consecutive_errors = 0;
+                                        let _ =
+                                            evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
+                                    }
+                                } else {
                                     us_consecutive_errors = 0;
-                                } else if map.is_empty() {
-                                    us_consecutive_errors = us_consecutive_errors.saturating_add(1);
-                                } else {
-                                    us_consecutive_errors = 1;
-                                }
-                                if !map.is_empty() {
                                     let _ = evt_tx.send(WorkerEvent::QuotesUpdated(map));
-                                }
-                                if let Some(e) = err {
-                                    let _ = evt_tx.send(WorkerEvent::Error(e));
-                                } else {
                                     let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
                                 }
                                 wake_ui();
@@ -290,22 +350,28 @@ impl QuoteWorker {
                                 let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::IdleClosed));
                                 wake_ui();
                             } else {
-                                let (fx_map, fx_err) = fetch_fx_quotes(&agent, &config.fx_watchlist);
+                                let (fx_map, fx_err) = fetch_fx_quotes_with_cancel(
+                                    &agent,
+                                    &config.fx_watchlist,
+                                    &shutdown_worker,
+                                );
+                                if shutdown_worker.load(Ordering::Acquire) {
+                                    break;
+                                }
 
-                                if fx_err.is_none() {
+                                if fx_map.is_empty() {
+                                    if let Some(e) = fx_err {
+                                        fx_consecutive_errors =
+                                            fx_consecutive_errors.saturating_add(1);
+                                        let _ = evt_tx.send(WorkerEvent::Error(e));
+                                    } else {
+                                        fx_consecutive_errors = 0;
+                                        let _ =
+                                            evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
+                                    }
+                                } else {
                                     fx_consecutive_errors = 0;
-                                } else if fx_map.is_empty() {
-                                    fx_consecutive_errors = fx_consecutive_errors.saturating_add(1);
-                                } else {
-                                    fx_consecutive_errors = 1;
-                                }
-
-                                if !fx_map.is_empty() {
                                     let _ = evt_tx.send(WorkerEvent::FxUpdated(fx_map));
-                                }
-                                if let Some(e) = fx_err {
-                                    let _ = evt_tx.send(WorkerEvent::Error(e));
-                                } else {
                                     let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
                                 }
                                 wake_ui();
@@ -316,21 +382,29 @@ impl QuoteWorker {
                     }
                 }
 
-                let wait = if minimized && config.pause_when_minimized {
-                    Duration::from_secs(5)
+                let current_init_done = match config.market_filter {
+                    MarketFilter::TwOnly => tw_initial_done,
+                    MarketFilter::UsOnly => us_initial_done,
+                    MarketFilter::FxOnly => fx_initial_done,
+                };
+                let should_block = (minimized && config.pause_when_minimized)
+                    || (interval_secs.is_none() && current_init_done);
+
+                let cmd_res = if should_block {
+                    cmd_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
                 } else if let Some(base_secs) = interval_secs {
                     let (last_t, errs) = match config.market_filter {
                         MarketFilter::TwOnly => (last_tw_fetch, tw_consecutive_errors),
                         MarketFilter::UsOnly => (last_us_fetch, us_consecutive_errors),
                         MarketFilter::FxOnly => (last_fx_fetch, fx_consecutive_errors),
                     };
-                    remaining_wait(last_t, effective_interval(base_secs, errs))
-                        .min(Duration::from_secs(2))
+                    let wait = remaining_wait(last_t, effective_interval(base_secs, errs));
+                    cmd_rx.recv_timeout(wait)
                 } else {
-                    Duration::from_secs(5)
+                    cmd_rx.recv_timeout(Duration::from_millis(50))
                 };
 
-                match cmd_rx.recv_timeout(wait) {
+                match cmd_res {
                     Ok(WorkerCommand::UpdateConfig(new_cfg)) => {
                         let tw_changed = market_key_set(&new_cfg.watchlist, Market::Tw)
                             != market_key_set(&config.watchlist, Market::Tw);
@@ -410,15 +484,22 @@ impl QuoteWorker {
                     Ok(WorkerCommand::SetMinimized(is_min)) => {
                         minimized = is_min;
                     }
-                    Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                        shutdown_worker.store(true, Ordering::Release);
+                        break;
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                 }
             }
         });
 
         Self {
-            tx: cmd_tx,
+            tx: WorkerCommandSender {
+                inner: cmd_tx,
+                shutdown: Arc::clone(&shutdown),
+            },
             rx: evt_rx,
+            shutdown,
         }
     }
 }

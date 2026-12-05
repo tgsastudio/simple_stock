@@ -2,8 +2,11 @@
 //! 使用 Windows 原生 DPAPI (`CryptProtectData` / `CryptUnprotectData`) 搭配應用程式專屬熵值，
 //! 確保自選股與持股成本在磁碟上為密文，防止其他使用者或其他程式讀取。
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 /// 加密檔案識別檔頭（用於辨識合法的 Stock TW 加密設定檔）
 const MAGIC_HEADER: &[u8; 5] = b"SSTK\x01";
@@ -52,8 +55,10 @@ mod dpapi {
     }
 
     pub fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let cb_in = u32::try_from(plaintext.len())
+            .map_err(|_| "DPAPI input exceeds u32::MAX".to_string())?;
         let in_blob = DataBlob {
-            cb_data: plaintext.len() as u32,
+            cb_data: cb_in,
             pb_data: plaintext.as_ptr() as *mut u8,
         };
         let entropy_blob = DataBlob {
@@ -78,7 +83,21 @@ mod dpapi {
         };
 
         if ok == 0 {
+            if !out_blob.pb_data.is_null() {
+                unsafe {
+                    LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+                }
+            }
             return Err("DPAPI CryptProtectData failed".to_string());
+        }
+
+        if out_blob.cb_data == 0 || out_blob.pb_data.is_null() {
+            if !out_blob.pb_data.is_null() {
+                unsafe {
+                    LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+                }
+            }
+            return Err("DPAPI CryptProtectData returned empty buffer".to_string());
         }
 
         let result = unsafe {
@@ -91,8 +110,10 @@ mod dpapi {
     }
 
     pub fn decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        let cb_in = u32::try_from(ciphertext.len())
+            .map_err(|_| "DPAPI input exceeds u32::MAX".to_string())?;
         let in_blob = DataBlob {
-            cb_data: ciphertext.len() as u32,
+            cb_data: cb_in,
             pb_data: ciphertext.as_ptr() as *mut u8,
         };
         let entropy_blob = DataBlob {
@@ -117,7 +138,24 @@ mod dpapi {
         };
 
         if ok == 0 {
+            if !out_blob.pb_data.is_null() {
+                unsafe {
+                    LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+                }
+            }
             return Err("DPAPI CryptUnprotectData failed".to_string());
+        }
+
+        if out_blob.cb_data == 0 || out_blob.pb_data.is_null() {
+            if !out_blob.pb_data.is_null() {
+                unsafe {
+                    LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+                }
+            }
+            if out_blob.cb_data == 0 {
+                return Ok(Vec::new());
+            }
+            return Err("DPAPI CryptUnprotectData returned null buffer".to_string());
         }
 
         let result = unsafe {
@@ -159,20 +197,44 @@ pub fn decrypt_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+fn is_transient_win_io_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
 pub fn write_encrypted(path: &Path, plaintext: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("Create dir failed: {e}"))?;
     }
     let encrypted = encrypt_bytes(plaintext)?;
     let tmp_path = path.with_extension("dat.tmp");
-    fs::write(&tmp_path, &encrypted).map_err(|e| format!("Write temp failed: {e}"))?;
-    if let Err(e) = fs::rename(&tmp_path, path) {
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(&encrypted)?;
+        file.sync_all()
+    })();
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Rename failed: {e}"));
+        return Err(format!("Write temp failed: {e}"));
+    }
+
+    for attempt in 0..=3 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 3 && is_transient_win_io_error(&e) => {
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Rename failed: {e}"));
+            }
+        }
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub fn read_encrypted(path: &Path) -> Result<Vec<u8>, String> {
     let raw = fs::read(path).map_err(|e| format!("Read failed: {e}"))?;
     decrypt_bytes(&raw)
@@ -194,5 +256,33 @@ mod tests {
 
         let decrypted = decrypt_bytes(&encrypted).expect("DPAPI decrypt failed");
         assert_eq!(decrypted, secret);
+    }
+
+    #[test]
+    fn test_dpapi_empty_plaintext_and_invalid_header() {
+        let encrypted = encrypt_bytes(b"").expect("DPAPI encrypt empty failed");
+        assert!(encrypted.starts_with(MAGIC_HEADER));
+        let decrypted = decrypt_bytes(&encrypted).expect("DPAPI decrypt empty failed");
+        assert!(decrypted.is_empty());
+
+        assert!(decrypt_bytes(b"BAD!").is_err());
+        assert!(decrypt_bytes(MAGIC_HEADER).is_err());
+    }
+
+    #[test]
+    fn test_write_and_read_encrypted_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("stock_tw_storage_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.dat");
+        let payload = br#"{"hello":"world"}"#;
+
+        write_encrypted(&path, payload).expect("write_encrypted failed");
+        assert!(path.exists());
+        assert!(!path.with_extension("dat.tmp").exists());
+
+        let read_back = read_encrypted(&path).expect("read_encrypted failed");
+        assert_eq!(read_back, payload);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

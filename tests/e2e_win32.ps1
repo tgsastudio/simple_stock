@@ -19,7 +19,20 @@ Add-Type -MemberDefinition '
 [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hDlg, int nIDDlgItem);
 [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetWindowTextW(IntPtr hWnd, string lpString);
 [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr hWndParent, IntPtr hWndChildAfter, string lpszClass, string lpszWindow);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+public static IntPtr FindProcessWindow(string cls, uint pid) {
+    IntPtr cur = IntPtr.Zero;
+    while ((cur = FindWindowExW(IntPtr.Zero, cur, cls, null)) != IntPtr.Zero) {
+        uint wPid = 0;
+        GetWindowThreadProcessId(cur, out wPid);
+        if (wPid == pid && IsWindowVisible(cur)) {
+            return cur;
+        }
+    }
+    return IntPtr.Zero;
+}
 ' -Name U32 -Namespace E2EFull
 
 [void][E2EFull.U32]::SetProcessDpiAwarenessContext([IntPtr](-4))
@@ -48,11 +61,16 @@ function SetCtrlText([IntPtr]$dlg, [int]$id, [string]$text) {
     [void][E2EFull.U32]::PostMessageW($dlg, 0x0111, $wp, $ctrl)
 }
 
-function Wait-Window([string]$cls, [int]$timeoutMs = 5000) {
+function Wait-Window([string]$cls, [int]$timeoutMs = 5000, [uint32]$ProcessId = 0) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
-        $h = [E2EFull.U32]::FindWindowW($cls, [NullString]::Value)
-        if ($h -ne [IntPtr]::Zero -and [E2EFull.U32]::IsWindowVisible($h)) { return $h }
+        if ($ProcessId -ne 0) {
+            $h = [E2EFull.U32]::FindProcessWindow($cls, $ProcessId)
+            if ($h -ne [IntPtr]::Zero) { return $h }
+        } else {
+            $h = [E2EFull.U32]::FindWindowW($cls, [NullString]::Value)
+            if ($h -ne [IntPtr]::Zero -and [E2EFull.U32]::IsWindowVisible($h)) { return $h }
+        }
         Start-Sleep -Milliseconds 100
     }
     return [IntPtr]::Zero
@@ -97,6 +115,10 @@ function GetTopBarCoords([IntPtr]$main) {
         W=$w; H=($rc.Bottom - $rc.Top); DPI=$dpi; Floating=$isFloating; TopY=$topY;
         SetX=$setX; AddX=$addX; RefX=$refX; PinX=$pinX; FloatX=$floatX; StdX=$stdX
     }
+}
+
+if (Get-Process -Name simple_stock -ErrorAction SilentlyContinue) {
+    throw "FAIL: simple_stock.exe is already running! Please close it before running E2E tests."
 }
 
 $exe = Join-Path $PSScriptRoot "..\target\release\simple_stock.exe"
@@ -173,7 +195,7 @@ try {
     if ($addDup -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog did not reopen for duplicate test!" }
     SetCtrlText $addDup 201 "2454"
     [void][E2EFull.U32]::PostMessageW($addDup, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
-    $msgBox = Wait-Window "#32770" 3000
+    $msgBox = Wait-Window "#32770" 3000 ([uint32]$proc.Id)
     if ($msgBox -eq [IntPtr]::Zero) { throw "FAIL: Duplicate stock warning MessageBox did not appear!" }
     [void][E2EFull.U32]::PostMessageW($msgBox, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE MessageBox
     Start-Sleep -Milliseconds 250
@@ -418,7 +440,7 @@ try {
     if (-not $proc.WaitForExit(4000)) { throw "FAIL: Store-simulated exit failed!" }
     Write-Host "[PASS] 11. Store-mode UI, single Check Update button, Author Note & FAQ verified"
 
-    Write-Host "`n=== ALL 11 FULL-FEATURE E2E TESTS PASSED! ==="
+    Write-Host "`n=== ALL 12 FULL-FEATURE E2E TESTS PASSED! ==="
 }
 finally {
     if ($proc -and -not $proc.HasExited) {
@@ -427,6 +449,8 @@ finally {
     if ($hadBackup -and (Test-Path $backupPath)) {
         Copy-Item $backupPath $cfgPath -Force
         Remove-Item $backupPath -Force -ErrorAction SilentlyContinue
+    } elseif (-not $hadBackup -and (Test-Path $cfgPath)) {
+        Remove-Item $cfgPath -Force -ErrorAction SilentlyContinue
     }
     try {
         if ($hadOrigAutoStart) {

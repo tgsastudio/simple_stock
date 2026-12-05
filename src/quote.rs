@@ -7,6 +7,7 @@ use crate::market_hours::TradingPeriod;
 use chrono::{Local, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -46,8 +47,10 @@ pub struct IntradayPoint {
 
 #[derive(Debug, Clone)]
 pub struct IntradayChartData {
+    #[allow(dead_code)]
     pub symbol: String,
     pub display_name: String,
+    #[allow(dead_code)]
     pub market: Market,
     pub price: f64,
     pub prev_close: f64,
@@ -71,12 +74,14 @@ pub fn build_agent() -> ureq::Agent {
         .tls_connector(tls)
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(8))
+        .timeout_write(Duration::from_secs(6))
+        .timeout(Duration::from_secs(15))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
         .build()
 }
 
 fn parse_f64_opt(v: Option<&Value>) -> Option<f64> {
-    match v? {
+    let val = match v? {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => {
             let trimmed = s.trim();
@@ -87,13 +92,14 @@ fn parse_f64_opt(v: Option<&Value>) -> Option<f64> {
             }
         }
         _ => None,
-    }
+    };
+    val.filter(|v| v.is_finite())
 }
 
 fn parse_first_book_price(v: Option<&Value>) -> Option<f64> {
     let s = v?.as_str()?;
     for part in s.split('_') {
-        if let Ok(p) = part.trim().parse::<f64>() {
+        if let Some(p) = part.trim().parse::<f64>().ok().filter(|v| v.is_finite()) {
             if p > 0.0 {
                 return Some(p);
             }
@@ -117,18 +123,31 @@ pub fn sanitize_symbol(raw: &str) -> String {
 
 /// Fetch Taiwan stock quotes in a single batch from Cnyes real-time API,
 /// falling back to TWSE/TPEx MIS and Yahoo Finance for any missing symbols.
+#[allow(dead_code)]
 pub fn fetch_tw_batch(
     agent: &ureq::Agent,
     items: &[&StockItem],
 ) -> Result<HashMap<String, QuoteData>, String> {
+    fetch_tw_batch_with_cancel(agent, items, &AtomicBool::new(false))
+}
+
+pub fn fetch_tw_batch_with_cancel(
+    agent: &ureq::Agent,
+    items: &[&StockItem],
+    cancel: &AtomicBool,
+) -> Result<HashMap<String, QuoteData>, String> {
     let mut result = HashMap::new();
-    if items.is_empty() {
+    if items.is_empty() || cancel.load(Ordering::Acquire) {
         return Ok(result);
     }
 
     // 1. Primary: Cnyes batch real-time quote API (supports both TWSE & TPEx in real time)
     if let Ok(cnyes_map) = fetch_cnyes_tw_batch(agent, items) {
         result.extend(cnyes_map);
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Ok(result);
     }
 
     let missing: Vec<&StockItem> = items
@@ -140,89 +159,97 @@ pub fn fetch_tw_batch(
         return Ok(result);
     }
 
-    // 2. Fallback: TWSE/TPEx MIS public API for any missing symbols
-    let mut channels = Vec::with_capacity(missing.len() * 2);
-    for item in &missing {
-        let code = sanitize_symbol(&item.symbol);
-        if code.is_empty() {
+    // 2. Fallback: TWSE/TPEx MIS public API for any missing symbols (25 symbols per batch)
+    for chunk in missing.chunks(25) {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(result);
+        }
+        let mut channels = Vec::with_capacity(chunk.len() * 2);
+        for item in chunk {
+            let code = sanitize_symbol(&item.symbol);
+            if code.is_empty() {
+                continue;
+            }
+            channels.push(format!("tse_{code}.tw"));
+            channels.push(format!("otc_{code}.tw"));
+        }
+        if channels.is_empty() {
             continue;
         }
-        channels.push(format!("tse_{code}.tw"));
-        channels.push(format!("otc_{code}.tw"));
-    }
-    let ts = Utc::now().timestamp_millis();
-    let url = format!(
-        "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={}&json=1&delay=0&_={ts}",
-        channels.join("|")
-    );
+        let ts = Utc::now().timestamp_millis();
+        let url = format!(
+            "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={}&json=1&delay=0&_={ts}",
+            channels.join("|")
+        );
 
-    if let Ok(resp) = agent
-        .get(&url)
-        .set("Referer", "https://mis.twse.com.tw/")
-        .set("Cache-Control", "no-cache")
-        .call()
-    {
-        if let Ok(body) = resp.into_json::<Value>() {
-            let updated_at = now_hms();
-            if let Some(arr) = body.get("msgArray").and_then(|v| v.as_array()) {
-                for entry in arr {
-                    let code = match entry.get("c").and_then(|v| v.as_str()) {
-                        Some(c) if !c.is_empty() => c.to_uppercase(),
-                        _ => continue,
-                    };
-                    let prev_close = match parse_f64_opt(entry.get("y")) {
-                        Some(y) if y > 0.0 => y,
-                        _ => continue,
-                    };
-                    let price = parse_f64_opt(entry.get("z"))
-                        .filter(|&p| p > 0.0)
-                        .or_else(|| parse_first_book_price(entry.get("b")))
-                        .or_else(|| parse_first_book_price(entry.get("a")))
-                        .unwrap_or(prev_close);
+        if let Ok(resp) = agent
+            .get(&url)
+            .set("Referer", "https://mis.twse.com.tw/")
+            .set("Cache-Control", "no-cache")
+            .call()
+        {
+            if let Ok(body) = resp.into_json::<Value>() {
+                let updated_at = now_hms();
+                if let Some(arr) = body.get("msgArray").and_then(|v| v.as_array()) {
+                    for entry in arr {
+                        let code = match entry.get("c").and_then(|v| v.as_str()) {
+                            Some(c) if !c.is_empty() => c.to_uppercase(),
+                            _ => continue,
+                        };
+                        let prev_close = match parse_f64_opt(entry.get("y")) {
+                            Some(y) if y > 0.0 => y,
+                            _ => continue,
+                        };
+                        let price = parse_f64_opt(entry.get("z"))
+                            .filter(|&p| p > 0.0)
+                            .or_else(|| parse_first_book_price(entry.get("b")))
+                            .or_else(|| parse_first_book_price(entry.get("a")))
+                            .unwrap_or(prev_close);
 
-                    let name = entry
-                        .get("n")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&code)
-                        .to_string();
+                        let name = entry
+                            .get("n")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&code)
+                            .to_string();
 
-                    let open = parse_f64_opt(entry.get("o")).filter(|&v| v > 0.0);
-                    let high = parse_f64_opt(entry.get("h")).filter(|&v| v > 0.0);
-                    let low = parse_f64_opt(entry.get("l")).filter(|&v| v > 0.0);
-                    let volume = entry
-                        .get("v")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<u64>().ok());
+                        let open = parse_f64_opt(entry.get("o")).filter(|&v| v > 0.0);
+                        let high = parse_f64_opt(entry.get("h")).filter(|&v| v > 0.0);
+                        let low = parse_f64_opt(entry.get("l")).filter(|&v| v > 0.0);
+                        let volume = entry
+                            .get("v")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<u64>().ok());
 
-                    let change = price - prev_close;
-                    let change_percent = if prev_close > 0.0 {
-                        (change / prev_close) * 100.0
-                    } else {
-                        0.0
-                    };
+                        let change = price - prev_close;
+                        let change_percent = if prev_close > 0.0 {
+                            (change / prev_close) * 100.0
+                        } else {
+                            0.0
+                        };
 
-                    let key = format!("{:?}:{}", Market::Tw, code);
-                    result.insert(
-                        key,
-                        QuoteData {
-                            symbol: code,
-                            display_name: name,
-                            market: Market::Tw,
-                            price,
-                            prev_close,
-                            change,
-                            change_percent,
-                            open,
-                            high,
-                            low,
-                            volume,
-                            updated_at: updated_at.clone(),
-                            source: "TWSE",
-                            trading_period: None,
-                            intraday_points: Vec::new(),
-                        },
-                    );
+                        let key = format!("{:?}:{}", Market::Tw, code);
+                        result.insert(
+                            key,
+                            QuoteData {
+                                symbol: code,
+                                display_name: name,
+                                market: Market::Tw,
+                                price,
+                                prev_close,
+                                change,
+                                change_percent,
+                                open,
+                                high,
+                                low,
+                                volume,
+                                updated_at: updated_at.clone(),
+                                source: "TWSE",
+                                trading_period: None,
+                                intraday_points: Vec::new(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -230,6 +257,9 @@ pub fn fetch_tw_batch(
 
     // 3. Fallback: Yahoo Finance for any still-missing TW symbols
     for item in items {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(result);
+        }
         let key = item.key();
         if !result.contains_key(&key) {
             let code = sanitize_symbol(&item.symbol);
@@ -376,11 +406,22 @@ fn fetch_yahoo_raw_and_quote(
         .into_json()
         .map_err(|e| format!("Yahoo ({yahoo_symbol}) JSON 解析失敗: {e}"))?;
 
+    let quote = parse_yahoo_quote_from_body(yahoo_symbol, item, include_extended, &body)?;
+    Ok((quote, body))
+}
+
+fn parse_yahoo_quote_from_body(
+    yahoo_symbol: &str,
+    item: &StockItem,
+    include_extended: bool,
+    body: &Value,
+) -> Result<QuoteData, String> {
     let meta = body
         .pointer("/chart/result/0/meta")
         .ok_or_else(|| format!("找不到 {yahoo_symbol} 報價資料"))?;
 
     let reg_price = parse_f64_opt(meta.get("regularMarketPrice"))
+        .filter(|&v| v.is_finite() && v > 0.0)
         .ok_or_else(|| format!("{yahoo_symbol} 無現價資料"))?;
     let reg_time = meta
         .get("regularMarketTime")
@@ -396,7 +437,7 @@ fn fetch_yahoo_raw_and_quote(
     let price = if let Some(fdp) = fullday_price {
         fdp
     } else if include_extended {
-        latest_extended_price(&body, reg_time).unwrap_or(reg_price)
+        latest_extended_price(body, reg_time).unwrap_or(reg_price)
     } else {
         reg_price
     };
@@ -428,18 +469,21 @@ fn fetch_yahoo_raw_and_quote(
 
     let high = parse_f64_opt(meta.get("regularMarketDayHigh")).filter(|&v| v > 0.0);
     let low = parse_f64_opt(meta.get("regularMarketDayLow")).filter(|&v| v > 0.0);
-    let open = body
-        .pointer("/chart/result/0/indicators/quote/0/open/0")
-        .and_then(|v| v.as_f64())
-        .filter(|&v| v > 0.0);
+    let open = parse_f64_opt(meta.get("regularMarketOpen"))
+        .filter(|&v| v > 0.0)
+        .or_else(|| {
+            body.pointer("/chart/result/0/indicators/quote/0/open/0")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v.is_finite() && v > 0.0)
+        });
     let volume = meta
         .get("regularMarketVolume")
         .and_then(|v| v.as_u64());
 
     let trading_period = parse_trading_period(meta);
-    let intraday_points = parse_intraday_points(&body, trading_period, include_extended);
+    let intraday_points = parse_intraday_points(body, trading_period, include_extended);
 
-    let quote = QuoteData {
+    Ok(QuoteData {
         symbol: item.symbol.to_uppercase(),
         display_name,
         market: item.market,
@@ -455,8 +499,7 @@ fn fetch_yahoo_raw_and_quote(
         source: "Yahoo",
         trading_period,
         intraday_points,
-    };
-    Ok((quote, body))
+    })
 }
 
 /// Fetch a single symbol from Yahoo Finance v8 chart API (no login / no crumb required).
@@ -487,20 +530,13 @@ fn parse_intraday_points(body: &Value, reg_period: Option<TradingPeriod>, includ
         .and_then(|v| v.as_array());
 
     let n = timestamps.len().min(closes.len());
-    let mut points = Vec::with_capacity(n);
+    let mut all_points = Vec::with_capacity(n);
     for i in 0..n {
         let ts = match timestamps[i].as_i64() {
             Some(t) if t > 0 => t,
             _ => continue,
         };
-        if !include_extended {
-            if let Some(tp) = reg_period {
-                if tp.reg_start > 0 && tp.reg_end > 0 && (ts < tp.reg_start || ts > tp.reg_end) {
-                    continue;
-                }
-            }
-        }
-        let price = match closes[i].as_f64().filter(|&p| p > 0.0) {
+        let price = match closes[i].as_f64().filter(|&p| p.is_finite() && p > 0.0) {
             Some(p) => p,
             None => continue,
         };
@@ -508,9 +544,24 @@ fn parse_intraday_points(body: &Value, reg_period: Option<TradingPeriod>, includ
             .and_then(|vs| vs.get(i))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        points.push(IntradayPoint { ts, price, volume: vol });
+        all_points.push(IntradayPoint { ts, price, volume: vol });
     }
-    points
+
+    if !include_extended {
+        if let Some(tp) = reg_period {
+            if tp.reg_start > 0 && tp.reg_end > 0 {
+                let reg_points: Vec<IntradayPoint> = all_points
+                    .iter()
+                    .filter(|p| p.ts >= tp.reg_start && p.ts <= tp.reg_end)
+                    .cloned()
+                    .collect();
+                if !reg_points.is_empty() {
+                    return reg_points;
+                }
+            }
+        }
+    }
+    all_points
 }
 
 /// Fetch intraday 1-minute chart data for a TW or US stock via Yahoo Finance v8 chart API.
@@ -597,7 +648,7 @@ fn latest_extended_price(body: &Value, reg_time: i64) -> Option<f64> {
         .as_array()?;
     let n = timestamps.len().min(closes.len());
     for i in (0..n).rev() {
-        if let Some(p) = closes[i].as_f64().filter(|&v| v > 0.0) {
+        if let Some(p) = closes[i].as_f64().filter(|&v| v.is_finite() && v > 0.0) {
             let ts = timestamps[i].as_i64().unwrap_or(0);
             if ts > reg_time {
                 return Some(p);
@@ -609,14 +660,27 @@ fn latest_extended_price(body: &Value, reg_time: i64) -> Option<f64> {
 }
 
 /// Fetch US stock quotes via Yahoo Finance.
+#[allow(dead_code)]
 pub fn fetch_us_quotes(
     agent: &ureq::Agent,
     items: &[&StockItem],
     include_extended: bool,
 ) -> (HashMap<String, QuoteData>, Option<String>) {
+    fetch_us_quotes_with_cancel(agent, items, include_extended, &AtomicBool::new(false))
+}
+
+pub fn fetch_us_quotes_with_cancel(
+    agent: &ureq::Agent,
+    items: &[&StockItem],
+    include_extended: bool,
+    cancel: &AtomicBool,
+) -> (HashMap<String, QuoteData>, Option<String>) {
     let mut map = HashMap::new();
     let mut last_err = None;
     for item in items {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
         let sym = sanitize_symbol(&item.symbol);
         if sym.is_empty() {
             continue;
@@ -824,13 +888,25 @@ fn fetch_fx_single(agent: &ureq::Agent, pair: &FxPair) -> Result<FxQuoteData, St
 }
 
 /// 批次抓取外匯清單（單一貨幣對失敗不影響其他貨幣對）
+#[allow(dead_code)]
 pub fn fetch_fx_quotes(
     agent: &ureq::Agent,
     pairs: &[FxPair],
 ) -> (HashMap<String, FxQuoteData>, Option<String>) {
+    fetch_fx_quotes_with_cancel(agent, pairs, &AtomicBool::new(false))
+}
+
+pub fn fetch_fx_quotes_with_cancel(
+    agent: &ureq::Agent,
+    pairs: &[FxPair],
+    cancel: &AtomicBool,
+) -> (HashMap<String, FxQuoteData>, Option<String>) {
     let mut map = HashMap::new();
     let mut last_err = None;
     for pair in pairs {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
         if !pair.is_valid() {
             continue;
         }
@@ -924,5 +1000,99 @@ mod tests {
         assert_eq!(guess_market("NVDA"), Market::Us);
         assert_eq!(guess_market("BRK.B"), Market::Us);
         assert_eq!(guess_market(""), Market::Us);
+    }
+
+    #[test]
+    fn test_parse_f64_opt_and_book_price_reject_non_finite() {
+        assert_eq!(parse_f64_opt(Some(&serde_json::json!("NaN"))), None);
+        assert_eq!(parse_f64_opt(Some(&serde_json::json!("inf"))), None);
+        assert_eq!(parse_f64_opt(Some(&serde_json::json!("-inf"))), None);
+        assert_eq!(parse_f64_opt(Some(&serde_json::json!("-"))), None);
+        assert_eq!(parse_f64_opt(Some(&serde_json::json!(""))), None);
+        assert_eq!(parse_f64_opt(Some(&serde_json::json!("123.45"))), Some(123.45));
+        assert_eq!(parse_f64_opt(Some(&serde_json::json!(99.5))), Some(99.5));
+
+        assert_eq!(parse_first_book_price(Some(&serde_json::json!("NaN_100.5"))), Some(100.5));
+        assert_eq!(parse_first_book_price(Some(&serde_json::json!("inf_-inf"))), None);
+        assert_eq!(parse_first_book_price(Some(&serde_json::json!("0_250.0"))), Some(250.0));
+    }
+
+    #[test]
+    fn test_parse_intraday_points_regular_and_previous_session_fallback() {
+        let tp = TradingPeriod {
+            pre_start: 100,
+            pre_end: 200,
+            reg_start: 200,
+            reg_end: 300,
+            post_start: 300,
+            post_end: 400,
+        };
+        // Case 1: Some points fall inside [200, 300] -> filter to regular window when !include_extended
+        let body_in_window = serde_json::json!({
+            "chart": { "result": [{
+                "timestamp": [150, 220, 260, 350],
+                "indicators": { "quote": [{ "close": [99.0, 100.0, 101.0, 102.0], "volume": [1, 2, 3, 4] }] }
+            }]}
+        });
+        let reg_only = parse_intraday_points(&body_in_window, Some(tp), false);
+        assert_eq!(reg_only.len(), 2);
+        assert_eq!(reg_only[0].ts, 220);
+        assert_eq!(reg_only[1].ts, 260);
+
+        // Case 2: Pre-market / holiday where points are from previous session (< reg_start) -> keep unfiltered
+        let body_prev_session = serde_json::json!({
+            "chart": { "result": [{
+                "timestamp": [50, 60, 70],
+                "indicators": { "quote": [{ "close": [95.0, 96.0, 0.0], "volume": [10, 20, 30] }] }
+            }]}
+        });
+        let prev = parse_intraday_points(&body_prev_session, Some(tp), false);
+        assert_eq!(prev.len(), 2);
+        assert_eq!(prev[0].ts, 50);
+        assert_eq!(prev[1].ts, 60);
+    }
+
+    #[test]
+    fn test_yahoo_meta_open_preferred_and_non_positive_reg_price_rejected() {
+        let item = StockItem {
+            symbol: "NVDA".into(),
+            name: "NVIDIA".into(),
+            market: Market::Us,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        let body_meta_open = serde_json::json!({
+            "chart": { "result": [{
+                "meta": {
+                    "regularMarketPrice": 140.0,
+                    "regularMarketOpen": 138.5,
+                    "chartPreviousClose": 135.0
+                },
+                "indicators": { "quote": [{ "open": [137.0] }] }
+            }]}
+        });
+        let q1 = parse_yahoo_quote_from_body("NVDA", &item, false, &body_meta_open).unwrap();
+        assert_eq!(q1.open, Some(138.5));
+
+        let body_fallback_open = serde_json::json!({
+            "chart": { "result": [{
+                "meta": {
+                    "regularMarketPrice": 140.0,
+                    "chartPreviousClose": 135.0
+                },
+                "indicators": { "quote": [{ "open": [137.0] }] }
+            }]}
+        });
+        let q2 = parse_yahoo_quote_from_body("NVDA", &item, false, &body_fallback_open).unwrap();
+        assert_eq!(q2.open, Some(137.0));
+
+        let body_bad_price = serde_json::json!({
+            "chart": { "result": [{
+                "meta": {
+                    "regularMarketPrice": 0.0
+                }
+            }]}
+        });
+        assert!(parse_yahoo_quote_from_body("NVDA", &item, false, &body_bad_price).is_err());
     }
 }

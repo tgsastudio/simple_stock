@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -23,11 +23,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package Windows installer (Inno Setup)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           & $iscc /Q installer\simple_stock.iss
           New-Item -ItemType Directory -Force -Path release_unsigned | Out-Null
@@ -45,6 +46,8 @@ jobs:
     name: Sign via SignPath & Publish Release
     needs: build
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Submit signing request to SignPath
         if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
@@ -95,12 +98,13 @@ jobs:
 
       - name: Build release binaries (x64 & arm64)
         run: |
-          cargo build --release --target x86_64-pc-windows-msvc
-          cargo build --release --target aarch64-pc-windows-msvc
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          cargo build --release --locked --target aarch64-pc-windows-msvc
 
       - name: Package MSIX (Windows SDK makeappx)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           powershell -NoProfile -ExecutionPolicy Bypass -File msix\build_msix.ps1 `
             -IdentityName "TGSAStudio.TWStock-" `
             -Publisher "CN=357D3BC5-5BA3-4612-8287-1B9D2B3CDB1A" `

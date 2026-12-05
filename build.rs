@@ -48,7 +48,8 @@ fn main() {
             .status()
             .expect("Failed to execute rc.exe");
         assert!(status.success(), "rc.exe failed with status {status}");
-        println!("cargo:rustc-link-arg={}", res_file.display());
+        println!("cargo:rustc-link-arg-bin=simple_stock={}", res_file.display());
+        println!("cargo:rustc-link-arg-bin=simple_stock=/MANIFEST:NO");
     } else {
         let res_obj = Path::new(&out_dir).join("app_icon.o");
         let status = Command::new("windres")
@@ -62,6 +63,6 @@ fn main() {
             .status()
             .expect("Failed to execute windres");
         assert!(status.success(), "windres failed with status {status}");
-        println!("cargo:rustc-link-arg={}", res_obj.display());
+        println!("cargo:rustc-link-arg-bin=simple_stock={}", res_obj.display());
     }
 }

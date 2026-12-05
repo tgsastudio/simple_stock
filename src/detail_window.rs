@@ -13,7 +13,9 @@ use crate::win32_util::{
     monitor_work_area, open_url_in_browser, rgb, to_wide,
 };
 use chrono::{DateTime, FixedOffset, Utc};
+use std::cell::RefCell;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::{Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -22,7 +24,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
     DeleteDC, DeleteObject, DrawTextW, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, Ellipse, EndPaint, FillRect, HBITMAP, HDC, HFONT, IntersectClipRect,
+    DT_SINGLELINE, DT_VCENTER, Ellipse, EndPaint, FillRect, HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect,
     InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, Polyline, RestoreDC,
     RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -41,7 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
-/// 通知主視窗：在詳情視窗內編輯了持股資訊（`lparam = Box::into_raw(Box::new((key, shares, avg_cost)))`）
+/// 通知主視窗：在詳情視窗內編輯了持股資訊（由 `take_pending_pos_saves()` 取出待套用項目）
 pub const WM_APP_DETAIL_POS_SAVED: u32 = WM_APP + 3;
 
 const WM_APP_DETAIL_DATA: u32 = WM_APP + 20;
@@ -57,11 +59,32 @@ const MAX_OPEN_DETAIL_WINDOWS: usize = 6;
 static REGISTER_DETAIL_CLASS: Once = Once::new();
 /// 已開啟之個股詳情子視窗清單（依開啟／喚醒順序排列，`(stock_key, hwnd_usize)`）
 static OPEN_DETAIL_WINDOWS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
+/// 待主視窗套用之詳情視窗持股更新佇列 `(stock_key, shares, avg_cost)`
+static PENDING_POS_SAVES: OnceLock<Mutex<Vec<(String, f64, f64)>>> = OnceLock::new();
 /// 所有詳情子視窗共用之 HTTP/TLS 連線池，避免每次 30s 刷新重建 TLS Connector
 static DETAIL_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 fn open_windows_registry() -> &'static Mutex<Vec<(String, usize)>> {
     OPEN_DETAIL_WINDOWS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn pending_pos_saves_queue() -> &'static Mutex<Vec<(String, f64, f64)>> {
+    PENDING_POS_SAVES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn enqueue_pos_save(key: String, shares: f64, avg_cost: f64) {
+    let mut guard = pending_pos_saves_queue()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.push((key, shares, avg_cost));
+}
+
+/// 取出並清空所有來自詳情子視窗的待套用持股更新
+pub fn take_pending_pos_saves() -> Vec<(String, f64, f64)> {
+    let mut guard = pending_pos_saves_queue()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
 }
 
 fn shared_detail_agent() -> ureq::Agent {
@@ -161,22 +184,36 @@ impl DetailFonts {
 
     fn destroy(&mut self) {
         unsafe {
-            DeleteObject(self.title as _);
-            DeleteObject(self.price as _);
-            DeleteObject(self.change as _);
-            DeleteObject(self.card_title as _);
-            DeleteObject(self.body as _);
-            DeleteObject(self.body_bold as _);
-            DeleteObject(self.small as _);
-            DeleteObject(self.small_bold as _);
-            DeleteObject(self.badge as _);
+            for h in [
+                &mut self.title,
+                &mut self.price,
+                &mut self.change,
+                &mut self.card_title,
+                &mut self.body,
+                &mut self.body_bold,
+                &mut self.small,
+                &mut self.small_bold,
+                &mut self.badge,
+            ] {
+                if !(*h).is_null() {
+                    DeleteObject(*h as _);
+                    *h = ptr::null_mut();
+                }
+            }
         }
+    }
+}
+
+impl Drop for DetailFonts {
+    fn drop(&mut self) {
+        self.destroy();
     }
 }
 
 struct BackBuffer {
     dc: HDC,
     bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
     w: i32,
     h: i32,
 }
@@ -186,6 +223,7 @@ impl BackBuffer {
         Self {
             dc: ptr::null_mut(),
             bmp: ptr::null_mut(),
+            old_bmp: ptr::null_mut(),
             w: 0,
             h: 0,
         }
@@ -203,9 +241,10 @@ impl BackBuffer {
             let mem_dc = CreateCompatibleDC(hdc);
             let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
             if !mem_dc.is_null() && !mem_bmp.is_null() {
-                SelectObject(mem_dc, mem_bmp as _);
+                let old_bmp = SelectObject(mem_dc, mem_bmp as _);
                 self.dc = mem_dc;
                 self.bmp = mem_bmp;
+                self.old_bmp = old_bmp;
                 self.w = w;
                 self.h = h;
             } else {
@@ -221,6 +260,10 @@ impl BackBuffer {
 
     fn destroy(&mut self) {
         unsafe {
+            if !self.dc.is_null() && !self.old_bmp.is_null() {
+                SelectObject(self.dc, self.old_bmp);
+                self.old_bmp = ptr::null_mut();
+            }
             if !self.bmp.is_null() {
                 DeleteObject(self.bmp as _);
                 self.bmp = ptr::null_mut();
@@ -232,6 +275,12 @@ impl BackBuffer {
         }
         self.w = 0;
         self.h = 0;
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        self.destroy();
     }
 }
 
@@ -249,6 +298,7 @@ struct DetailState {
     refresh_choice: RefreshChoice,
     fetch_rx: Option<Receiver<Result<IntradayChartData, String>>>,
     alive: std::sync::Arc<AtomicBool>,
+    last_market_open: bool,
     fonts: DetailFonts,
     backbuf: BackBuffer,
     hits: Vec<DetailHitRect>,
@@ -342,21 +392,14 @@ impl DetailState {
         )
     }
 
-    fn sync_window_title(&self) {
-        if self.hwnd.is_null() {
-            return;
-        }
+    fn build_window_title(&self) -> String {
         let lang = self.lang();
         let sym = self.item.symbol.to_uppercase();
         let disp_name = self.preferred_display_name();
-        let title = if self.is_market_open_for_timer() {
+        if self.is_market_open_for_timer() {
             lang.detail_window_title(&sym, disp_name)
         } else {
             lang.detail_window_title_closed(&sym, disp_name)
-        };
-        let title_w = to_wide(&title);
-        unsafe {
-            let _ = SetWindowTextW(self.hwnd, title_w.as_ptr());
         }
     }
 
@@ -702,7 +745,8 @@ impl DetailState {
                 draw_text_rect(dc, &msg, &readout_rc, col, self.fonts.small_bold, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
         } else if let Some(err) = &self.error_text {
-            draw_text_rect(dc, err, &readout_rc, up_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let err_col = if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) };
+            draw_text_rect(dc, err, &readout_rc, err_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else if self.loading {
             draw_text_rect(dc, lang.chart_loading(), &readout_rc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
@@ -820,15 +864,27 @@ impl DetailState {
         let line_h = (line_b - plot_t).max(1);
         let plot_w = (plot_r - plot_l).max(1);
 
-        let mut min_p = prev_close;
-        let mut max_p = prev_close;
+        let has_prev_close = prev_close.is_finite() && prev_close > 0.0;
+        let mut min_p = f64::INFINITY;
+        let mut max_p = f64::NEG_INFINITY;
+        if has_prev_close {
+            min_p = prev_close;
+            max_p = prev_close;
+        }
         let mut max_vol: u64 = 1;
         for pt in &chart.points {
-            if pt.price < min_p { min_p = pt.price; }
-            if pt.price > max_p { max_p = pt.price; }
+            if pt.price.is_finite() {
+                if pt.price < min_p { min_p = pt.price; }
+                if pt.price > max_p { max_p = pt.price; }
+            }
             if pt.volume > max_vol { max_vol = pt.volume; }
         }
-        let span = (max_p - min_p).max(prev_close * 0.005).max(0.01);
+        if !min_p.is_finite() || !max_p.is_finite() {
+            min_p = 0.0;
+            max_p = 1.0;
+        }
+        let ref_price = if has_prev_close { prev_close } else { (min_p + max_p) * 0.5 };
+        let span = (max_p - min_p).max(ref_price * 0.005).max(0.01);
         let pad_p = span * 0.12;
         min_p -= pad_p;
         max_p += pad_p;
@@ -870,27 +926,32 @@ impl DetailState {
             };
             draw_text_rect(dc, lang.chart_volume(), &vol_lbl_rc, text_dim, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-            // 昨收虛線
-            let prev_y = price_to_y(prev_close);
-            let ppen = CreatePen(PS_DOT as i32, 1, amber_col);
-            SelectObject(dc, ppen as _);
-            MoveToEx(dc, plot_l, prev_y, ptr::null_mut());
-            LineTo(dc, plot_r, prev_y);
+            // 昨收虛線（僅在昨收有效且 > 0 時繪製）
+            let mut ppen = ptr::null_mut();
+            if has_prev_close {
+                let prev_y = price_to_y(prev_close);
+                ppen = CreatePen(PS_DOT as i32, 1, amber_col);
+                SelectObject(dc, ppen as _);
+                MoveToEx(dc, plot_l, prev_y, ptr::null_mut());
+                LineTo(dc, plot_r, prev_y);
 
-            let prev_lbl = format!("{} {}", lang.chart_prev_close(), format_number(prev_close, dec));
-            let prev_lbl_y = if prev_y - sc(16) >= plot_t { prev_y - sc(16) } else { prev_y + sc(2) };
-            let prev_rc = RECT {
-                left: plot_l + sc(4),
-                top: prev_lbl_y,
-                right: plot_l + sc(120),
-                bottom: prev_lbl_y + sc(14),
-            };
-            draw_text_rect(dc, &prev_lbl, &prev_rc, amber_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                let prev_lbl = format!("{} {}", lang.chart_prev_close(), format_number(prev_close, dec));
+                let prev_lbl_y = if prev_y - sc(16) >= plot_t { prev_y - sc(16) } else { prev_y + sc(2) };
+                let prev_rc = RECT {
+                    left: plot_l + sc(4),
+                    top: prev_lbl_y,
+                    right: plot_l + sc(120),
+                    bottom: prev_lbl_y + sc(14),
+                };
+                draw_text_rect(dc, &prev_lbl, &prev_rc, amber_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
 
             SelectObject(dc, old_pen);
             DeleteObject(gpen as _);
             DeleteObject(dpen as _);
-            DeleteObject(ppen as _);
+            if !ppen.is_null() {
+                DeleteObject(ppen as _);
+            }
         }
 
         // 建立折線點座標與填色多邊形
@@ -905,7 +966,7 @@ impl DetailState {
             pts.push(POINT { x, y: price_to_y(p.price) });
         }
 
-        let prev_y = price_to_y(prev_close);
+        let prev_y = if has_prev_close { price_to_y(prev_close) } else { line_b };
         let mut poly_pts: Vec<POINT> = Vec::with_capacity(n + 2);
         poly_pts.extend_from_slice(&pts);
         if let (Some(last), Some(first)) = (pts.last(), pts.first()) {
@@ -1051,7 +1112,7 @@ impl DetailState {
                 }
 
                 // 右側價格膠囊
-                let pill_bg = if is_up {
+                let pill_bg = if is_up == self.is_red_up() {
                     if dark { rgb(127, 29, 29) } else { rgb(220, 38, 38) }
                 } else {
                     if dark { rgb(20, 83, 45) } else { rgb(22, 163, 74) }
@@ -1398,6 +1459,20 @@ fn draw_text_rect(dc: HDC, text: &str, rc: &RECT, color: u32, font: HFONT, flags
     }
 }
 
+fn sync_window_title(state_rc: &Rc<RefCell<DetailState>>) {
+    let (hwnd, title) = {
+        let st = state_rc.borrow();
+        if st.hwnd.is_null() {
+            return;
+        }
+        (st.hwnd, st.build_window_title())
+    };
+    let title_w = to_wide(&title);
+    unsafe {
+        let _ = SetWindowTextW(hwnd, title_w.as_ptr());
+    }
+}
+
 unsafe extern "system" fn detail_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1408,33 +1483,48 @@ unsafe extern "system" fn detail_wndproc(
     if ptr_val == 0 {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let st = unsafe { &mut *(ptr_val as *mut DetailState) };
+    let raw = ptr_val as *const RefCell<DetailState>;
+    // 遞增 Rc 引用計數，確保整個訊息派送期間 DetailState 不被提早釋放
+    let state_rc: Rc<RefCell<DetailState>> = unsafe {
+        Rc::increment_strong_count(raw);
+        Rc::from_raw(raw)
+    };
 
     match msg {
         WM_ERASEBKGND => 1,
         WM_GETMINMAXINFO => {
+            let (min_x, min_y) = {
+                let st = state_rc.borrow();
+                (st.sc(560), st.sc(460))
+            };
             let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-            mmi.ptMinTrackSize.x = st.sc(560);
-            mmi.ptMinTrackSize.y = st.sc(460);
+            mmi.ptMinTrackSize.x = min_x;
+            mmi.ptMinTrackSize.y = min_y;
             0
         }
         WM_SIZE => {
             let is_min = wparam == SIZE_MINIMIZED as usize;
-            st.minimized = is_min;
-            if is_min {
-                // 最小化時立即釋放雙緩衝點陣圖記憶體，降低多視窗同時開啟時的記憶體佔用
-                st.backbuf.destroy();
-            } else {
-                st.repaint();
+            {
+                let mut st = state_rc.borrow_mut();
+                st.minimized = is_min;
+                if is_min {
+                    // 最小化時立即釋放雙緩衝點陣圖記憶體，降低多視窗同時開啟時的記憶體佔用
+                    st.backbuf.destroy();
+                } else {
+                    st.repaint();
+                }
             }
             0
         }
         WM_DPICHANGED => {
             let new_dpi = ((wparam & 0xFFFF) as u32).max(96);
-            if new_dpi != st.fonts.dpi {
-                st.fonts.destroy();
-                st.fonts = DetailFonts::new(new_dpi);
-                st.backbuf.destroy();
+            {
+                let mut st = state_rc.borrow_mut();
+                if new_dpi != st.fonts.dpi {
+                    st.fonts.destroy();
+                    st.fonts = DetailFonts::new(new_dpi);
+                    st.backbuf.destroy();
+                }
             }
             if lparam != 0 {
                 let suggested = unsafe { *(lparam as *const RECT) };
@@ -1450,53 +1540,99 @@ unsafe extern "system" fn detail_wndproc(
                     );
                 }
             }
-            st.repaint();
+            state_rc.borrow().repaint();
             0
         }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            let mut rc: RECT = unsafe { std::mem::zeroed() };
-            unsafe { GetClientRect(hwnd, &mut rc) };
-            st.paint(hdc, rc.right - rc.left, rc.bottom - rc.top);
-            unsafe { EndPaint(hwnd, &mut ps) };
+            if !hdc.is_null() {
+                let mut rc: RECT = unsafe { std::mem::zeroed() };
+                unsafe { GetClientRect(hwnd, &mut rc) };
+                {
+                    let mut st = state_rc.borrow_mut();
+                    st.paint(hdc, rc.right - rc.left, rc.bottom - rc.top);
+                }
+                unsafe { EndPaint(hwnd, &mut ps) };
+            }
             0
         }
         WM_TIMER => {
-            if wparam == TIMER_REFRESH_ID && !st.minimized && st.is_market_open_for_timer() {
-                st.start_fetch();
+            if wparam == TIMER_REFRESH_ID {
+                let (changed, started_fetch) = {
+                    let mut st = state_rc.borrow_mut();
+                    let is_open = st.is_market_open_for_timer();
+                    let changed = is_open != st.last_market_open;
+                    if changed {
+                        st.last_market_open = is_open;
+                    }
+                    let should_fetch = !st.minimized && is_open;
+                    if should_fetch {
+                        st.start_fetch();
+                    }
+                    (changed, should_fetch)
+                };
+                if changed {
+                    sync_window_title(&state_rc);
+                    if !started_fetch {
+                        state_rc.borrow().repaint();
+                    }
+                }
             }
             0
         }
         WM_APP_DETAIL_DATA => {
-            if let Some(rx) = st.fetch_rx.take() {
-                st.loading = false;
-                while let Ok(res) = rx.try_recv() {
-                    match res {
-                        Ok(data) => {
-                            st.chart = Some(data);
-                            st.error_text = None;
-                            st.sync_window_title();
-                        }
-                        Err(e) => {
-                            st.error_text = Some(e);
+            let mut title_needs_sync = false;
+            let mut should_repaint = false;
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(rx) = st.fetch_rx.take() {
+                    st.loading = false;
+                    while let Ok(res) = rx.try_recv() {
+                        match res {
+                            Ok(data) => {
+                                st.chart = Some(data);
+                                st.error_text = None;
+                                st.last_market_open = st.is_market_open_for_timer();
+                                title_needs_sync = true;
+                            }
+                            Err(e) => {
+                                st.error_text = Some(e);
+                            }
                         }
                     }
+                    should_repaint = true;
                 }
-                st.repaint();
+            }
+            if title_needs_sync {
+                sync_window_title(&state_rc);
+            }
+            if should_repaint {
+                state_rc.borrow().repaint();
             }
             0
         }
         WM_SETCURSOR => {
             let ht = (lparam & 0xFFFF) as u32;
-            if ht == 1 && st.hover_target.is_some() {
+            let has_hover = state_rc.borrow().hover_target.is_some();
+            if ht == 1 && has_hover {
                 unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND)) };
                 return 1;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSEMOVE => {
-            if !st.tracking_mouse {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let need_track = {
+                let mut st = state_rc.borrow_mut();
+                let was = st.tracking_mouse;
+                if !was {
+                    st.tracking_mouse = true;
+                }
+                !was
+            };
+            if need_track {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -1504,29 +1640,34 @@ unsafe extern "system" fn detail_wndproc(
                     dwHoverTime: 0,
                 };
                 unsafe { TrackMouseEvent(&mut tme) };
-                st.tracking_mouse = true;
             }
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let new_ctrl = st.hit_test_ctrl(x, y);
-            let new_pt = if new_ctrl.is_none() {
-                st.map_mouse_to_point(x, y)
-            } else {
-                None
-            };
-            let ctrl_changed = core::mem::discriminant(&new_ctrl) != core::mem::discriminant(&st.hover_target)
-                || match (new_ctrl, st.hover_target) {
-                    (Some(DetailHitTarget::RefreshChoice(a)), Some(DetailHitTarget::RefreshChoice(b))) => a != b,
-                    _ => false,
+            {
+                let mut st = state_rc.borrow_mut();
+                let new_ctrl = st.hit_test_ctrl(x, y);
+                let new_pt = if new_ctrl.is_none() {
+                    st.map_mouse_to_point(x, y)
+                } else {
+                    None
                 };
-            if ctrl_changed || new_pt != st.hover_point_idx {
-                st.hover_target = new_ctrl;
-                st.hover_point_idx = new_pt;
-                st.repaint();
+                let ctrl_changed =
+                    core::mem::discriminant(&new_ctrl) != core::mem::discriminant(&st.hover_target)
+                        || match (new_ctrl, st.hover_target) {
+                            (
+                                Some(DetailHitTarget::RefreshChoice(a)),
+                                Some(DetailHitTarget::RefreshChoice(b)),
+                            ) => a != b,
+                            _ => false,
+                        };
+                if ctrl_changed || new_pt != st.hover_point_idx {
+                    st.hover_target = new_ctrl;
+                    st.hover_point_idx = new_pt;
+                    st.repaint();
+                }
             }
             0
         }
         WM_MOUSELEAVE => {
+            let mut st = state_rc.borrow_mut();
             st.tracking_mouse = false;
             if st.hover_target.is_some() || st.hover_point_idx.is_some() {
                 st.hover_target = None;
@@ -1538,8 +1679,10 @@ unsafe extern "system" fn detail_wndproc(
         WM_LBUTTONDOWN => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            match st.hit_test_ctrl(x, y) {
+            let target = state_rc.borrow().hit_test_ctrl(x, y);
+            match target {
                 Some(DetailHitTarget::RefreshChoice(choice)) => {
+                    let mut st = state_rc.borrow_mut();
                     if st.refresh_choice != choice {
                         st.refresh_choice = choice;
                         st.reset_timer();
@@ -1547,44 +1690,53 @@ unsafe extern "system" fn detail_wndproc(
                     }
                 }
                 Some(DetailHitTarget::RefreshNow) => {
-                    st.start_fetch();
+                    state_rc.borrow_mut().start_fetch();
                 }
                 Some(DetailHitTarget::OpenWeb) => {
-                    let sym = sanitize_symbol(&st.item.symbol);
-                    if !sym.is_empty() {
-                        let url = match st.item.market {
-                            Market::Tw => format!("https://www.cnyes.com/twstock/{sym}"),
-                            Market::Us => format!("https://invest.cnyes.com/usstock/detail/{sym}"),
-                        };
+                    let url_opt = {
+                        let st = state_rc.borrow();
+                        let sym = sanitize_symbol(&st.item.symbol);
+                        if sym.is_empty() {
+                            None
+                        } else {
+                            Some(match st.item.market {
+                                Market::Tw => format!("https://www.cnyes.com/twstock/{sym}"),
+                                Market::Us => format!("https://invest.cnyes.com/usstock/detail/{sym}"),
+                            })
+                        }
+                    };
+                    if let Some(url) = url_opt {
                         open_url_in_browser(&url);
                     }
                 }
                 Some(DetailHitTarget::EditPosition) => {
-                    let cur_p = st
-                        .chart
-                        .as_ref()
-                        .map(|c| c.price)
-                        .or_else(|| st.initial_quote.as_ref().map(|q| q.price));
+                    let (item, cur_p, config, alive) = {
+                        let st = state_rc.borrow();
+                        let cur_p = st
+                            .chart
+                            .as_ref()
+                            .map(|c| c.price)
+                            .or_else(|| st.initial_quote.as_ref().map(|q| q.price));
+                        (st.item.clone(), cur_p, st.config.clone(), st.alive.clone())
+                    };
                     if let Some((shares, cost)) =
-                        open_edit_position_dialog(hwnd, &st.item, cur_p, &st.config)
+                        open_edit_position_dialog(hwnd, &item, cur_p, &config)
                     {
-                        st.item.shares = shares;
-                        st.item.avg_cost = cost;
-                        unsafe {
-                            if IsWindow(st.owner_hwnd) != 0 {
-                                let raw = Box::into_raw(Box::new((st.item.key(), shares, cost)));
-                                if PostMessageW(
-                                    st.owner_hwnd,
-                                    WM_APP_DETAIL_POS_SAVED,
-                                    0,
-                                    raw as LPARAM,
-                                ) == 0
-                                {
-                                    drop(Box::from_raw(raw));
+                        if alive.load(Ordering::Acquire) && unsafe { IsWindow(hwnd) != 0 } {
+                            let (key, owner_hwnd) = {
+                                let mut st = state_rc.borrow_mut();
+                                st.item.shares = shares;
+                                st.item.avg_cost = cost;
+                                st.repaint();
+                                (st.item.key(), st.owner_hwnd)
+                            };
+                            enqueue_pos_save(key, shares, cost);
+                            unsafe {
+                                if IsWindow(owner_hwnd) != 0 {
+                                    PostMessageW(owner_hwnd, WM_APP_DETAIL_POS_SAVED, 0, 0);
                                 }
                             }
                         }
-                        st.repaint();
                     }
                 }
                 None => {}
@@ -1603,21 +1755,24 @@ unsafe extern "system" fn detail_wndproc(
             0
         }
         WM_DESTROY => {
-            st.alive.store(false, Ordering::Release);
-            unsafe {
-                KillTimer(hwnd, TIMER_REFRESH_ID);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            }
             {
-                let mut guard = open_windows_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.retain(|(_, h)| *h != hwnd as usize);
+                let mut st = state_rc.borrow_mut();
+                st.alive.store(false, Ordering::Release);
+                unsafe {
+                    KillTimer(hwnd, TIMER_REFRESH_ID);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                {
+                    let mut guard = open_windows_registry()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.retain(|(_, h)| *h != hwnd as usize);
+                }
+                st.backbuf.destroy();
+                st.fonts.destroy();
             }
-            st.backbuf.destroy();
-            st.fonts.destroy();
             unsafe {
-                drop(Box::from_raw(ptr_val as *mut DetailState));
+                drop(Rc::from_raw(raw));
             }
             0
         }
@@ -1777,7 +1932,7 @@ pub fn open_stock_detail_window(
         let need_initial_fetch = cached_chart.is_none();
 
         let actual_dpi = GetDpiForWindow(hwnd).max(96);
-        let state = Box::new(DetailState {
+        let mut detail_state = DetailState {
             hwnd,
             owner_hwnd: owner,
             item_idx,
@@ -1790,6 +1945,7 @@ pub fn open_stock_detail_window(
             refresh_choice: RefreshChoice::Sec30,
             fetch_rx: None,
             alive: std::sync::Arc::new(AtomicBool::new(true)),
+            last_market_open: false,
             fonts: DetailFonts::new(actual_dpi),
             backbuf: BackBuffer::empty(),
             hits: Vec::new(),
@@ -1798,8 +1954,10 @@ pub fn open_stock_detail_window(
             hover_point_idx: None,
             tracking_mouse: false,
             minimized: false,
-        });
-        let raw_ptr = Box::into_raw(state);
+        };
+        detail_state.last_market_open = detail_state.is_market_open_for_timer();
+        let state_rc = Rc::new(RefCell::new(detail_state));
+        let raw_ptr = Rc::into_raw(state_rc.clone());
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
         {
             let mut guard = open_windows_registry()
@@ -1808,14 +1966,16 @@ pub fn open_stock_detail_window(
             guard.push((stock_key, hwnd as usize));
         }
 
-        let st_ref = &mut *raw_ptr;
-        st_ref.sync_window_title();
+        sync_window_title(&state_rc);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
 
-        st_ref.reset_timer();
-        if need_initial_fetch {
-            st_ref.start_fetch();
+        {
+            let mut st_ref = state_rc.borrow_mut();
+            st_ref.reset_timer();
+            if need_initial_fetch {
+                st_ref.start_fetch();
+            }
         }
     }
 }

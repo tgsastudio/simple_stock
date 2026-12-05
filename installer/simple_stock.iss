@@ -1,15 +1,15 @@
 ﻿[Setup]
 AppId={{8E9B7D4C-4B6E-4A2D-9C1F-51A2B3C4D5E6}
 AppName=Stock TW
-AppVersion=1.4.3
-VersionInfoVersion=1.4.3.0
+AppVersion=1.4.4
+VersionInfoVersion=1.4.4.0
 AppPublisher=tgsastudio
 AppPublisherURL=https://github.com/tgsastudio/simple_stock
 DefaultDirName={autopf}\Stock TW
 DefaultGroupName=Stock TW
 AllowNoIcons=yes
 OutputDir=..\dist
-OutputBaseFilename=StockTW-Setup-x64-v1.4.3
+OutputBaseFilename=StockTW-Setup-x64-v1.4.4
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\simple_stock.exe
 Compression=lzma2
@@ -227,25 +227,29 @@ var
   PortableDat: String;
   PortableJson: String;
 begin
-  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
+  if CurUninstallStep = usPostUninstall then
   begin
-    AppDataDir := ExpandConstant('{userappdata}\tgsastudio\simple_stock');
-    VendorDir := ExpandConstant('{userappdata}\tgsastudio');
-    PortableDat := ExpandConstant('{app}\config.dat');
-    PortableJson := ExpandConstant('{app}\config.json');
-
-    if DirExists(AppDataDir) or FileExists(PortableDat) or FileExists(PortableJson) then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Stock TW');
+    if not UninstallSilent then
     begin
-      if ConfirmDeleteUserData() then
+      AppDataDir := ExpandConstant('{userappdata}\tgsastudio\simple_stock');
+      VendorDir := ExpandConstant('{userappdata}\tgsastudio');
+      PortableDat := ExpandConstant('{app}\config.dat');
+      PortableJson := ExpandConstant('{app}\config.json');
+
+      if DirExists(AppDataDir) or FileExists(PortableDat) or FileExists(PortableJson) then
       begin
-        if DirExists(AppDataDir) then
-          DelTree(AppDataDir, True, True, True);
-        if DirExists(VendorDir) then
-          RemoveDir(VendorDir);
-        if FileExists(PortableDat) then
-          DeleteFile(PortableDat);
-        if FileExists(PortableJson) then
-          DeleteFile(PortableJson);
+        if ConfirmDeleteUserData() then
+        begin
+          if DirExists(AppDataDir) then
+            DelTree(AppDataDir, True, True, True);
+          if DirExists(VendorDir) then
+            RemoveDir(VendorDir);
+          if FileExists(PortableDat) then
+            DeleteFile(PortableDat);
+          if FileExists(PortableJson) then
+            DeleteFile(PortableJson);
+        end;
       end;
     end;
   end;

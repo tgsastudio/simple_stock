@@ -103,11 +103,16 @@ cargo test -- --nocapture
 1. **同步更新版本號**（例如 `1.2.1`）：
    - `Cargo.toml`（`version`）
    - `assets/app.rc`（`FILEVERSION`、`PRODUCTVERSION`、`FileVersion`、`ProductVersion`）
+   - `assets/app.manifest`（`version`）
    - `installer/simple_stock.iss`（`AppVersion`、`VersionInfoVersion`、`OutputBaseFilename`）
    - `README.md`（如有功能異動與 `SHA256` 範例檔名，務必一併更新）
 2. **本機建置與安裝檔驗證**：
    - 執行 `cargo build --release --offline`
    - 執行 `& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" /Q "installer\simple_stock.iss"` 確認 `dist\StockTW-Setup-x64-vX.Y.Z.exe` 編譯成功
+   - **安裝包保留規則（必做）**：每次於 `dist\` 產出安裝包後，自動刪除較舊的安裝包，僅保留最新的 **4 個版本**（`StockTW-Setup-x64-v*.exe` 留最新 4 份，`.msix` 若有產出亦依版本僅留最新 4 版）：
+     ```powershell
+     Get-ChildItem "dist\StockTW-Setup-x64-v*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 4 | Remove-Item -Force
+     ```
    - 視需要補跑一次 E2E 驗證並同步 `.exe` 至本機安裝路徑
 3. **Commit、Tag 與推送觸發 CI**：
    ```powershell

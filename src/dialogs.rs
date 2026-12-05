@@ -8,17 +8,18 @@ use crate::config::{AppConfig, ColorScheme, FxPair, LanguageSetting, Market, Ref
 use crate::i18n::{Lang, resolve_lang};
 use crate::quote::{FxQuoteData, SearchResult, format_fx_rate, fx_decimals, guess_market, search_symbols};
 use crate::updater::{
-    GITHUB_RELEASES_WEB_URL, UpdateCheckResult, check_for_updates, is_microsoft_store_package,
+    GITHUB_WIKI_URL, UpdateCheckResult, check_for_updates, is_microsoft_store_package,
     open_store_update_page,
 };
 use crate::win32_util::{
     apply_dark_title_bar, font_regular, font_semibold, format_number, format_shares,
-    is_autostart_supported, is_windows_autostart_enabled, open_url_in_browser, rgb, set_windows_autostart, to_wide,
-    virtual_screen_bounds,
+    is_autostart_supported, is_windows_autostart_enabled, monitor_work_area, open_url_in_browser,
+    rgb, set_windows_autostart, to_wide, virtual_screen_bounds,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -39,12 +40,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, LB_ADDSTRING, LB_GETCURSEL,
     LB_RESETCONTENT, LBS_NOTIFY, LoadCursorW, MB_ICONWARNING, MB_OK, MSG, MessageBoxW,
-    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_DLG_ASYNC: u32 = WM_APP + 10;
@@ -281,6 +282,15 @@ fn center_pos(parent: HWND, dlg_w: i32, dlg_h: i32) -> (i32, i32) {
     }
 }
 
+fn parse_finite_nonneg(raw: &str) -> Option<f64> {
+    let v = raw.trim().replace(',', "").parse::<f64>().ok()?;
+    if v.is_finite() && v >= 0.0 {
+        Some(if v == 0.0 { 0.0 } else { v })
+    } else {
+        None
+    }
+}
+
 fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
     unsafe {
         if !parent.is_null() {
@@ -290,8 +300,15 @@ fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
         SetForegroundWindow(dlg);
 
         let mut msg: MSG = std::mem::zeroed();
-        while !done_flag.load(Ordering::Acquire) && GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0
-        {
+        let mut quit_code: Option<i32> = None;
+        while !done_flag.load(Ordering::Acquire) {
+            let gm = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+            if gm <= 0 {
+                if gm == 0 {
+                    quit_code = Some(msg.wParam as i32);
+                }
+                break;
+            }
             if IsDialogMessageW(dlg, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -303,6 +320,9 @@ fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
             SetForegroundWindow(parent);
         }
         DestroyWindow(dlg);
+        if let Some(code) = quit_code {
+            PostQuitMessage(code);
+        }
     }
 }
 
@@ -349,18 +369,8 @@ unsafe extern "system" fn edit_pos_wndproc(
             if (id == ID_EP_SHARES || id == ID_EP_COST) && code == EN_CHANGE {
                 update_edit_pos_preview(hwnd, st);
             } else if id == ID_EP_SAVE {
-                let shares = get_ctrl_text(hwnd, ID_EP_SHARES)
-                    .trim()
-                    .replace(',', "")
-                    .parse::<f64>()
-                    .unwrap_or(0.0)
-                    .max(0.0);
-                let cost = get_ctrl_text(hwnd, ID_EP_COST)
-                    .trim()
-                    .replace(',', "")
-                    .parse::<f64>()
-                    .unwrap_or(0.0)
-                    .max(0.0);
+                let shares = parse_finite_nonneg(&get_ctrl_text(hwnd, ID_EP_SHARES)).unwrap_or(0.0);
+                let cost = parse_finite_nonneg(&get_ctrl_text(hwnd, ID_EP_COST)).unwrap_or(0.0);
                 st.result = Some((shares, cost));
                 st.done.store(true, Ordering::Release);
             } else if id == ID_EP_CLEAR {
@@ -386,25 +396,17 @@ unsafe extern "system" fn edit_pos_wndproc(
 }
 
 fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState) {
-    let shares = get_ctrl_text(hwnd, ID_EP_SHARES)
-        .trim()
-        .replace(',', "")
-        .parse::<f64>()
-        .unwrap_or(0.0);
-    let cost = get_ctrl_text(hwnd, ID_EP_COST)
-        .trim()
-        .replace(',', "")
-        .parse::<f64>()
-        .unwrap_or(0.0);
-    if shares > 0.0 && cost > 0.0 {
+    let shares = parse_finite_nonneg(&get_ctrl_text(hwnd, ID_EP_SHARES)).unwrap_or(0.0);
+    let cost = parse_finite_nonneg(&get_ctrl_text(hwnd, ID_EP_COST)).unwrap_or(0.0);
+    let basis = shares * cost;
+    if shares > 0.0 && cost > 0.0 && basis.is_finite() {
         let dec = if st.item.market == Market::Tw { 0 } else { 2 };
-        let basis = shares * cost;
         let mut text = format!(
             "{}{}",
             st.lang.label_cost_basis(),
             format_number(basis, dec)
         );
-        if let Some(p) = st.current_price {
+        if let Some(p) = st.current_price.filter(|p| p.is_finite()) {
             let profit = shares * p - basis;
             let pct = (profit / basis) * 100.0;
             let sign = if profit > 0.0 { "+" } else { "" };
@@ -605,13 +607,14 @@ struct AddStockState {
     lang: Lang,
     theme: DlgTheme,
     existing_keys: Vec<String>,
-    added: Vec<StockItem>,
-    results: Vec<SearchResult>,
-    search_rx: Option<Receiver<Result<Vec<SearchResult>, String>>>,
+    added: RefCell<Vec<StockItem>>,
+    results: RefCell<Vec<SearchResult>>,
+    search_rx: RefCell<Option<Receiver<Result<Vec<SearchResult>, String>>>>,
     done: AtomicBool,
+    alive: Arc<AtomicBool>,
 }
 
-fn try_push_stock(hwnd: HWND, st: &mut AddStockState, item: StockItem) {
+fn try_push_stock(hwnd: HWND, st: &AddStockState, item: StockItem) {
     let key = item.key();
     if st.existing_keys.iter().any(|k| k == &key) {
         set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.add_err_duplicate());
@@ -622,7 +625,7 @@ fn try_push_stock(hwnd: HWND, st: &mut AddStockState, item: StockItem) {
         }
         return;
     }
-    st.added.push(item);
+    st.added.borrow_mut().push(item);
     st.done.store(true, Ordering::Release);
 }
 
@@ -632,11 +635,11 @@ unsafe extern "system" fn add_stock_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AddStockState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AddStockState };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let st = unsafe { &mut *ptr };
+    let st = unsafe { &*ptr };
 
     if let Some(res) = st.theme.handle_color_msg(hwnd, msg, wparam) {
         return res;
@@ -644,42 +647,54 @@ unsafe extern "system" fn add_stock_wndproc(
 
     match msg {
         WM_APP_DLG_ASYNC => {
-            if let Some(rx) = &st.search_rx {
-                if let Ok(res) = rx.try_recv() {
-                    st.search_rx = None;
-                    let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
-                    unsafe {
-                        SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+            let recv_res = {
+                let mut rx_opt = st.search_rx.borrow_mut();
+                if let Some(rx) = rx_opt.as_ref() {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            *rx_opt = None;
+                            Some(res)
+                        }
+                        Err(_) => None,
                     }
-                    match res {
-                        Ok(list) => {
-                            st.results = list;
-                            for r in &st.results {
-                                let line = format!(
-                                    "[{}] {} - {} ({})",
-                                    r.market.badge(),
-                                    r.symbol,
-                                    r.name,
-                                    r.exchange
-                                );
-                                let w = to_wide(&line);
-                                unsafe {
-                                    SendMessageW(lb, LB_ADDSTRING, 0, w.as_ptr() as isize);
-                                }
-                            }
-                            set_ctrl_text(
-                                hwnd,
-                                ID_ADD_STATUS,
-                                if st.results.is_empty() {
-                                    st.lang.search_no_results()
-                                } else {
-                                    st.lang.search_results_header()
-                                },
+                } else {
+                    None
+                }
+            };
+            if let Some(res) = recv_res {
+                let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
+                unsafe {
+                    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+                }
+                match res {
+                    Ok(list) => {
+                        let is_empty = list.is_empty();
+                        for r in &list {
+                            let line = format!(
+                                "[{}] {} - {} ({})",
+                                r.market.badge(),
+                                r.symbol,
+                                r.name,
+                                r.exchange
                             );
+                            let w = to_wide(&line);
+                            unsafe {
+                                SendMessageW(lb, LB_ADDSTRING, 0, w.as_ptr() as isize);
+                            }
                         }
-                        Err(e) => {
-                            set_ctrl_text(hwnd, ID_ADD_STATUS, &e);
-                        }
+                        *st.results.borrow_mut() = list;
+                        set_ctrl_text(
+                            hwnd,
+                            ID_ADD_STATUS,
+                            if is_empty {
+                                st.lang.search_no_results()
+                            } else {
+                                st.lang.search_results_header()
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        set_ctrl_text(hwnd, ID_ADD_STATUS, &e);
                     }
                 }
             }
@@ -702,13 +717,16 @@ unsafe extern "system" fn add_stock_wndproc(
                 if !query.is_empty() {
                     set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.searching());
                     let (tx, rx) = mpsc::channel();
-                    st.search_rx = Some(rx);
+                    *st.search_rx.borrow_mut() = Some(rx);
                     let hwnd_num = hwnd as usize;
+                    let alive = st.alive.clone();
                     thread::spawn(move || {
                         let r = search_symbols(&query);
-                        let _ = tx.send(r);
-                        unsafe {
-                            PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 0, 0);
+                        if alive.load(Ordering::Acquire) {
+                            let _ = tx.send(r);
+                            unsafe {
+                                PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 0, 0);
+                            }
                         }
                     });
                 }
@@ -721,24 +739,18 @@ unsafe extern "system" fn add_stock_wndproc(
                     } else {
                         Market::Us
                     };
-                    let name = st
-                        .results
-                        .iter()
-                        .find(|r| r.market == mkt && r.symbol.eq_ignore_ascii_case(&sym))
-                        .map(|r| r.name.clone())
-                        .unwrap_or_else(|| sym.clone());
-                    let shares = get_ctrl_text(hwnd, ID_ADD_SHARES)
-                        .trim()
-                        .replace(',', "")
-                        .parse::<f64>()
-                        .unwrap_or(0.0)
-                        .max(0.0);
-                    let avg_cost = get_ctrl_text(hwnd, ID_ADD_COST)
-                        .trim()
-                        .replace(',', "")
-                        .parse::<f64>()
-                        .unwrap_or(0.0)
-                        .max(0.0);
+                    let name = {
+                        let results = st.results.borrow();
+                        results
+                            .iter()
+                            .find(|r| r.market == mkt && r.symbol.eq_ignore_ascii_case(&sym))
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| sym.clone())
+                    };
+                    let shares =
+                        parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_SHARES)).unwrap_or(0.0);
+                    let avg_cost =
+                        parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_COST)).unwrap_or(0.0);
                     try_push_stock(
                         hwnd,
                         st,
@@ -754,24 +766,20 @@ unsafe extern "system" fn add_stock_wndproc(
             } else if id == ID_ADD_LIST && (code == LBN_DBLCLK || code == LBN_SELCHANGE) {
                 let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
                 let sel = unsafe { SendMessageW(lb, LB_GETCURSEL, 0, 0) };
-                if sel >= 0 && (sel as usize) < st.results.len() {
-                    let r = &st.results[sel as usize];
+                let picked = if sel >= 0 {
+                    st.results.borrow().get(sel as usize).cloned()
+                } else {
+                    None
+                };
+                if let Some(r) = picked {
                     if code == LBN_DBLCLK {
-                        let shares = get_ctrl_text(hwnd, ID_ADD_SHARES)
-                            .trim()
-                            .replace(',', "")
-                            .parse::<f64>()
-                            .unwrap_or(0.0)
-                            .max(0.0);
-                        let avg_cost = get_ctrl_text(hwnd, ID_ADD_COST)
-                            .trim()
-                            .replace(',', "")
-                            .parse::<f64>()
-                            .unwrap_or(0.0)
-                            .max(0.0);
+                        let shares =
+                            parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_SHARES)).unwrap_or(0.0);
+                        let avg_cost =
+                            parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_COST)).unwrap_or(0.0);
                         let item = StockItem {
-                            symbol: r.symbol.clone(),
-                            name: r.name.clone(),
+                            symbol: r.symbol,
+                            name: r.name,
                             market: r.market,
                             shares,
                             avg_cost,
@@ -796,6 +804,7 @@ unsafe extern "system" fn add_stock_wndproc(
             0
         }
         WM_DESTROY => {
+            st.alive.store(false, Ordering::Release);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -992,14 +1001,15 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         lang,
         theme: DlgTheme::new(cfg.dark_mode),
         existing_keys: cfg.watchlist.iter().map(|s| s.key()).collect(),
-        added: Vec::new(),
-        results: Vec::new(),
-        search_rx: None,
+        added: RefCell::new(Vec::new()),
+        results: RefCell::new(Vec::new()),
+        search_rx: RefCell::new(None),
         done: AtomicBool::new(false),
+        alive: Arc::new(AtomicBool::new(true)),
     });
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut *state as *mut AddStockState) as isize);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const AddStockState) as isize);
         SetFocus(ed_sym);
     }
 
@@ -1009,7 +1019,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         DeleteObject(font as _);
         DeleteObject(small_font as _);
     }
-    state.added
+    state.added.into_inner()
 }
 
 // ============================================================================
@@ -1041,11 +1051,12 @@ const ID_SET_ABOUT_AUTHOR: i32 = 325;
 const ID_SET_ABOUT_FAQ_LBL: i32 = 326;
 const ID_SET_ABOUT_FAQ: i32 = 327;
 const ID_SET_WEBSITE: i32 = 328;
+const ID_SET_REPORT_ISSUE: i32 = 329;
 
 const OPACITY_STEPS: [f32; 8] = [1.0, 0.92, 0.85, 0.75, 0.65, 0.50, 0.35, 0.25];
 
 struct SettingsState {
-    cfg: AppConfig,
+    cfg: RefCell<AppConfig>,
     lang: Lang,
     dark: bool,
     is_store: bool,
@@ -1054,22 +1065,24 @@ struct SettingsState {
     theme: DlgTheme,
     tab_font: HFONT,
     tab_font_active: HFONT,
-    active_tab: usize,
+    small_font: HFONT,
+    active_tab: Cell<usize>,
     tab_btns: [HWND; 4],
     tab_ctrls: [Vec<HWND>; 4],
     initial_autostart: bool,
     autostart_supported: bool,
-    saved: bool,
+    saved: Cell<bool>,
     done: AtomicBool,
-    update_rx: Option<Receiver<Result<UpdateCheckResult, String>>>,
-    download_url: Option<String>,
+    alive: Arc<AtomicBool>,
+    update_rx: RefCell<Option<Receiver<Result<UpdateCheckResult, String>>>>,
+    download_url: RefCell<Option<String>>,
 }
 
-fn switch_settings_tab(dlg: HWND, st: &mut SettingsState, tab: usize) {
+fn switch_settings_tab(dlg: HWND, st: &SettingsState, tab: usize) {
     if tab >= 4 {
         return;
     }
-    st.active_tab = tab;
+    st.active_tab.set(tab);
     let (target_h, btn_y) = if tab == 3 {
         (sc(st.dpi, 540), sc(st.dpi, 460))
     } else {
@@ -1078,14 +1091,30 @@ fn switch_settings_tab(dlg: HWND, st: &mut SettingsState, tab: usize) {
     let btn_w = sc(st.dpi, 84);
     let btn_h = sc(st.dpi, 26);
     unsafe {
+        let (wa_x, wa_y, wa_w, wa_h) = monitor_work_area(dlg);
+        let mut wr: RECT = std::mem::zeroed();
+        let mut pos_flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let mut new_x = 0;
+        let mut new_y = 0;
+        if GetWindowRect(dlg, &mut wr) != 0 {
+            let max_x = (wa_x + wa_w - st.dlg_w).max(wa_x);
+            let max_y = (wa_y + wa_h - target_h).max(wa_y);
+            let cx = wr.left.clamp(wa_x, max_x);
+            let cy = wr.top.clamp(wa_y, max_y);
+            if cx != wr.left || cy != wr.top {
+                new_x = cx;
+                new_y = cy;
+                pos_flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            }
+        }
         SetWindowPos(
             dlg,
             ptr::null_mut(),
-            0,
-            0,
+            new_x,
+            new_y,
             st.dlg_w,
             target_h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            pos_flags,
         );
         let save_btn = GetDlgItem(dlg, ID_SET_SAVE);
         if !save_btn.is_null() {
@@ -1111,6 +1140,18 @@ fn switch_settings_tab(dlg: HWND, st: &mut SettingsState, tab: usize) {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        let issue_btn = GetDlgItem(dlg, ID_SET_REPORT_ISSUE);
+        if !issue_btn.is_null() {
+            SetWindowPos(
+                issue_btn,
+                ptr::null_mut(),
+                sc(st.dpi, 18),
+                btn_y + sc(st.dpi, 2),
+                sc(st.dpi, 78),
+                sc(st.dpi, 22),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
         for (i, ctrls) in st.tab_ctrls.iter().enumerate() {
             let cmd = if i == tab { SW_SHOW } else { SW_HIDE };
             for &h in ctrls {
@@ -1129,7 +1170,7 @@ fn switch_settings_tab(dlg: HWND, st: &mut SettingsState, tab: usize) {
 }
 
 fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
-    let is_active = tab_idx == st.active_tab;
+    let is_active = tab_idx == st.active_tab.get();
     let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
     let (bg_col, txt_col, accent_col) = if st.dark {
         (
@@ -1213,16 +1254,15 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
     }
 }
 
-fn draw_blue_primary_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str) {
-    let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
-    let bg_col = if is_pressed {
-        rgb(18, 48, 108)
-    } else {
-        rgb(22, 61, 134)
-    };
-    let border_col = rgb(45, 91, 171);
-    let txt_col = rgb(255, 255, 255);
-
+fn draw_custom_button(
+    st: &SettingsState,
+    dis: &DRAWITEMSTRUCT,
+    label: &str,
+    bg_col: u32,
+    border_col: u32,
+    txt_col: u32,
+    font: HFONT,
+) {
     unsafe {
         let hdc = dis.hDC;
         let rc = dis.rcItem;
@@ -1242,7 +1282,7 @@ fn draw_blue_primary_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &st
         FillRect(hdc, &rgt, border_brush);
         DeleteObject(border_brush as _);
 
-        let old_font = SelectObject(hdc, st.tab_font as _);
+        let old_font = SelectObject(hdc, font as _);
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, txt_col);
         let mut txt_rc = rc;
@@ -1258,20 +1298,57 @@ fn draw_blue_primary_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &st
     }
 }
 
+fn draw_blue_primary_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str) {
+    let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
+    let bg_col = if is_pressed {
+        rgb(18, 48, 108)
+    } else {
+        rgb(22, 61, 134)
+    };
+    draw_custom_button(
+        st,
+        dis,
+        label,
+        bg_col,
+        rgb(45, 91, 171),
+        rgb(255, 255, 255),
+        st.tab_font,
+    );
+}
+
+fn draw_green_issue_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str) {
+    let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
+    let (bg_col, border_col, txt_col) = if st.dark {
+        (
+            if is_pressed { rgb(24, 36, 29) } else { rgb(30, 44, 36) },
+            rgb(68, 108, 84),
+            rgb(148, 204, 168),
+        )
+    } else {
+        (
+            if is_pressed { rgb(224, 238, 228) } else { rgb(238, 246, 240) },
+            rgb(154, 194, 168),
+            rgb(48, 104, 68),
+        )
+    };
+    draw_custom_button(st, dis, label, bg_col, border_col, txt_col, st.small_font);
+}
+
 unsafe extern "system" fn settings_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsState };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let st = unsafe { &mut *ptr };
+    let st = unsafe { &*ptr };
 
     if msg == WM_ERASEBKGND {
         let hdc = wparam as HDC;
+        let active_tab = st.active_tab.get();
         unsafe {
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
@@ -1290,7 +1367,7 @@ unsafe extern "system" fn settings_wndproc(
                 bottom: sc(st.dpi, 42) + div_h,
             };
             FillRect(hdc, &top_div, div_brush);
-            if st.active_tab == 3 {
+            if active_tab == 3 {
                 let mid_div = RECT {
                     left: sc(st.dpi, 18),
                     top: sc(st.dpi, 186),
@@ -1299,7 +1376,7 @@ unsafe extern "system" fn settings_wndproc(
                 };
                 FillRect(hdc, &mid_div, div_brush);
             }
-            let bot_y = if st.active_tab == 3 {
+            let bot_y = if active_tab == 3 {
                 sc(st.dpi, 448)
             } else {
                 sc(st.dpi, 194)
@@ -1372,38 +1449,53 @@ unsafe extern "system" fn settings_wndproc(
                     draw_blue_primary_button(st, dis, st.lang.btn_check_update());
                     return 1;
                 }
+                if id == ID_SET_REPORT_ISSUE {
+                    draw_green_issue_button(st, dis, st.lang.btn_report_issue());
+                    return 1;
+                }
             }
             0
         }
         WM_APP_DLG_ASYNC => {
-            if let Some(rx) = &st.update_rx {
-                if let Ok(res) = rx.try_recv() {
-                    st.update_rx = None;
-                    let btn_dl = unsafe { GetDlgItem(hwnd, ID_SET_DOWNLOAD) };
-                    match res {
-                        Ok(info) if info.has_update => {
-                            st.cfg.last_update_check = chrono::Utc::now().timestamp();
-                            set_ctrl_text(
-                                hwnd,
-                                ID_SET_UPD_STATUS,
-                                &st.lang.update_available(&info.latest_version),
-                            );
-                            st.download_url = Some(info.download_url);
-                            unsafe {
-                                EnableWindow(btn_dl, 1);
-                            }
+            let recv_res = {
+                let mut rx_opt = st.update_rx.borrow_mut();
+                if let Some(rx) = rx_opt.as_ref() {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            *rx_opt = None;
+                            Some(res)
                         }
-                        Ok(info) => {
-                            st.cfg.last_update_check = chrono::Utc::now().timestamp();
-                            set_ctrl_text(
-                                hwnd,
-                                ID_SET_UPD_STATUS,
-                                &st.lang.update_up_to_date(&info.latest_version),
-                            );
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(res) = recv_res {
+                let btn_dl = unsafe { GetDlgItem(hwnd, ID_SET_DOWNLOAD) };
+                match res {
+                    Ok(info) if info.has_update => {
+                        st.cfg.borrow_mut().last_update_check = chrono::Utc::now().timestamp();
+                        *st.download_url.borrow_mut() = Some(info.download_url);
+                        set_ctrl_text(
+                            hwnd,
+                            ID_SET_UPD_STATUS,
+                            &st.lang.update_available(&info.latest_version),
+                        );
+                        unsafe {
+                            EnableWindow(btn_dl, 1);
                         }
-                        Err(e) => {
-                            set_ctrl_text(hwnd, ID_SET_UPD_STATUS, &st.lang.update_failed(&e));
-                        }
+                    }
+                    Ok(info) => {
+                        st.cfg.borrow_mut().last_update_check = chrono::Utc::now().timestamp();
+                        set_ctrl_text(
+                            hwnd,
+                            ID_SET_UPD_STATUS,
+                            &st.lang.update_up_to_date(&info.latest_version),
+                        );
+                    }
+                    Err(e) => {
+                        set_ctrl_text(hwnd, ID_SET_UPD_STATUS, &st.lang.update_failed(&e));
                     }
                 }
             }
@@ -1422,40 +1514,43 @@ unsafe extern "system" fn settings_wndproc(
                             &st.lang.update_failed("Microsoft Store unavailable"),
                         );
                     }
-                } else if st.update_rx.is_none() {
+                } else if st.update_rx.borrow().is_none() {
                     set_ctrl_text(hwnd, ID_SET_UPD_STATUS, st.lang.update_checking());
                     let (tx, rx) = mpsc::channel();
-                    st.update_rx = Some(rx);
+                    *st.update_rx.borrow_mut() = Some(rx);
                     let hwnd_num = hwnd as usize;
+                    let alive = st.alive.clone();
                     thread::spawn(move || {
                         let res = check_for_updates(env!("CARGO_PKG_VERSION"));
-                        let _ = tx.send(res);
-                        unsafe {
-                            PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 0, 0);
+                        if alive.load(Ordering::Acquire) {
+                            let _ = tx.send(res);
+                            unsafe {
+                                PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 0, 0);
+                            }
                         }
                     });
                 }
             } else if id == ID_SET_DOWNLOAD {
-                if let Some(url) = &st.download_url {
-                    open_url_in_browser(url);
+                let url_opt = st.download_url.borrow().clone();
+                if let Some(url) = url_opt {
+                    open_url_in_browser(&url);
                 }
             } else if id == ID_SET_WEBSITE {
-                open_url_in_browser(GITHUB_RELEASES_WEB_URL);
+                open_url_in_browser(GITHUB_WIKI_URL);
+            } else if id == ID_SET_REPORT_ISSUE {
+                open_url_in_browser(GITHUB_WIKI_URL);
             } else if id == ID_SET_SAVE {
                 let modes = RefreshMode::all();
                 let r_idx = unsafe {
                     SendMessageW(GetDlgItem(hwnd, ID_SET_REFRESH), CB_GETCURSEL, 0, 0)
                 } as usize;
-                if r_idx < modes.len() {
-                    st.cfg.refresh_mode = modes[r_idx];
-                }
-                st.cfg.smart_market_hours = is_checked(hwnd, ID_SET_SMART_HRS);
-                st.cfg.pause_when_minimized = is_checked(hwnd, ID_SET_PAUSE_MIN);
-                st.cfg.include_us_extended = is_checked(hwnd, ID_SET_US_EXT);
+                let smart_market_hours = is_checked(hwnd, ID_SET_SMART_HRS);
+                let pause_when_minimized = is_checked(hwnd, ID_SET_PAUSE_MIN);
+                let include_us_extended = is_checked(hwnd, ID_SET_US_EXT);
 
                 let l_idx =
                     unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_LANG), CB_GETCURSEL, 0, 0) };
-                st.cfg.language = match l_idx {
+                let language = match l_idx {
                     1 => LanguageSetting::ZhTw,
                     2 => LanguageSetting::ZhCn,
                     3 => LanguageSetting::En,
@@ -1465,7 +1560,7 @@ unsafe extern "system" fn settings_wndproc(
 
                 let c_idx =
                     unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_COLOR), CB_GETCURSEL, 0, 0) };
-                st.cfg.color_scheme = match c_idx {
+                let color_scheme = match c_idx {
                     1 => ColorScheme::UsGreenUp,
                     2 => ColorScheme::AutoByMarket,
                     _ => ColorScheme::TwRedUp,
@@ -1474,18 +1569,32 @@ unsafe extern "system" fn settings_wndproc(
                 let o_idx = unsafe {
                     SendMessageW(GetDlgItem(hwnd, ID_SET_OPACITY), CB_GETCURSEL, 0, 0)
                 } as usize;
-                if o_idx < OPACITY_STEPS.len() {
-                    st.cfg.opacity = OPACITY_STEPS[o_idx];
-                }
 
-                st.cfg.dark_mode = is_checked(hwnd, ID_SET_DARK);
-                st.cfg.always_on_top = is_checked(hwnd, ID_SET_TOP);
-                if let Ok(v) = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT)
-                    .trim()
-                    .replace('%', "")
-                    .parse::<f64>()
+                let dark_mode = is_checked(hwnd, ID_SET_DARK);
+                let always_on_top = is_checked(hwnd, ID_SET_TOP);
+                let loss_cleaned = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT).replace('%', "");
+                let loss_trimmed = loss_cleaned.trim();
+
                 {
-                    st.cfg.loss_alert_pct = v.abs().min(100.0);
+                    let mut cfg = st.cfg.borrow_mut();
+                    if r_idx < modes.len() {
+                        cfg.refresh_mode = modes[r_idx];
+                    }
+                    cfg.smart_market_hours = smart_market_hours;
+                    cfg.pause_when_minimized = pause_when_minimized;
+                    cfg.include_us_extended = include_us_extended;
+                    cfg.language = language;
+                    cfg.color_scheme = color_scheme;
+                    if o_idx < OPACITY_STEPS.len() {
+                        cfg.opacity = OPACITY_STEPS[o_idx];
+                    }
+                    cfg.dark_mode = dark_mode;
+                    cfg.always_on_top = always_on_top;
+                    if loss_trimmed.is_empty() {
+                        cfg.loss_alert_pct = 0.0;
+                    } else if let Some(v) = parse_finite_nonneg(loss_trimmed) {
+                        cfg.loss_alert_pct = v.min(100.0);
+                    }
                 }
 
                 // 啟用時一律重寫（修正失效路徑）；停用時僅在原本已啟用才移除
@@ -1502,7 +1611,7 @@ unsafe extern "system" fn settings_wndproc(
                     }
                 }
 
-                st.saved = true;
+                st.saved.set(true);
                 st.done.store(true, Ordering::Release);
             } else if id == ID_SET_CANCEL || id == IDCANCEL {
                 st.done.store(true, Ordering::Release);
@@ -1514,6 +1623,7 @@ unsafe extern "system" fn settings_wndproc(
             0
         }
         WM_DESTROY => {
+            st.alive.store(false, Ordering::Release);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -1838,7 +1948,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         dpi,
         dark,
         "STATIC",
-        "%  (0 = Off)",
+        lang.loss_alert_hint(),
         SS_NOPREFIX,
         252,
         133,
@@ -2161,6 +2271,20 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         dpi,
         dark,
         "BUTTON",
+        lang.btn_report_issue(),
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        18,
+        208,
+        78,
+        22,
+        ID_SET_REPORT_ISSUE,
+        small_font,
+    );
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
         lang.btn_save(),
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         250,
@@ -2186,7 +2310,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
     );
 
     let mut state = Box::new(SettingsState {
-        cfg: cfg.clone(),
+        cfg: RefCell::new(cfg.clone()),
         lang,
         dark,
         is_store,
@@ -2195,20 +2319,22 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         theme: DlgTheme::new(cfg.dark_mode),
         tab_font: font,
         tab_font_active: font_semi,
-        active_tab: 0,
+        small_font,
+        active_tab: Cell::new(0),
         tab_btns,
         tab_ctrls,
         initial_autostart,
         autostart_supported,
-        saved: false,
+        saved: Cell::new(false),
         done: AtomicBool::new(false),
-        update_rx: None,
-        download_url: None,
+        alive: Arc::new(AtomicBool::new(true)),
+        update_rx: RefCell::new(None),
+        download_url: RefCell::new(None),
     });
-    switch_settings_tab(dlg, &mut state, 0);
+    switch_settings_tab(dlg, &state, 0);
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut *state as *mut SettingsState) as isize);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const SettingsState) as isize);
     }
 
     run_modal_loop(parent, dlg, &state.done);
@@ -2218,11 +2344,12 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         DeleteObject(font_semi as _);
         DeleteObject(small_font as _);
     }
-    if state.saved {
-        Some(state.cfg)
+    if state.saved.get() {
+        Some(state.cfg.into_inner())
     } else {
-        if state.cfg.last_update_check != cfg.last_update_check {
-            cfg.last_update_check = state.cfg.last_update_check;
+        let updated_check = state.cfg.into_inner().last_update_check;
+        if updated_check != cfg.last_update_check {
+            cfg.last_update_check = updated_check;
         }
         None
     }

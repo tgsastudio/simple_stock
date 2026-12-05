@@ -7,6 +7,7 @@
 use crate::config::{AppConfig, FxPair, Market, MarketFilter, ViewMode, WindowRect};
 use crate::detail_window::{
     WM_APP_DETAIL_POS_SAVED, close_all_detail_windows, open_stock_detail_window,
+    take_pending_pos_saves,
 };
 use crate::dialogs::{
     open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog, open_fx_converter_dialog,
@@ -24,8 +25,10 @@ use crate::win32_util::{
 };
 use crate::worker::{QuoteWorker, WM_APP_WORKER_EVENT, WorkerCommand, WorkerEvent, WorkerStatus};
 use chrono::{Local, Utc};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -48,15 +51,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
-    HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IMAGE_ICON, LWA_ALPHA,
-    LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostQuitMessage,
-    RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
-    WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsWindow, LWA_ALPHA,
+    LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const WM_APP_AUTO_UPDATE: u32 = WM_APP + 2;
@@ -210,15 +213,28 @@ impl FontSet {
 
     fn destroy(&mut self) {
         unsafe {
-            DeleteObject(self.title as _);
-            DeleteObject(self.symbol as _);
-            DeleteObject(self.name as _);
-            DeleteObject(self.price as _);
-            DeleteObject(self.body as _);
-            DeleteObject(self.small as _);
-            DeleteObject(self.small_bold as _);
-            DeleteObject(self.badge as _);
+            for h in [
+                &mut self.title,
+                &mut self.symbol,
+                &mut self.name,
+                &mut self.price,
+                &mut self.body,
+                &mut self.small,
+                &mut self.small_bold,
+                &mut self.badge,
+            ] {
+                if !(*h).is_null() {
+                    DeleteObject(*h as _);
+                    *h = ptr::null_mut();
+                }
+            }
         }
+    }
+}
+
+impl Drop for FontSet {
+    fn drop(&mut self) {
+        self.destroy();
     }
 }
 
@@ -311,98 +327,6 @@ impl AppState {
             AdjustWindowRectExForDpi(&mut r, style, 0, WS_EX_LAYERED, self.fonts.dpi);
         }
         (r.right - r.left, r.bottom - r.top)
-    }
-
-    /// 套用視窗模式邊框、置頂、透明度、深色標題列與安全螢幕範圍內的尺寸位置
-    fn apply_window_style(&self, resize_to_mode: bool) {
-        unsafe {
-            let mode = self.config.view_mode;
-            let style = if mode == ViewMode::FloatingWidget {
-                WS_POPUP
-            } else {
-                WS_OVERLAPPEDWINDOW
-            };
-
-            let cur_style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
-            let visible_flag = cur_style & 0x1000_0000;
-            SetWindowLongW(self.hwnd, GWL_STYLE, (style | visible_flag) as i32);
-
-            let z_after = if self.config.always_on_top {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            };
-
-            if resize_to_mode {
-                let (lw, lh, pos) = if let Some(saved) = self.config.window_rect_for(mode) {
-                    let safe_p = Some(resolve_window_pos(&saved));
-                    (saved.width.clamp(220.0, 1400.0), saved.height.clamp(200.0, 1200.0), safe_p)
-                } else {
-                    let [dw, dh] = mode.default_size();
-                    (dw, dh, None)
-                };
-
-                let (raw_ow, raw_oh) = self.outer_size_for_client(lw, lh, style);
-                let (_, _, wa_w, wa_h) = monitor_work_area(self.hwnd);
-                let ow = raw_ow.min((wa_w - 16).max(self.sc(230)));
-                let oh = raw_oh.min((wa_h - 16).max(self.sc(200)));
-                if let Some((px, py)) = pos {
-                    SetWindowPos(
-                        self.hwnd,
-                        z_after,
-                        px,
-                        py,
-                        ow,
-                        oh,
-                        SWP_FRAMECHANGED | SWP_NOACTIVATE,
-                    );
-                } else {
-                    SetWindowPos(
-                        self.hwnd,
-                        z_after,
-                        0,
-                        0,
-                        ow,
-                        oh,
-                        SWP_NOMOVE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-                    );
-                }
-            } else {
-                SetWindowPos(
-                    self.hwnd,
-                    z_after,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-                );
-            }
-
-            // 僅在浮動模式套用視窗透明度；標準模式維持 100% 完全不透明
-            let alpha = if mode == ViewMode::FloatingWidget {
-                (self.config.opacity.clamp(0.25, 1.0) * 255.0).round() as u8
-            } else {
-                255
-            };
-            SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
-            apply_dark_title_bar(self.hwnd, self.config.dark_mode);
-            self.update_floating_region();
-        }
-    }
-
-    fn update_floating_region(&self) {
-        unsafe {
-            if self.config.view_mode == ViewMode::FloatingWidget {
-                let mut r: RECT = std::mem::zeroed();
-                GetClientRect(self.hwnd, &mut r);
-                let rad = self.sc(16);
-                let rgn = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, rad, rad);
-                SetWindowRgn(self.hwnd, rgn, 1);
-            } else {
-                SetWindowRgn(self.hwnd, ptr::null_mut(), 1);
-            }
-        }
     }
 
     /// 記錄目前可視螢幕內的視窗幾何位置與邏輯尺寸
@@ -539,200 +463,11 @@ impl AppState {
 
     fn hit_test(&self, x: i32, y: i32) -> Option<HitTarget> {
         for h in self.hits.iter().rev() {
-            if x >= h.rect.left && x <= h.rect.right && y >= h.rect.top && y <= h.rect.bottom {
+            if x >= h.rect.left && x < h.rect.right && y >= h.rect.top && y < h.rect.bottom {
                 return Some(h.target);
             }
         }
         None
-    }
-
-    fn open_edit_position(&mut self, idx: usize) {
-        if let Some(item) = self.config.watchlist.get(idx).cloned() {
-            let cur_price = self.quotes.get(&item.key()).map(|q| q.price);
-            if let Some((shares, cost)) =
-                open_edit_position_dialog(self.hwnd, &item, cur_price, &self.config)
-            {
-                if let Some(target) = self.config.watchlist.get_mut(idx) {
-                    target.shares = shares;
-                    target.avg_cost = cost;
-                }
-                self.save_and_sync();
-                self.repaint();
-            }
-        }
-    }
-
-    fn show_context_menu(&mut self, idx: usize) {
-        if idx >= self.config.watchlist.len() {
-            return;
-        }
-        let vis = self.visible_indices();
-        let vis_pos = vis.iter().position(|&i| i == idx);
-        let top_vis_idx = vis.first().copied();
-        let prev_vis_idx = vis_pos.and_then(|p| if p > 0 { Some(vis[p - 1]) } else { None });
-        let next_vis_idx = vis_pos.and_then(|p| vis.get(p + 1).copied());
-        let lang = self.lang();
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            let add_item = |id: u32, text: &str| {
-                let w = to_wide(text);
-                AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
-            };
-            add_item(CMD_CTX_EDIT, lang.ctx_edit_position());
-            if prev_vis_idx.is_some() || next_vis_idx.is_some() {
-                AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-            }
-            if prev_vis_idx.is_some() {
-                add_item(CMD_CTX_TOP, lang.ctx_pin_top());
-                add_item(CMD_CTX_UP, lang.ctx_move_up());
-            }
-            if next_vis_idx.is_some() {
-                add_item(CMD_CTX_DOWN, lang.ctx_move_down());
-            }
-            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-            add_item(CMD_CTX_DELETE, lang.ctx_delete());
-
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                ptr::null(),
-            ) as u32;
-            DestroyMenu(menu);
-
-            match cmd {
-                CMD_CTX_EDIT => self.open_edit_position(idx),
-                CMD_CTX_TOP => {
-                    if let Some(target_pos) = top_vis_idx {
-                        if idx > target_pos && idx < self.config.watchlist.len() {
-                            let it = self.config.watchlist.remove(idx);
-                            self.config.watchlist.insert(target_pos, it);
-                            self.save_and_sync();
-                            self.repaint();
-                        }
-                    }
-                }
-                CMD_CTX_UP => {
-                    if let Some(prev) = prev_vis_idx {
-                        self.config.watchlist.swap(idx, prev);
-                        self.save_and_sync();
-                        self.repaint();
-                    }
-                }
-                CMD_CTX_DOWN => {
-                    if let Some(next) = next_vis_idx {
-                        self.config.watchlist.swap(idx, next);
-                        self.save_and_sync();
-                        self.repaint();
-                    }
-                }
-                CMD_CTX_DELETE if idx < self.config.watchlist.len() => {
-                    self.config.watchlist.remove(idx);
-                    self.hover_card = None;
-                    self.save_and_sync();
-                    self.repaint();
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn open_fx_converter_for(&self, idx: Option<usize>) {
-        let pair = idx
-            .and_then(|i| self.config.fx_watchlist.get(i))
-            .or_else(|| self.config.fx_watchlist.first())
-            .cloned()
-            .unwrap_or_else(|| FxPair::new("USD", "TWD"));
-        open_fx_converter_dialog(self.hwnd, &pair, &self.fx_quotes, &self.config);
-    }
-
-    fn show_fx_context_menu(&mut self, idx: usize) {
-        if idx >= self.config.fx_watchlist.len() {
-            return;
-        }
-        let lang = self.lang();
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            let add_item = |id: u32, text: &str| {
-                let w = to_wide(text);
-                AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
-            };
-            add_item(CMD_FX_CTX_CONVERT, lang.ctx_fx_convert());
-            add_item(CMD_FX_CTX_WEB, lang.ctx_fx_open_web());
-            add_item(CMD_FX_CTX_BOT_WEB, lang.ctx_fx_open_bot_web());
-            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-            if idx > 0 {
-                add_item(CMD_FX_CTX_TOP, lang.ctx_pin_top());
-                add_item(CMD_FX_CTX_UP, lang.ctx_move_up());
-            }
-            if idx + 1 < self.config.fx_watchlist.len() {
-                add_item(CMD_FX_CTX_DOWN, lang.ctx_move_down());
-            }
-            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-            add_item(CMD_FX_CTX_DELETE, lang.ctx_delete());
-
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                ptr::null(),
-            ) as u32;
-            DestroyMenu(menu);
-
-            match cmd {
-                CMD_FX_CTX_CONVERT => self.open_fx_converter_for(Some(idx)),
-                CMD_FX_CTX_WEB => {
-                    if let Some(p) = self.config.fx_watchlist.get(idx) {
-                        let url = format!("https://finance.yahoo.com/quote/{}", p.yahoo_symbol());
-                        open_url_in_browser(&url);
-                    }
-                }
-                CMD_FX_CTX_BOT_WEB => {
-                    open_url_in_browser("https://rate.bot.com.tw/xrt?Lang=zh-TW");
-                }
-                CMD_FX_CTX_TOP if idx > 0 => {
-                    let it = self.config.fx_watchlist.remove(idx);
-                    self.config.fx_watchlist.insert(0, it);
-                    self.save_and_sync();
-                    self.repaint();
-                }
-                CMD_FX_CTX_UP if idx > 0 => {
-                    self.config.fx_watchlist.swap(idx, idx - 1);
-                    self.save_and_sync();
-                    self.repaint();
-                }
-                CMD_FX_CTX_DOWN if idx + 1 < self.config.fx_watchlist.len() => {
-                    self.config.fx_watchlist.swap(idx, idx + 1);
-                    self.save_and_sync();
-                    self.repaint();
-                }
-                CMD_FX_CTX_DELETE if idx < self.config.fx_watchlist.len() => {
-                    self.config.fx_watchlist.remove(idx);
-                    self.hover_card = None;
-                    self.save_and_sync();
-                    self.repaint();
-                }
-                _ => {}
-            }
-        }
     }
 
     /// 雙緩衝 GDI 畫面主繪製函式（配色與間距精準對齊原 egui 介面）
@@ -751,6 +486,16 @@ impl AppState {
 
             let mem_dc = CreateCompatibleDC(hdc);
             let mem_bmp = CreateCompatibleBitmap(hdc, width, height);
+            if mem_dc.is_null() || mem_bmp.is_null() {
+                if !mem_bmp.is_null() {
+                    DeleteObject(mem_bmp as _);
+                }
+                if !mem_dc.is_null() {
+                    DeleteDC(mem_dc);
+                }
+                EndPaint(self.hwnd, &ps);
+                return;
+            }
             let old_bmp = SelectObject(mem_dc, mem_bmp as _);
             SetBkMode(mem_dc, TRANSPARENT as i32);
 
@@ -2127,49 +1872,474 @@ unsafe fn measure_text_width(hdc: HDC, text: &str, font: HFONT) -> i32 {
     }
 }
 
+fn update_floating_region(cell: &RefCell<AppState>) {
+    let (hwnd, is_floating, rad) = {
+        let st = cell.borrow();
+        (
+            st.hwnd,
+            st.config.view_mode == ViewMode::FloatingWidget,
+            st.sc(16),
+        )
+    };
+    unsafe {
+        if is_floating {
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut r);
+            let rgn = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, rad, rad);
+            if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 1) == 0 {
+                DeleteObject(rgn as _);
+            }
+        } else {
+            SetWindowRgn(hwnd, ptr::null_mut(), 1);
+        }
+    }
+}
+
+/// 套用視窗模式邊框、置頂、透明度、深色標題列與安全螢幕範圍內的尺寸位置（不持有 RefCell 借用跨越 Win32 重入呼叫）
+fn apply_window_style(cell: &RefCell<AppState>, resize_to_mode: bool) {
+    let (hwnd, mode, always_on_top, opacity, dark_mode, size_args) = {
+        let st = cell.borrow();
+        let mode = st.config.view_mode;
+        let style = if mode == ViewMode::FloatingWidget {
+            WS_POPUP
+        } else {
+            WS_OVERLAPPEDWINDOW
+        };
+        let size_args = if resize_to_mode {
+            let (lw, lh, pos) = if let Some(saved) = st.config.window_rect_for(mode) {
+                let safe_p = Some(resolve_window_pos(&saved));
+                (
+                    saved.width.clamp(220.0, 1400.0),
+                    saved.height.clamp(200.0, 1200.0),
+                    safe_p,
+                )
+            } else {
+                let [dw, dh] = mode.default_size();
+                (dw, dh, None)
+            };
+            let (raw_ow, raw_oh) = st.outer_size_for_client(lw, lh, style);
+            let (_, _, wa_w, wa_h) = monitor_work_area(st.hwnd);
+            let ow = raw_ow.min((wa_w - 16).max(st.sc(230)));
+            let oh = raw_oh.min((wa_h - 16).max(st.sc(200)));
+            Some((ow, oh, pos))
+        } else {
+            None
+        };
+        (
+            st.hwnd,
+            mode,
+            st.config.always_on_top,
+            st.config.opacity,
+            st.config.dark_mode,
+            size_args,
+        )
+    };
+
+    unsafe {
+        let style = if mode == ViewMode::FloatingWidget {
+            WS_POPUP
+        } else {
+            WS_OVERLAPPEDWINDOW
+        };
+        let cur_style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let visible_flag = cur_style & 0x1000_0000;
+        SetWindowLongW(hwnd, GWL_STYLE, (style | visible_flag) as i32);
+
+        let z_after = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+
+        if let Some((ow, oh, pos)) = size_args {
+            if let Some((px, py)) = pos {
+                SetWindowPos(
+                    hwnd,
+                    z_after,
+                    px,
+                    py,
+                    ow,
+                    oh,
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                );
+            } else {
+                SetWindowPos(
+                    hwnd,
+                    z_after,
+                    0,
+                    0,
+                    ow,
+                    oh,
+                    SWP_NOMOVE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                );
+            }
+        } else {
+            SetWindowPos(
+                hwnd,
+                z_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
+        }
+
+        // 僅在浮動模式套用視窗透明度；標準模式維持 100% 完全不透明
+        let alpha = if mode == ViewMode::FloatingWidget {
+            (opacity.clamp(0.25, 1.0) * 255.0).round() as u8
+        } else {
+            255
+        };
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        apply_dark_title_bar(hwnd, dark_mode);
+    }
+    update_floating_region(cell);
+}
+
+fn open_edit_position(cell: &RefCell<AppState>, idx: usize) {
+    let params = {
+        let st = cell.borrow();
+        st.config.watchlist.get(idx).cloned().map(|item| {
+            let cur_price = st.quotes.get(&item.key()).map(|q| q.price);
+            (st.hwnd, item, cur_price, st.config.clone())
+        })
+    };
+    let Some((hwnd, item, cur_price, cfg)) = params else {
+        return;
+    };
+    let target_key = item.key();
+    if let Some((shares, cost)) = open_edit_position_dialog(hwnd, &item, cur_price, &cfg) {
+        if unsafe { IsWindow(hwnd) } == 0 {
+            return;
+        }
+        let mut st = cell.borrow_mut();
+        if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == target_key) {
+            target.shares = shares;
+            target.avg_cost = cost;
+            st.save_and_sync();
+            st.repaint();
+        }
+    }
+}
+
+fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
+    let menu_info = {
+        let st = cell.borrow();
+        let Some(item) = st.config.watchlist.get(idx) else {
+            return;
+        };
+        let target_key = item.key();
+        let vis = st.visible_indices();
+        let vis_pos = vis.iter().position(|&i| i == idx);
+        let has_prev = vis_pos.is_some_and(|p| p > 0);
+        let has_next = vis_pos.is_some_and(|p| p + 1 < vis.len());
+        (st.hwnd, target_key, has_prev, has_next, st.lang())
+    };
+    let (hwnd, target_key, has_prev, has_next, lang) = menu_info;
+
+    let cmd = unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let add_item = |id: u32, text: &str| {
+            let w = to_wide(text);
+            AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
+        };
+        add_item(CMD_CTX_EDIT, lang.ctx_edit_position());
+        if has_prev || has_next {
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        }
+        if has_prev {
+            add_item(CMD_CTX_TOP, lang.ctx_pin_top());
+            add_item(CMD_CTX_UP, lang.ctx_move_up());
+        }
+        if has_next {
+            add_item(CMD_CTX_DOWN, lang.ctx_move_down());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        add_item(CMD_CTX_DELETE, lang.ctx_delete());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as u32;
+        DestroyMenu(menu);
+        cmd
+    };
+
+    if cmd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+
+    if cmd == CMD_CTX_EDIT {
+        let cur_idx = {
+            let st = cell.borrow();
+            st.config.watchlist.iter().position(|i| i.key() == target_key)
+        };
+        if let Some(i) = cur_idx {
+            open_edit_position(cell, i);
+        }
+        return;
+    }
+
+    let mut st = cell.borrow_mut();
+    let Some(cur_idx) = st.config.watchlist.iter().position(|i| i.key() == target_key) else {
+        return;
+    };
+    match cmd {
+        CMD_CTX_TOP => {
+            let vis = st.visible_indices();
+            if let Some(target_pos) = vis.first().copied() {
+                if cur_idx > target_pos && cur_idx < st.config.watchlist.len() {
+                    let it = st.config.watchlist.remove(cur_idx);
+                    st.config.watchlist.insert(target_pos, it);
+                    st.save_and_sync();
+                    st.repaint();
+                }
+            }
+        }
+        CMD_CTX_UP => {
+            let vis = st.visible_indices();
+            if let Some(p) = vis.iter().position(|&i| i == cur_idx) {
+                if p > 0 {
+                    st.config.watchlist.swap(cur_idx, vis[p - 1]);
+                    st.save_and_sync();
+                    st.repaint();
+                }
+            }
+        }
+        CMD_CTX_DOWN => {
+            let vis = st.visible_indices();
+            if let Some(p) = vis.iter().position(|&i| i == cur_idx) {
+                if let Some(&next) = vis.get(p + 1) {
+                    st.config.watchlist.swap(cur_idx, next);
+                    st.save_and_sync();
+                    st.repaint();
+                }
+            }
+        }
+        CMD_CTX_DELETE => {
+            st.config.watchlist.remove(cur_idx);
+            st.hover_card = None;
+            st.hover_target = None;
+            st.hits.clear();
+            st.save_and_sync();
+            st.repaint();
+        }
+        _ => {}
+    }
+}
+
+fn open_fx_converter_for(cell: &RefCell<AppState>, idx: Option<usize>) {
+    let (hwnd, pair, fx_quotes, cfg) = {
+        let st = cell.borrow();
+        let pair = idx
+            .and_then(|i| st.config.fx_watchlist.get(i))
+            .or_else(|| st.config.fx_watchlist.first())
+            .cloned()
+            .unwrap_or_else(|| FxPair::new("USD", "TWD"));
+        (st.hwnd, pair, st.fx_quotes.clone(), st.config.clone())
+    };
+    open_fx_converter_dialog(hwnd, &pair, &fx_quotes, &cfg);
+}
+
+fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
+    let menu_info = {
+        let st = cell.borrow();
+        let Some(pair) = st.config.fx_watchlist.get(idx) else {
+            return;
+        };
+        (
+            st.hwnd,
+            pair.key(),
+            idx > 0,
+            idx + 1 < st.config.fx_watchlist.len(),
+            st.lang(),
+        )
+    };
+    let (hwnd, target_key, has_prev, has_next, lang) = menu_info;
+
+    let cmd = unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let add_item = |id: u32, text: &str| {
+            let w = to_wide(text);
+            AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
+        };
+        add_item(CMD_FX_CTX_CONVERT, lang.ctx_fx_convert());
+        add_item(CMD_FX_CTX_WEB, lang.ctx_fx_open_web());
+        add_item(CMD_FX_CTX_BOT_WEB, lang.ctx_fx_open_bot_web());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        if has_prev {
+            add_item(CMD_FX_CTX_TOP, lang.ctx_pin_top());
+            add_item(CMD_FX_CTX_UP, lang.ctx_move_up());
+        }
+        if has_next {
+            add_item(CMD_FX_CTX_DOWN, lang.ctx_move_down());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        add_item(CMD_FX_CTX_DELETE, lang.ctx_delete());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as u32;
+        DestroyMenu(menu);
+        cmd
+    };
+
+    if cmd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+
+    if cmd == CMD_FX_CTX_BOT_WEB {
+        open_url_in_browser("https://rate.bot.com.tw/xrt?Lang=zh-TW");
+        return;
+    }
+    if cmd == CMD_FX_CTX_CONVERT {
+        let cur_idx = {
+            let st = cell.borrow();
+            st.config.fx_watchlist.iter().position(|p| p.key() == target_key)
+        };
+        open_fx_converter_for(cell, cur_idx);
+        return;
+    }
+    if cmd == CMD_FX_CTX_WEB {
+        let url_opt = {
+            let st = cell.borrow();
+            st.config
+                .fx_watchlist
+                .iter()
+                .find(|p| p.key() == target_key)
+                .map(|p| format!("https://finance.yahoo.com/quote/{}", p.yahoo_symbol()))
+        };
+        if let Some(url) = url_opt {
+            open_url_in_browser(&url);
+        }
+        return;
+    }
+
+    let mut st = cell.borrow_mut();
+    let Some(cur_idx) = st
+        .config
+        .fx_watchlist
+        .iter()
+        .position(|p| p.key() == target_key)
+    else {
+        return;
+    };
+    match cmd {
+        CMD_FX_CTX_TOP if cur_idx > 0 => {
+            let it = st.config.fx_watchlist.remove(cur_idx);
+            st.config.fx_watchlist.insert(0, it);
+            st.save_and_sync();
+            st.repaint();
+        }
+        CMD_FX_CTX_UP if cur_idx > 0 => {
+            st.config.fx_watchlist.swap(cur_idx, cur_idx - 1);
+            st.save_and_sync();
+            st.repaint();
+        }
+        CMD_FX_CTX_DOWN if cur_idx + 1 < st.config.fx_watchlist.len() => {
+            st.config.fx_watchlist.swap(cur_idx, cur_idx + 1);
+            st.save_and_sync();
+            st.repaint();
+        }
+        CMD_FX_CTX_DELETE => {
+            st.config.fx_watchlist.remove(cur_idx);
+            st.hover_card = None;
+            st.hover_target = None;
+            st.hits.clear();
+            st.save_and_sync();
+            st.repaint();
+        }
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn main_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppState> };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let st = unsafe { &mut *ptr };
+    let state_rc = unsafe {
+        Rc::increment_strong_count(ptr);
+        Rc::from_raw(ptr)
+    };
+    let cell: &RefCell<AppState> = &state_rc;
 
     match msg {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
-            st.paint();
+            cell.borrow_mut().paint();
             0
         }
         WM_APP_WORKER_EVENT => {
-            st.drain_worker_events();
+            cell.borrow_mut().drain_worker_events();
             0
         }
         WM_APP_AUTO_UPDATE => {
-            if let Some(rx) = st.update_rx.take() {
-                if let Ok(Ok(info)) = rx.try_recv() {
-                    st.config.last_update_check = Utc::now().timestamp();
-                    st.config.save();
-                    if info.has_update
-                        && open_update_prompt_dialog(hwnd, &st.config, &info.latest_version)
-                    {
-                        open_url_in_browser(&info.download_url);
+            let prompt_info = {
+                let mut st = cell.borrow_mut();
+                st.update_rx.take().and_then(|rx| {
+                    if let Ok(Ok(info)) = rx.try_recv() {
+                        st.config.last_update_check = Utc::now().timestamp();
+                        st.config.save();
+                        if info.has_update {
+                            Some((info.latest_version, info.download_url, st.config.clone()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                })
+            };
+            if let Some((latest_version, download_url, cfg_copy)) = prompt_info {
+                if open_update_prompt_dialog(hwnd, &cfg_copy, &latest_version) {
+                    open_url_in_browser(&download_url);
                 }
             }
             0
         }
         WM_APP_DETAIL_POS_SAVED => {
-            if lparam != 0 {
-                let payload = unsafe { Box::from_raw(lparam as *mut (String, f64, f64)) };
-                let (key, shares, avg_cost) = *payload;
-                if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == key) {
-                    target.shares = shares;
-                    target.avg_cost = avg_cost;
+            let saves = take_pending_pos_saves();
+            if !saves.is_empty() {
+                let mut st = cell.borrow_mut();
+                let mut changed = false;
+                for (key, shares, avg_cost) in saves {
+                    if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == key) {
+                        target.shares = shares;
+                        target.avg_cost = avg_cost;
+                        changed = true;
+                    }
+                }
+                if changed {
                     st.save_and_sync();
                     st.repaint();
                 }
@@ -2178,48 +2348,62 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_SETCURSOR => {
             if (lparam & 0xFFFF) == 1 /* HTCLIENT */ {
-                if let Some(t) = st.hover_target {
-                    if t.is_button() {
-                        unsafe {
-                            SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
-                        }
-                        return 1;
+                let is_btn = cell
+                    .borrow()
+                    .hover_target
+                    .is_some_and(|t| t.is_button());
+                if is_btn {
+                    unsafe {
+                        SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
                     }
+                    return 1;
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_GETMINMAXINFO => {
+            let (min_x, min_y) = {
+                let st = cell.borrow();
+                (st.sc(230), st.sc(200))
+            };
             let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-            mmi.ptMinTrackSize.x = st.sc(230);
-            mmi.ptMinTrackSize.y = st.sc(200);
+            mmi.ptMinTrackSize.x = min_x;
+            mmi.ptMinTrackSize.y = min_y;
             0
         }
         WM_ACTIVATE => {
-            st.is_focused = (wparam & 0xFFFF) != 0;
-            st.sync_keep_awake();
+            {
+                let mut st = cell.borrow_mut();
+                st.is_focused = (wparam & 0xFFFF) != 0;
+                st.sync_keep_awake();
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SETFOCUS => {
+            let mut st = cell.borrow_mut();
             st.is_focused = true;
             st.sync_keep_awake();
             0
         }
         WM_KILLFOCUS => {
+            let mut st = cell.borrow_mut();
             st.is_focused = false;
             st.end_drag();
             st.sync_keep_awake();
             0
         }
         WM_CAPTURECHANGED => {
-            st.end_drag();
+            cell.borrow_mut().end_drag();
             0
         }
         WM_DPICHANGED => {
             let new_dpi = ((wparam & 0xFFFF) as u32).max(96);
-            if new_dpi != st.fonts.dpi {
-                st.fonts.destroy();
-                st.fonts = FontSet::new(new_dpi);
+            {
+                let mut st = cell.borrow_mut();
+                if new_dpi != st.fonts.dpi {
+                    st.fonts.destroy();
+                    st.fonts = FontSet::new(new_dpi);
+                }
             }
             if lparam != 0 {
                 let suggested = unsafe { *(lparam as *const RECT) };
@@ -2235,38 +2419,46 @@ unsafe extern "system" fn main_wndproc(
                     );
                 }
             }
-            st.update_floating_region();
-            st.repaint();
+            update_floating_region(cell);
+            cell.borrow().repaint();
             0
         }
         WM_SIZE => {
             let is_min = wparam == SIZE_MINIMIZED as usize;
-            if is_min != st.last_minimized {
-                st.last_minimized = is_min;
-                st.sync_keep_awake();
-                if let Some(w) = &st.worker {
-                    let _ = w.tx.send(WorkerCommand::SetMinimized(is_min));
+            {
+                let mut st = cell.borrow_mut();
+                if is_min != st.last_minimized {
+                    st.last_minimized = is_min;
+                    st.sync_keep_awake();
+                    if let Some(w) = &st.worker {
+                        let _ = w.tx.send(WorkerCommand::SetMinimized(is_min));
+                    }
+                }
+                if !is_min {
+                    st.capture_geometry();
                 }
             }
             if !is_min {
-                st.update_floating_region();
-                st.capture_geometry();
-                st.repaint();
+                update_floating_region(cell);
+                cell.borrow().repaint();
             }
             0
         }
         WM_MOVE => {
-            st.capture_geometry();
+            cell.borrow_mut().capture_geometry();
             0
         }
         WM_EXITSIZEMOVE => {
+            let mut st = cell.borrow_mut();
             st.capture_geometry();
             st.config.save();
             0
         }
         WM_MOUSEWHEEL => {
+            let mut st = cell.borrow_mut();
             let delta = ((wparam >> 16) as i16) as i32;
-            st.scroll_y = (st.scroll_y - delta / 3).clamp(0, st.max_scroll);
+            let step = st.sc(delta / 3);
+            st.scroll_y = (st.scroll_y - step).clamp(0, st.max_scroll);
             st.repaint();
             0
         }
@@ -2274,8 +2466,15 @@ unsafe extern "system" fn main_wndproc(
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
 
-            if !st.tracking_mouse {
-                st.tracking_mouse = true;
+            let need_track = {
+                let mut st = cell.borrow_mut();
+                let was = st.tracking_mouse;
+                if !was {
+                    st.tracking_mouse = true;
+                }
+                !was
+            };
+            if need_track {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -2287,6 +2486,7 @@ unsafe extern "system" fn main_wndproc(
                 }
             }
 
+            let mut st = cell.borrow_mut();
             if let Some(from_idx) = st.dragging_fx_idx {
                 if let Some(HitTarget::FxCard(to_idx) | HitTarget::FxDragHandle(to_idx)) =
                     st.hit_test(x, y)
@@ -2306,7 +2506,8 @@ unsafe extern "system" fn main_wndproc(
                 if let Some(
                     HitTarget::StockCard(to_idx)
                     | HitTarget::DragHandle(to_idx)
-                    | HitTarget::OpenQuote(to_idx),
+                    | HitTarget::OpenQuote(to_idx)
+                    | HitTarget::EditPos(to_idx),
                 ) = st.hit_test(x, y)
                 {
                     if from_idx != to_idx
@@ -2342,6 +2543,7 @@ unsafe extern "system" fn main_wndproc(
             0
         }
         WM_MOUSELEAVE => {
+            let mut st = cell.borrow_mut();
             st.tracking_mouse = false;
             if st.hover_target.is_some() || st.hover_card.is_some() {
                 st.hover_target = None;
@@ -2353,33 +2555,49 @@ unsafe extern "system" fn main_wndproc(
         WM_LBUTTONDOWN => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            match st.hit_test(x, y) {
-                Some(HitTarget::DragTitle) if st.config.view_mode == ViewMode::FloatingWidget => {
-                    unsafe {
-                        ReleaseCapture();
-                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-                    }
-                }
+            let (hit, is_floating) = {
+                let st = cell.borrow();
+                (st.hit_test(x, y), st.config.view_mode == ViewMode::FloatingWidget)
+            };
+            match hit {
+                Some(HitTarget::DragTitle) if is_floating => unsafe {
+                    ReleaseCapture();
+                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                },
                 Some(HitTarget::Mode(new_mode)) => {
-                    if st.config.view_mode != new_mode {
-                        st.capture_geometry();
-                        st.config.view_mode = new_mode;
-                        if new_mode == ViewMode::FloatingWidget {
-                            st.config.always_on_top = true;
+                    let changed = {
+                        let mut st = cell.borrow_mut();
+                        if st.config.view_mode != new_mode {
+                            st.capture_geometry();
+                            st.config.view_mode = new_mode;
+                            if new_mode == ViewMode::FloatingWidget {
+                                st.config.always_on_top = true;
+                            }
+                            true
+                        } else {
+                            false
                         }
-                        st.apply_window_style(true);
+                    };
+                    if changed {
+                        apply_window_style(cell, true);
+                        let mut st = cell.borrow_mut();
                         st.sync_keep_awake();
                         st.save_and_sync();
                         st.repaint();
                     }
                 }
                 Some(HitTarget::TogglePin) => {
-                    st.config.always_on_top = !st.config.always_on_top;
-                    st.apply_window_style(false);
+                    {
+                        let mut st = cell.borrow_mut();
+                        st.config.always_on_top = !st.config.always_on_top;
+                    }
+                    apply_window_style(cell, false);
+                    let st = cell.borrow();
                     st.save_and_sync();
                     st.repaint();
                 }
                 Some(HitTarget::Refresh) => {
+                    let mut st = cell.borrow_mut();
                     if let Some(w) = &st.worker {
                         let _ = w.tx.send(WorkerCommand::ForceRefresh);
                     }
@@ -2387,9 +2605,17 @@ unsafe extern "system" fn main_wndproc(
                     st.repaint();
                 }
                 Some(HitTarget::AddStock) => {
-                    if st.config.market_filter == MarketFilter::FxOnly {
-                        if let Some(pair) = open_add_fx_dialog(hwnd, &st.config) {
+                    let (is_fx, cfg_copy) = {
+                        let st = cell.borrow();
+                        (st.config.market_filter == MarketFilter::FxOnly, st.config.clone())
+                    };
+                    if is_fx {
+                        if let Some(pair) = open_add_fx_dialog(hwnd, &cfg_copy) {
+                            if unsafe { IsWindow(hwnd) } == 0 {
+                                return 0;
+                            }
                             let k = pair.key();
+                            let mut st = cell.borrow_mut();
                             if !st.config.fx_watchlist.iter().any(|x| x.key() == k) {
                                 st.config.fx_watchlist.push(pair);
                                 st.save_and_sync();
@@ -2397,8 +2623,9 @@ unsafe extern "system" fn main_wndproc(
                             }
                         }
                     } else {
-                        let added = open_add_stock_dialog(hwnd, &st.config);
-                        if !added.is_empty() {
+                        let added = open_add_stock_dialog(hwnd, &cfg_copy);
+                        if !added.is_empty() && unsafe { IsWindow(hwnd) } != 0 {
+                            let mut st = cell.borrow_mut();
                             for item in added {
                                 let k = item.key();
                                 if !st.config.watchlist.iter().any(|x| x.key() == k) {
@@ -2411,24 +2638,48 @@ unsafe extern "system" fn main_wndproc(
                     }
                 }
                 Some(HitTarget::Settings) => {
-                    let prev_check = st.config.last_update_check;
-                    if let Some(new_cfg) = open_settings_dialog(hwnd, &mut st.config) {
-                        st.config = new_cfg;
-                        st.apply_window_style(false);
+                    let mut cfg_copy = cell.borrow().config.clone();
+                    let prev_check = cfg_copy.last_update_check;
+                    if let Some(new_cfg) = open_settings_dialog(hwnd, &mut cfg_copy) {
+                        if unsafe { IsWindow(hwnd) } == 0 {
+                            return 0;
+                        }
+                        {
+                            let mut st = cell.borrow_mut();
+                            // 僅合併設定對話框可編輯欄位，保留自選清單與視窗位置記憶
+                            st.config.dark_mode = new_cfg.dark_mode;
+                            st.config.opacity = new_cfg.opacity;
+                            st.config.color_scheme = new_cfg.color_scheme;
+                            st.config.language = new_cfg.language;
+                            st.config.refresh_mode = new_cfg.refresh_mode;
+                            st.config.smart_market_hours = new_cfg.smart_market_hours;
+                            st.config.pause_when_minimized = new_cfg.pause_when_minimized;
+                            st.config.include_us_extended = new_cfg.include_us_extended;
+                            st.config.loss_alert_pct = new_cfg.loss_alert_pct;
+                            st.config.always_on_top = new_cfg.always_on_top;
+                            st.config.last_update_check = new_cfg.last_update_check;
+                        }
+                        apply_window_style(cell, false);
+                        let st = cell.borrow();
                         st.save_and_sync();
                         st.repaint();
-                    } else if st.config.last_update_check != prev_check {
+                    } else if cfg_copy.last_update_check != prev_check {
+                        let mut st = cell.borrow_mut();
+                        st.config.last_update_check = cfg_copy.last_update_check;
                         st.config.save();
                     }
                 }
                 Some(HitTarget::CloseApp) => unsafe {
-                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 },
                 Some(HitTarget::Filter(f)) => {
+                    let mut st = cell.borrow_mut();
                     if st.config.market_filter != f {
                         st.config.market_filter = f;
                         st.scroll_y = 0;
                         st.hover_card = None;
+                        st.hover_target = None;
+                        st.hits.clear();
                         st.error_text = None;
                         let needs_initial = match f {
                             MarketFilter::TwOnly => st
@@ -2453,74 +2704,89 @@ unsafe extern "system" fn main_wndproc(
                     }
                 }
                 Some(HitTarget::EditPos(idx)) => {
-                    st.open_edit_position(idx);
+                    open_edit_position(cell, idx);
                 }
                 Some(HitTarget::OpenQuote(idx)) => {
-                    if let Some(item) = st.config.watchlist.get(idx).cloned() {
-                        let initial_quote = st.quotes.get(&item.key()).cloned();
-                        open_stock_detail_window(hwnd, idx, item, initial_quote, st.config.clone());
+                    let detail_args = {
+                        let st = cell.borrow();
+                        st.config.watchlist.get(idx).cloned().map(|item| {
+                            let initial_quote = st.quotes.get(&item.key()).cloned();
+                            (item, initial_quote, st.config.clone())
+                        })
+                    };
+                    if let Some((item, initial_quote, cfg_copy)) = detail_args {
+                        open_stock_detail_window(hwnd, idx, item, initial_quote, cfg_copy);
                     }
                 }
                 Some(HitTarget::DragHandle(idx)) => {
-                    st.dragging_idx = Some(idx);
+                    cell.borrow_mut().dragging_idx = Some(idx);
                     unsafe {
                         SetCapture(hwnd);
                     }
-                    st.repaint();
+                    cell.borrow().repaint();
                 }
                 Some(HitTarget::FxConverterBar) => {
-                    st.open_fx_converter_for(None);
+                    open_fx_converter_for(cell, None);
                 }
                 Some(HitTarget::FxDragHandle(idx)) => {
-                    st.dragging_fx_idx = Some(idx);
+                    cell.borrow_mut().dragging_fx_idx = Some(idx);
                     unsafe {
                         SetCapture(hwnd);
                     }
-                    st.repaint();
+                    cell.borrow().repaint();
                 }
                 _ => {}
             }
             0
         }
         WM_LBUTTONUP => {
-            if st.dragging_idx.is_some() || st.dragging_fx_idx.is_some() {
+            let is_dragging = {
+                let st = cell.borrow();
+                st.dragging_idx.is_some() || st.dragging_fx_idx.is_some()
+            };
+            if is_dragging {
                 unsafe {
                     ReleaseCapture();
                 }
-                st.end_drag();
+                cell.borrow_mut().end_drag();
             }
             0
         }
         WM_LBUTTONDBLCLK => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            if let Some(HitTarget::StockCard(idx) | HitTarget::EditPos(idx)) = st.hit_test(x, y) {
-                st.open_edit_position(idx);
+            let hit = cell.borrow().hit_test(x, y);
+            if let Some(HitTarget::StockCard(idx) | HitTarget::EditPos(idx)) = hit {
+                open_edit_position(cell, idx);
             }
             0
         }
         WM_RBUTTONUP => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            match st.hit_test(x, y) {
+            let hit = cell.borrow().hit_test(x, y);
+            match hit {
                 Some(
                     HitTarget::StockCard(idx)
                     | HitTarget::EditPos(idx)
                     | HitTarget::OpenQuote(idx)
                     | HitTarget::DragHandle(idx),
                 ) => {
-                    st.show_context_menu(idx);
+                    show_context_menu(cell, idx);
                 }
                 Some(HitTarget::FxCard(idx) | HitTarget::FxDragHandle(idx)) => {
-                    st.show_fx_context_menu(idx);
+                    show_fx_context_menu(cell, idx);
                 }
                 _ => {}
             }
             0
         }
         WM_CLOSE => {
-            st.capture_geometry();
-            st.config.save();
+            {
+                let mut st = cell.borrow_mut();
+                st.capture_geometry();
+                st.config.save();
+            }
             unsafe {
                 DestroyWindow(hwnd);
             }
@@ -2528,16 +2794,26 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_DESTROY => {
             close_all_detail_windows();
-            if st.preventing_sleep {
-                st.preventing_sleep = false;
-                set_prevent_sleep(false);
+            {
+                let mut st = cell.borrow_mut();
+                if st.preventing_sleep {
+                    st.preventing_sleep = false;
+                    set_prevent_sleep(false);
+                }
+                if let Some(w) = &st.worker {
+                    let _ = w.tx.send(WorkerCommand::Shutdown);
+                }
+                st.fonts.destroy();
             }
-            if let Some(w) = &st.worker {
-                let _ = w.tx.send(WorkerCommand::Shutdown);
-            }
-            st.fonts.destroy();
             unsafe {
                 PostQuitMessage(0);
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Rc::from_raw(ptr));
             }
             0
         }
@@ -2601,7 +2877,7 @@ pub fn run_win32_app() {
         let dpi = GetDpiForWindow(hwnd).max(96);
         let fonts = FontSet::new(dpi);
 
-        let mut state = Box::new(AppState {
+        let mut state = AppState {
             hwnd,
             config: initial_cfg.clone(),
             quotes: HashMap::new(),
@@ -2626,15 +2902,9 @@ pub fn run_win32_app() {
             last_minimized: false,
             is_focused: false,
             preventing_sleep: false,
-        });
+        };
 
         state.worker = Some(QuoteWorker::spawn(initial_cfg, hwnd as usize));
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut AppState) as isize);
-
-        state.apply_window_style(true);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-        state.repaint();
 
         // 啟動時若非 Microsoft Store 版且已超過 1 個月未曾檢查更新，於背景主動檢查
         let now_ts = Utc::now().timestamp();
@@ -2647,14 +2917,22 @@ pub fn run_win32_app() {
             thread::spawn(move || {
                 let res = check_for_updates(env!("CARGO_PKG_VERSION"));
                 let _ = tx.send(res);
-                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    hwnd_num as HWND,
-                    WM_APP_AUTO_UPDATE,
-                    0,
-                    0,
-                );
+                PostMessageW(hwnd_num as HWND, WM_APP_AUTO_UPDATE, 0, 0);
             });
         }
+
+        let state_rc = Rc::new(RefCell::new(state));
+        let state_ptr = Rc::into_raw(Rc::clone(&state_rc));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        {
+            apply_window_style(&state_rc, true);
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            if IsWindow(hwnd) != 0 {
+                state_rc.borrow().repaint();
+            }
+        }
+        drop(state_rc);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
