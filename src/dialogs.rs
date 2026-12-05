@@ -605,10 +605,26 @@ const ID_ADD_CLOSE: i32 = 210;
 struct AddStockState {
     lang: Lang,
     theme: DlgTheme,
+    existing_keys: Vec<String>,
     added: Vec<StockItem>,
     results: Vec<SearchResult>,
     search_rx: Option<Receiver<Result<Vec<SearchResult>, String>>>,
     done: AtomicBool,
+}
+
+fn try_push_stock(hwnd: HWND, st: &mut AddStockState, item: StockItem) {
+    let key = item.key();
+    if st.existing_keys.iter().any(|k| k == &key) {
+        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.add_err_duplicate());
+        let msg = to_wide(st.lang.add_err_duplicate());
+        let ttl = to_wide(st.lang.add_title());
+        unsafe {
+            MessageBoxW(hwnd, msg.as_ptr(), ttl.as_ptr(), MB_OK | MB_ICONWARNING);
+        }
+        return;
+    }
+    st.added.push(item);
+    st.done.store(true, Ordering::Release);
 }
 
 unsafe extern "system" fn add_stock_wndproc(
@@ -720,14 +736,17 @@ unsafe extern "system" fn add_stock_wndproc(
                         .parse::<f64>()
                         .unwrap_or(0.0)
                         .max(0.0);
-                    st.added.push(StockItem {
-                        symbol: sym,
-                        name,
-                        market: mkt,
-                        shares,
-                        avg_cost,
-                    });
-                    st.done.store(true, Ordering::Release);
+                    try_push_stock(
+                        hwnd,
+                        st,
+                        StockItem {
+                            symbol: sym,
+                            name,
+                            market: mkt,
+                            shares,
+                            avg_cost,
+                        },
+                    );
                 }
             } else if id == ID_ADD_LIST && (code == LBN_DBLCLK || code == LBN_SELCHANGE) {
                 let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
@@ -747,14 +766,14 @@ unsafe extern "system" fn add_stock_wndproc(
                             .parse::<f64>()
                             .unwrap_or(0.0)
                             .max(0.0);
-                        st.added.push(StockItem {
+                        let item = StockItem {
                             symbol: r.symbol.clone(),
                             name: r.name.clone(),
                             market: r.market,
                             shares,
                             avg_cost,
-                        });
-                        st.done.store(true, Ordering::Release);
+                        };
+                        try_push_stock(hwnd, st, item);
                     } else {
                         set_ctrl_text(hwnd, ID_ADD_SYM, &r.symbol);
                         set_ctrl_text(hwnd, ID_ADD_NAME, &r.name);
@@ -1000,6 +1019,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
     let mut state = Box::new(AddStockState {
         lang,
         theme: DlgTheme::new(cfg.dark_mode),
+        existing_keys: cfg.watchlist.iter().map(|s| s.key()).collect(),
         added: Vec::new(),
         results: Vec::new(),
         search_rx: None,

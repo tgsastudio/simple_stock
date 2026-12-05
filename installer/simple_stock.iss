@@ -1,4 +1,4 @@
-[Setup]
+﻿[Setup]
 AppId={{8E9B7D4C-4B6E-4A2D-9C1F-51A2B3C4D5E6}
 AppName=Stock TW
 AppVersion=1.4.3
@@ -17,20 +17,22 @@ SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
 ArchitecturesInstallIn64BitMode=x64compatible
-ShowLanguageDialog=auto
+ShowLanguageDialog=no
 ; Seamless in-place upgrade via Windows Restart Manager (no taskkill heuristics)
 AppMutex=Local\simple_stock_app_mutex
 UsePreviousAppDir=yes
 UsePreviousGroup=yes
 UsePreviousTasks=yes
-UsePreviousLanguage=yes
+UsePreviousLanguage=no
 CloseApplications=yes
 CloseApplicationsFilter=*.exe
 RestartApplications=no
 
 [Languages]
-Name: "chinesetraditional"; MessagesFile: "ChineseTraditional.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesetraditional"; MessagesFile: "ChineseTraditional.isl"
+Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [CustomMessages]
 english.StartupTask=Start Stock TW automatically when Windows starts
@@ -40,6 +42,7 @@ english.DeleteDataTitle=Uninstall
 english.DeleteDataPrompt=Do you also want to delete your saved watchlist, holdings, and settings?%n%nChoose "Keep Data" to keep your encrypted data so it will be automatically loaded if you reinstall Stock TW later.
 english.DeleteDataBtn=Delete Data
 english.KeepDataBtn=Keep Data
+
 chinesetraditional.StartupTask=開機時自動啟動 Stock TW
 chinesetraditional.StartupGroup=啟動選項:
 chinesetraditional.UpgradeNote=偵測到已安裝舊版 Stock TW (%1)。繼續安裝將會直接覆蓋升級，並完整保留您的自選股與持股設定。
@@ -47,6 +50,22 @@ chinesetraditional.DeleteDataTitle=解除安裝
 chinesetraditional.DeleteDataPrompt=是否要一併刪除已儲存的自選股、持股成本與個人化設定？%n%n選擇「保留資料」將會保留您的加密資料，未來重新安裝 Stock TW 時會自動載入。
 chinesetraditional.DeleteDataBtn=刪除資料
 chinesetraditional.KeepDataBtn=保留資料
+
+chinesesimplified.StartupTask=开机时自动启动 Stock TW
+chinesesimplified.StartupGroup=启动选项:
+chinesesimplified.UpgradeNote=检测到已安装旧版 Stock TW (%1)。继续安装将会直接覆盖升级，并完整保留您的自选股与持股设置。
+chinesesimplified.DeleteDataTitle=卸载
+chinesesimplified.DeleteDataPrompt=是否要一并删除已保存的自选股、持股成本与个性化设置？%n%n选择“保留数据”将会保留您的加密数据，未来重新安装 Stock TW 时会自动加载。
+chinesesimplified.DeleteDataBtn=删除数据
+chinesesimplified.KeepDataBtn=保留数据
+
+japanese.StartupTask=Windows 起動時に Stock TW を自動起動する
+japanese.StartupGroup=スタートアップオプション:
+japanese.UpgradeNote=旧バージョンの Stock TW (%1) が検出されました。続行すると上書きアップグレードされ、ウォッチリストと保有設定はそのまま保持されます。
+japanese.DeleteDataTitle=アンインストール
+japanese.DeleteDataPrompt=保存されているウォッチリスト、保有コスト、および個人設定も削除しますか？%n%n「データを保持」を選択すると暗号化データが保持され、次回 Stock TW を再インストールした際に自動的に読み込まれます。
+japanese.DeleteDataBtn=データを削除
+japanese.KeepDataBtn=データを保持
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"

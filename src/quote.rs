@@ -649,7 +649,7 @@ pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, String> {
         })
         .collect();
     let url = format!(
-        "https://query1.finance.yahoo.com/v1/finance/search?q={encoded}&quotesCount=8&newsCount=0"
+        "https://query1.finance.yahoo.com/v1/finance/search?q={encoded}&quotesCount=8&newsCount=0&lang=zh-Hant-TW&region=TW"
     );
 
     let resp = agent
@@ -662,6 +662,13 @@ pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, String> {
 
     let mut out = Vec::new();
     if let Some(arr) = body.get("quotes").and_then(|v| v.as_array()) {
+        let pick_str = |q: &Value, key: &str| -> Option<String> {
+            q.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
         for q in arr {
             let raw_sym = match q.get("symbol").and_then(|v| v.as_str()) {
                 Some(s) => s,
@@ -673,17 +680,14 @@ pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let name = q
-                .get("shortname")
-                .or_else(|| q.get("longname"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(raw_sym)
-                .to_string();
 
             if let Some(code) = raw_sym
                 .strip_suffix(".TW")
                 .or_else(|| raw_sym.strip_suffix(".TWO"))
             {
+                let name = pick_str(q, "longname")
+                    .or_else(|| pick_str(q, "shortname"))
+                    .unwrap_or_else(|| raw_sym.to_string());
                 out.push(SearchResult {
                     symbol: code.to_uppercase(),
                     name,
@@ -691,6 +695,9 @@ pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, String> {
                     exchange,
                 });
             } else if !raw_sym.contains('.') {
+                let name = pick_str(q, "shortname")
+                    .or_else(|| pick_str(q, "longname"))
+                    .unwrap_or_else(|| raw_sym.to_string());
                 out.push(SearchResult {
                     symbol: raw_sym.to_uppercase(),
                     name,

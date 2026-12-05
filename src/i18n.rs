@@ -1140,6 +1140,15 @@ impl Lang {
         }
     }
 
+    pub fn add_err_duplicate(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "此股票已在自選股清單中",
+            Lang::ZhCn => "此股票已在自选股列表中",
+            Lang::En => "This stock is already in your watchlist",
+            Lang::Ja => "この銘柄は既にウォッチリストに追加されています",
+        }
+    }
+
     pub fn fx_rate_unavailable(self) -> &'static str {
         match self {
             Lang::ZhTw => "尚無即時匯率資料，請稍候或按刷新",
