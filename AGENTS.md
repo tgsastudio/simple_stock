@@ -69,7 +69,13 @@
 
 ## 4. 檢查與驗證流程（Verification Checklist）
 
-### A. 自動化全功能 Win32 E2E 測試（必跑）
+> **E2E 執行政策（重要）**：Agent 與使用者執行於同一個互動桌面 session（無管理員權限、無 Sandbox／VM），
+> Win32 GUI E2E 一定會在使用者桌面上跳出視窗並快速切換 UI。因此：
+> - **預設只跑** `cargo build --release --offline` + `cargo test`（完全不碰使用者桌面）。
+> - **E2E 僅在**「重大 UI／功能變更」或「Release 前」執行，且**必須先取得使用者同意**（可指定時段）。
+> - 執行 E2E 前先確認 `simple_stock.exe` 已關閉；結束後重開程式並回報結果。
+
+### A. 自動化全功能 Win32 E2E 測試（重大變更／Release 前，需使用者同意）
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "D:\dev\projects\stock widget\tests\e2e_win32.ps1"
 ```
