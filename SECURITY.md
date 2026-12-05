@@ -36,7 +36,7 @@
 ## 安全設計
 
 - **不收集資料**：無帳號、無追蹤、無廣告，不上傳自選股、持股或任何個人資料。
-- **本機加密**：設定與持股以 Windows DPAPI 加密儲存於 `%APPDATA%\tgsastudio\simple_stock\config\config.dat`，檔案不含明文。
+- **本機加密**：設定與持股以 Windows DPAPI 加密儲存，檔案不含明文。
 - **唯讀網路請求**：僅對公開報價與匯率端點（TWSE／TPEx、鉅亨網、Yahoo Finance）及 GitHub Releases 發出唯讀 HTTPS 請求。
 - **不要求管理員權限**：`asInvoker` 執行、安裝程式 `PrivilegesRequired=lowest`，不觸發 UAC 提權。
 - **可驗證的發布**：所有安裝檔皆由 GitHub Actions 以公開原始碼編譯，並隨附 `SHA256SUMS.txt` 供比對。
