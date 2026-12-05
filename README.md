@@ -13,8 +13,6 @@
 
 ![Stock TW 主視窗與當日走勢詳情視窗](assets/showcase.png)
 
-**不到 1 MB 執行檔 · 6–8 MB 記憶體 · 待機 0% CPU · 加密本機儲存 · 是想要快速看盤又注重隱私的好選擇**
-
 </div>
 
 ---
@@ -25,6 +23,15 @@
 - 支援**舊版無痛覆蓋升級**，自動保留已儲存的自選股、持股成本與個人化設定。
 - 解除安裝時可自由選擇**保留或刪除**個人設定資料（選擇保留後，未來重新安裝會自動載入）。
 
+## Windows SmartScreen 提示說明與檔案驗證
+本專案為免費開源個人專案，目前尚未購買商業程式碼簽章憑證，因此初次執行安裝檔時，Windows Defender SmartScreen 可能會顯示「Windows 已保護您的電腦」提示：
+
+1. 點擊提示視窗中的 **「其他資訊（More info）」** → **「仍要執行（Run anyway）」** 即可正常安裝。
+2. 每次 GitHub Release 皆由 GitHub Actions 公開原始碼自動編譯打包，並隨附 `SHA256SUMS.txt`，您可在 PowerShell 中驗證下載檔案完整性：
+   ```powershell
+   Get-FileHash .\StockTW-Setup-x64-v1.4.3.exe -Algorithm SHA256
+   ```
+
 ## 核心特色
 - **極致輕量省電**：純原生 Win32 GDI 雙緩衝繪製（支援深/淺色主題與高 DPI），執行檔約 **0.9 MB**、記憶體僅 **6–8 MB**、待機 CPU 接近 **0%**。
 - **台美股免登入即時報價**：台股（上市/上櫃/ETF）與美股（NASDAQ/NYSE/ETF/指數）開箱即用，無須帳號或 API Key，0資料收集上傳。
@@ -33,31 +40,6 @@
 - **標準 / 浮動雙模式**：支援桌面浮動小工具（25%–100% 透明度與置頂）、市場分頁、拖曳排序與多螢幕位置自動記憶。
 - **持股管理與即時損益**：支援線上搜尋加股，並依現價即時計算單檔與總投資組合（TWD / USD）未實現損益與報酬率。
 - **智慧省電與隱私安全**：台美股與外匯 24/5 開盤時段自動感知、休市與最小化自動暫停；設定與持股採 **Windows DPAPI** 本機加密儲存，支援 4 國語系（繁中 / 簡中 / 英文 / 日文，不符預設英文）與開機自動啟動。
-
-## 建置與測試（開發者）
-```powershell
-# 編譯 Release 最佳化版本
-cargo build --release
-
-# 執行單元測試（DPAPI 加解密 + 台美股即時報價與收益計算）
-cargo test -- --nocapture
-
-# 執行 10 項全功能自動化 Win32 E2E 測試（自動備份與還原個人設定檔）
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\e2e_win32.ps1
-
-# 使用 Inno Setup 打包 Windows 安裝檔（輸出至 dist/）
-ISCC.exe installer\simple_stock.iss
-```
-
-## Windows SmartScreen 提示說明與檔案驗證
-
-本專案為免費開源個人專案，目前尚未購買商業程式碼簽章憑證，因此初次執行安裝檔時，Windows Defender SmartScreen 可能會顯示「Windows 已保護您的電腦」提示：
-
-1. 點擊提示視窗中的 **「其他資訊（More info）」** → **「仍要執行（Run anyway）」** 即可正常安裝。
-2. 每次 GitHub Release 皆由 GitHub Actions 公開原始碼自動編譯打包，並隨附 `SHA256SUMS.txt`，您可在 PowerShell 中驗證下載檔案完整性：
-   ```powershell
-   Get-FileHash .\StockTW-Setup-x64-v1.4.3.exe -Algorithm SHA256
-   ```
 
 ## Privacy Notice & License
 
