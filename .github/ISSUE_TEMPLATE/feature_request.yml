@@ -1,0 +1,33 @@
+name: ✨ 功能建議 (Feature Request)
+description: 提出新功能構想或現有介面／體驗改善建議
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感謝您的建議！請簡述您的構想與使用情境。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 功能建議內容
+      description: 請清楚描述您希望新增或改善的功能
+    validations:
+      required: true
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: 使用情境與原因
+      description: 這個功能能解決什麼問題，或在什麼情境下會對您有幫助？
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 補充說明或參考示意 (選填)
+      description: 如有其他想法或參考截圖，歡迎一併附上
+    validations:
+      required: false

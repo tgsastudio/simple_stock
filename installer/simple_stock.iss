@@ -36,11 +36,17 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 english.StartupTask=Start Stock TW automatically when Windows starts
 english.StartupGroup=Startup Options:
 english.UpgradeNote=An existing version of Stock TW was detected (%1). Continuing will upgrade in-place while keeping your watchlist and settings.
-english.DeleteDataPrompt=Do you also want to delete your saved watchlist, holdings, and settings?%n%nChoose "No" to keep your data so it will be automatically loaded if you reinstall Stock TW later.
+english.DeleteDataTitle=Uninstall
+english.DeleteDataPrompt=Do you also want to delete your saved watchlist, holdings, and settings?%n%nChoose "Keep Data" to keep your encrypted data so it will be automatically loaded if you reinstall Stock TW later.
+english.DeleteDataBtn=Delete Data
+english.KeepDataBtn=Keep Data
 chinesetraditional.StartupTask=開機時自動啟動 Stock TW
 chinesetraditional.StartupGroup=啟動選項:
 chinesetraditional.UpgradeNote=偵測到已安裝舊版 Stock TW (%1)。繼續安裝將會直接覆蓋升級，並完整保留您的自選股與持股設定。
-chinesetraditional.DeleteDataPrompt=是否要一併刪除已儲存的自選股、持股成本與個人化設定？%n%n選擇「否」將會保留您的加密資料，未來重新安裝 Stock TW 時會自動載入。
+chinesetraditional.DeleteDataTitle=解除安裝
+chinesetraditional.DeleteDataPrompt=是否要一併刪除已儲存的自選股、持股成本與個人化設定？%n%n選擇「保留資料」將會保留您的加密資料，未來重新安裝 Stock TW 時會自動載入。
+chinesetraditional.DeleteDataBtn=刪除資料
+chinesetraditional.KeepDataBtn=保留資料
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -87,6 +93,114 @@ begin
   end;
 end;
 
+function ConfirmDeleteUserData(): Boolean;
+var
+  Form: TSetupForm;
+  TopPanel: TPanel;
+  BottomPanel: TPanel;
+  SepLine: TBevel;
+  IconImg: TBitmapImage;
+  PromptLabel: TNewStaticText;
+  DeleteBtn: TNewButton;
+  KeepBtn: TNewButton;
+  IconSize: Integer;
+  ContentHeight: Integer;
+  TextW: Integer;
+  TextH: Integer;
+  R: TRect;
+begin
+  Result := False;
+  Form := CreateCustomForm(ScaleX(430), ScaleY(145), False, True);
+  try
+    Form.Caption := CustomMessage('DeleteDataTitle');
+    Form.BorderStyle := bsDialog;
+    Form.Position := poScreenCenter;
+    Form.Color := clWindow;
+
+    BottomPanel := TPanel.Create(Form);
+    BottomPanel.Parent := Form;
+    BottomPanel.Align := alBottom;
+    BottomPanel.Height := ScaleY(46);
+    BottomPanel.Color := clBtnFace;
+    BottomPanel.BevelOuter := bvNone;
+
+    SepLine := TBevel.Create(Form);
+    SepLine.Parent := BottomPanel;
+    SepLine.Align := alTop;
+    SepLine.Height := ScaleY(1);
+    SepLine.Shape := bsTopLine;
+
+    TopPanel := TPanel.Create(Form);
+    TopPanel.Parent := Form;
+    TopPanel.Align := alClient;
+    TopPanel.Color := clWindow;
+    TopPanel.BevelOuter := bvNone;
+
+    IconSize := ScaleX(32);
+    IconImg := TBitmapImage.Create(Form);
+    IconImg.Parent := TopPanel;
+    IconImg.SetBounds(ScaleX(22), ScaleY(24), IconSize, IconSize);
+    IconImg.Bitmap.Width := IconSize;
+    IconImg.Bitmap.Height := IconSize;
+    R.Left := 0;
+    R.Top := 0;
+    R.Right := IconSize;
+    R.Bottom := IconSize;
+    IconImg.Bitmap.Canvas.Brush.Color := clWindow;
+    IconImg.Bitmap.Canvas.FillRect(R);
+    IconImg.Bitmap.Canvas.Brush.Color := $00D77800;
+    IconImg.Bitmap.Canvas.Pen.Color := $00D77800;
+    IconImg.Bitmap.Canvas.Ellipse(0, 0, IconSize, IconSize);
+    IconImg.Bitmap.Canvas.Font.Name := 'Segoe UI';
+    IconImg.Bitmap.Canvas.Font.Size := 16;
+    IconImg.Bitmap.Canvas.Font.Style := [fsBold];
+    IconImg.Bitmap.Canvas.Font.Color := clWhite;
+    IconImg.Bitmap.Canvas.Brush.Style := bsClear;
+    TextW := IconImg.Bitmap.Canvas.TextWidth('?');
+    TextH := IconImg.Bitmap.Canvas.TextHeight('?');
+    IconImg.Bitmap.Canvas.TextOut((IconSize - TextW) div 2, (IconSize - TextH) div 2 - ScaleY(1), '?');
+
+    PromptLabel := TNewStaticText.Create(Form);
+    PromptLabel.Parent := TopPanel;
+    PromptLabel.Left := ScaleX(68);
+    PromptLabel.Top := ScaleY(24);
+    PromptLabel.Width := Form.ClientWidth - ScaleX(88);
+    PromptLabel.WordWrap := True;
+    PromptLabel.AutoSize := True;
+    PromptLabel.Caption := CustomMessage('DeleteDataPrompt');
+
+    ContentHeight := PromptLabel.Top + PromptLabel.Height + ScaleY(24);
+    if ContentHeight < ScaleY(96) then
+      ContentHeight := ScaleY(96);
+    Form.ClientHeight := ContentHeight + BottomPanel.Height;
+
+    KeepBtn := TNewButton.Create(Form);
+    KeepBtn.Parent := BottomPanel;
+    KeepBtn.Caption := CustomMessage('KeepDataBtn');
+    KeepBtn.Width := ScaleX(90);
+    KeepBtn.Height := ScaleY(26);
+    KeepBtn.Left := Form.ClientWidth - KeepBtn.Width - ScaleX(14);
+    KeepBtn.Top := ScaleY(10);
+    KeepBtn.ModalResult := mrNo;
+    KeepBtn.Cancel := True;
+    KeepBtn.Default := True;
+
+    DeleteBtn := TNewButton.Create(Form);
+    DeleteBtn.Parent := BottomPanel;
+    DeleteBtn.Caption := CustomMessage('DeleteDataBtn');
+    DeleteBtn.Width := ScaleX(90);
+    DeleteBtn.Height := ScaleY(26);
+    DeleteBtn.Left := KeepBtn.Left - DeleteBtn.Width - ScaleX(10);
+    DeleteBtn.Top := ScaleY(10);
+    DeleteBtn.ModalResult := mrYes;
+
+    Form.ActiveControl := KeepBtn;
+    Result := (Form.ShowModal = mrYes);
+  finally
+    Form.Free;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   AppDataDir: String;
@@ -103,7 +217,7 @@ begin
 
     if DirExists(AppDataDir) or FileExists(PortableDat) or FileExists(PortableJson) then
     begin
-      if MsgBox(CustomMessage('DeleteDataPrompt'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      if ConfirmDeleteUserData() then
       begin
         if DirExists(AppDataDir) then
           DelTree(AppDataDir, True, True, True);

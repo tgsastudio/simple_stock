@@ -1,0 +1,67 @@
+name: 🐛 問題回報 (Bug Report)
+description: 回報程式異常、畫面顯示問題或報價錯誤
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感謝回報問題！請盡可能提供以下資訊，這能幫助我們更快定位並修復問題。
+
+  - type: input
+    id: version
+    attributes:
+      label: Stock TW 版本
+      description: 可在「設定 → 關於」查看目前版本號
+      placeholder: 例如：v1.4.3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: windows_version
+    attributes:
+      label: Windows 作業系統
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - 其他 (請於下方補充)
+    validations:
+      required: true
+
+  - type: input
+    id: dpi
+    attributes:
+      label: 螢幕縮放比例 (選填)
+      description: 若為介面排版或模糊問題，請提供 Windows 顯示設定中的縮放比例
+      placeholder: 例如：100%、150%、200%
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 問題描述
+      description: 請說明實際發生的狀況，以及您預期的正常行為
+      placeholder: 例如：切換到浮動模式後，視窗位置沒有記住...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 重現步驟 (選填)
+      description: 請列出觸發此問題的操作步驟
+      placeholder: |
+        1. 開啟 Stock TW
+        2. 點擊「...」
+        3. 觀察到異常狀況
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 截圖或補充資訊 (選填)
+      description: 可直接將畫面截圖拖曳貼到此欄位（請注意遮蔽個人隱私資訊）
+    validations:
+      required: false
