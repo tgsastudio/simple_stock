@@ -64,6 +64,46 @@ impl StockItem {
         }
         Some((profit, pct))
     }
+
+    /// 判斷即時報價名稱是否應回寫更新存檔內的股票名稱（例如補齊空白／代號，或將台股舊存檔英文名升級為中文名）
+    pub fn should_sync_quote_name(&self, quote_name: &str) -> bool {
+        let q = quote_name.trim();
+        if q.is_empty() || q.eq_ignore_ascii_case(&self.symbol) {
+            return false;
+        }
+        let cur = self.name.trim();
+        if cur.is_empty() || cur.eq_ignore_ascii_case(&self.symbol) {
+            return true;
+        }
+        self.market == Market::Tw && cur.is_ascii() && !q.is_ascii()
+    }
+
+    /// 依市場與資料來源優先順序決定顯示名稱（台股優先含中文名稱，其次報價／存檔／走勢圖名稱）
+    pub fn resolve_display_name<'a>(
+        &'a self,
+        quote_name: Option<&'a str>,
+        chart_name: Option<&'a str>,
+    ) -> &'a str {
+        let valid = |s: &str| {
+            let t = s.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case(&self.symbol)
+        };
+        let candidates = [quote_name, Some(self.name.as_str()), chart_name];
+
+        if self.market == Market::Tw {
+            for cand in candidates.into_iter().flatten() {
+                if valid(cand) && !cand.is_ascii() {
+                    return cand.trim();
+                }
+            }
+        }
+        for cand in candidates.into_iter().flatten() {
+            if valid(cand) {
+                return cand.trim();
+            }
+        }
+        self.name.as_str()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,5 +515,97 @@ mod tests {
 
         let ovf_item = StockItem { symbol: "2330".into(), name: "TSMC".into(), market: Market::Tw, shares: 1e308, avg_cost: 1e10 };
         assert_eq!(ovf_item.pnl(1000.0), None);
+    }
+
+    #[test]
+    fn stock_name_sync_and_display_priority_matrix() {
+        // 1. 空白或僅有代號的新股：收到有效報價名稱應自動補全
+        let new_tw = StockItem { symbol: "0050".into(), name: "0050".into(), market: Market::Tw, shares: 0.0, avg_cost: 0.0 };
+        assert!(new_tw.should_sync_quote_name("元大台灣50"));
+        assert!(!new_tw.should_sync_quote_name(""));
+        assert!(!new_tw.should_sync_quote_name("0050"));
+
+        // 2. 舊存檔殘留純英文名稱的台股：收到中文報價應升級為中文，且顯示時優先中文
+        let legacy_tw = StockItem {
+            symbol: "00406A".into(),
+            name: "CTBC INVESTMENTS CO LTD CTBC TA".into(),
+            market: Market::Tw,
+            shares: 10000.0,
+            avg_cost: 6.85,
+        };
+        assert!(legacy_tw.should_sync_quote_name("主動中信台灣收益"));
+        assert!(!legacy_tw.should_sync_quote_name("CTBC INVESTMENTS"));
+        assert_eq!(
+            legacy_tw.resolve_display_name(Some("主動中信台灣收益"), Some("CTBC INVESTMENTS")),
+            "主動中信台灣收益"
+        );
+
+        // 3. 存檔已經是中文、chart 回傳英文、報價尚未取得：仍保留中文名稱
+        let zh_tw = StockItem {
+            symbol: "00406A".into(),
+            name: "主動中信台灣收益".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        assert!(!zh_tw.should_sync_quote_name("CTBC INVESTMENTS"));
+        assert_eq!(
+            zh_tw.resolve_display_name(None, Some("CTBC INVESTMENTS")),
+            "主動中信台灣收益"
+        );
+
+        // 4. 離線且皆無名稱：退回代號本身
+        let empty_tw = StockItem { symbol: "2454".into(), name: "2454".into(), market: Market::Tw, shares: 0.0, avg_cost: 0.0 };
+        assert_eq!(empty_tw.resolve_display_name(None, None), "2454");
+
+        // 5. 美股情境：依報價 -> 存檔 -> chart 順序取有效英文名，不誤判中文
+        let us_item = StockItem { symbol: "NVDA".into(), name: "NVDA".into(), market: Market::Us, shares: 0.0, avg_cost: 0.0 };
+        assert!(us_item.should_sync_quote_name("NVIDIA Corporation"));
+        assert_eq!(
+            us_item.resolve_display_name(Some("NVIDIA"), Some("NVIDIA Corporation")),
+            "NVIDIA"
+        );
+        assert_eq!(
+            us_item.resolve_display_name(None, Some("NVIDIA Corporation")),
+            "NVIDIA Corporation"
+        );
+    }
+
+    #[test]
+    fn legacy_config_migration_and_negative_window_coords() {
+        let json = r#"{
+            "view_mode": "Sidebar",
+            "market_filter": "All",
+            "language": "Ko",
+            "window_standard": { "x": -8, "y": -8, "width": 480, "height": 560 },
+            "window_floating": { "x": -1920, "y": 120, "width": 420, "height": 480 }
+        }"#;
+        let mut cfg: AppConfig = serde_json::from_str(json).expect("legacy config parse failed");
+        assert_eq!(cfg.view_mode, ViewMode::Standard);
+        assert_eq!(cfg.market_filter, MarketFilter::TwOnly);
+        assert_eq!(cfg.language, LanguageSetting::En);
+        assert_eq!(cfg.window_rect_for(ViewMode::Standard).map(|r| (r.x, r.y)), Some((-8.0, -8.0)));
+        assert_eq!(cfg.window_rect_for(ViewMode::FloatingWidget).map(|r| (r.x, r.y)), Some((-1920.0, 120.0)));
+
+        cfg.set_window_rect_for(ViewMode::Standard, WindowRect { x: -12.0, y: 0.0, width: 500.0, height: 600.0 });
+        assert_eq!(cfg.window_rect_for(ViewMode::Standard).map(|r| r.x), Some(-12.0));
+    }
+
+    #[test]
+    fn stock_item_key_and_position_boundaries() {
+        let tw = StockItem { symbol: "2330".into(), name: "台積電".into(), market: Market::Tw, shares: 0.0, avg_cost: 0.0 };
+        let us = StockItem { symbol: "2330".into(), name: "2330".into(), market: Market::Us, shares: 0.0, avg_cost: 0.0 };
+        // 不同市場相同代號不可互擋
+        assert_ne!(tw.key(), us.key());
+
+        // 無持股或負數邊界
+        assert!(!tw.has_position());
+        assert_eq!(tw.pnl(1000.0), None);
+        let neg_shares = StockItem { shares: -10.0, avg_cost: 100.0, ..tw.clone() };
+        assert!(!neg_shares.has_position());
+        assert_eq!(neg_shares.pnl(120.0), None);
+        let zero_cost = StockItem { shares: 10.0, avg_cost: 0.0, ..tw.clone() };
+        assert!(!zero_cost.has_position());
+        assert_eq!(zero_cost.pnl(120.0), None);
     }
 }

@@ -167,6 +167,21 @@ try {
     if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 3000)) { throw "FAIL: Add Stock dialog did not close after adding!" }
     Write-Host "[PASS] 4. Added stock 2454 with position (100 @ 1000) and saved"
 
+    # 4b. 重複加入已存在的 2454 應被阻擋並彈出提示，且不關閉新增視窗
+    ClickAt $main $c.AddX $c.TopY
+    $addDup = Wait-Window "StockTW_AddStockDlg_v2" 4000
+    if ($addDup -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog did not reopen for duplicate test!" }
+    SetCtrlText $addDup 201 "2454"
+    [void][E2EFull.U32]::PostMessageW($addDup, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
+    $msgBox = Wait-Window "#32770" 3000
+    if ($msgBox -eq [IntPtr]::Zero) { throw "FAIL: Duplicate stock warning MessageBox did not appear!" }
+    [void][E2EFull.U32]::PostMessageW($msgBox, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE MessageBox
+    Start-Sleep -Milliseconds 250
+    if ((Wait-Window "StockTW_AddStockDlg_v2" 500) -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog closed unexpectedly on duplicate!" }
+    [void][E2EFull.U32]::PostMessageW($addDup, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE AddStockDlg
+    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 3000)) { throw "FAIL: Add Stock dialog did not close!" }
+    Write-Host "[PASS] 4b. Duplicate stock 2454 blocked with warning dialog"
+
     # 5. 新增自選股（線上搜尋 MSFT + Esc 鍵關閉）
     ClickAt $main $c.AddX $c.TopY
     $addDlg2 = Wait-Window "StockTW_AddStockDlg_v2" 4000

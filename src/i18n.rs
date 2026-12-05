@@ -255,14 +255,6 @@ impl Lang {
             Lang::Ja => "米国株 (US)",
         }
     }
-    pub fn label_name_short(self) -> &'static str {
-        match self {
-            Lang::ZhTw => "名稱 (選填)：",
-            Lang::ZhCn => "名称 (选填)：",
-            Lang::En => "Name (opt):",
-            Lang::Ja => "名称 (任意)：",
-        }
-    }
     pub fn btn_add_direct(self) -> &'static str {
         match self {
             Lang::ZhTw => "直接加入自選股",
@@ -781,6 +773,15 @@ impl Lang {
         }
     }
 
+    pub fn detail_window_title_closed(self, sym: &str, name: &str) -> String {
+        match self {
+            Lang::ZhTw => format!("{sym} {name} — 個股詳情與最近交易日走勢"),
+            Lang::ZhCn => format!("{sym} {name} — 个股详情与最近交易日走势"),
+            Lang::En => format!("{sym} {name} — Stock Detail & Last Session"),
+            Lang::Ja => format!("{sym} {name} — 銘柄詳細・直近取引日"),
+        }
+    }
+
     pub fn market_open_badge(self) -> &'static str {
         match self {
             Lang::ZhTw => "開市中",
@@ -891,6 +892,24 @@ impl Lang {
             Lang::ZhCn => "当日行情",
             Lang::En => "Day Summary",
             Lang::Ja => "本日相場",
+        }
+    }
+
+    pub fn detail_market_card_closed(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "收盤行情",
+            Lang::ZhCn => "收盘行情",
+            Lang::En => "Closing Summary",
+            Lang::Ja => "終値サマリー",
+        }
+    }
+
+    pub fn detail_prev_trading_day_tag(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "（前交易日）",
+            Lang::ZhCn => "（前交易日）",
+            Lang::En => "(Prev. Trading Day)",
+            Lang::Ja => "（前営業日）",
         }
     }
 

@@ -454,16 +454,19 @@ impl AppState {
                     if !map.is_empty() {
                         self.last_updated_hms = Some(Local::now().format("%H:%M:%S").to_string());
                     }
+                    let mut name_updated = false;
                     for (k, q) in map {
                         if let Some(item) = self.config.watchlist.iter_mut().find(|i| i.key() == k)
                         {
-                            if (item.name.is_empty() || item.name == item.symbol)
-                                && !q.display_name.is_empty()
-                            {
-                                item.name = q.display_name.clone();
+                            if item.should_sync_quote_name(&q.display_name) {
+                                item.name = q.display_name.trim().to_string();
+                                name_updated = true;
                             }
                         }
                         self.quotes.insert(k, q);
+                    }
+                    if name_updated {
+                        self.config.save();
                     }
                     self.error_text = None;
                 }

@@ -594,7 +594,6 @@ pub fn open_edit_position_dialog(
 const ID_ADD_SYM: i32 = 201;
 const ID_ADD_SEARCH: i32 = 202;
 const ID_ADD_MARKET: i32 = 203;
-const ID_ADD_NAME: i32 = 204;
 const ID_ADD_SHARES: i32 = 205;
 const ID_ADD_COST: i32 = 206;
 const ID_ADD_DIRECT: i32 = 207;
@@ -722,8 +721,12 @@ unsafe extern "system" fn add_stock_wndproc(
                     } else {
                         Market::Us
                     };
-                    let name_in = get_ctrl_text(hwnd, ID_ADD_NAME).trim().to_string();
-                    let name = if name_in.is_empty() { sym.clone() } else { name_in };
+                    let name = st
+                        .results
+                        .iter()
+                        .find(|r| r.market == mkt && r.symbol.eq_ignore_ascii_case(&sym))
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| sym.clone());
                     let shares = get_ctrl_text(hwnd, ID_ADD_SHARES)
                         .trim()
                         .replace(',', "")
@@ -776,7 +779,6 @@ unsafe extern "system" fn add_stock_wndproc(
                         try_push_stock(hwnd, st, item);
                     } else {
                         set_ctrl_text(hwnd, ID_ADD_SYM, &r.symbol);
-                        set_ctrl_text(hwnd, ID_ADD_NAME, &r.name);
                         let cb = unsafe { GetDlgItem(hwnd, ID_ADD_MARKET) };
                         let idx = if r.market == Market::Tw { 0 } else { 1 };
                         unsafe {
@@ -822,7 +824,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
     }
 
     let dlg_w = sc(dpi, 456);
-    let dlg_h = sc(dpi, 410);
+    let dlg_h = sc(dpi, 376);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(lang.add_title());
 
@@ -907,21 +909,8 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         SendMessageW(cb_mkt, CB_SETCURSEL, 0, 0);
     }
 
-    // 自訂名稱（選填）
-    create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        lang.label_name_short(),
-        SS_NOPREFIX,
-        18,
-        112,
-        90,
-        22,
-        0,
-        font,
-    );
+    // 持有數量與持有成本（選填，整齊雙欄對齊）
+    create_ctrl(dlg, dpi, dark, "STATIC", lang.label_shares(), SS_NOPREFIX, 18, 112, 90, 22, 0, font);
     create_ctrl(
         dlg,
         dpi,
@@ -931,29 +920,12 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         112,
         109,
-        312,
-        25,
-        ID_ADD_NAME,
-        font,
-    );
-
-    // 持有數量與持有成本（選填，整齊雙欄對齊）
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.label_shares(), SS_NOPREFIX, 18, 146, 90, 22, 0, font);
-    create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "EDIT",
-        "",
-        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-        112,
-        143,
         104,
         25,
         ID_ADD_SHARES,
         font,
     );
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.label_avg_cost(), SS_NOPREFIX, 230, 146, 82, 22, 0, font);
+    create_ctrl(dlg, dpi, dark, "STATIC", lang.label_avg_cost(), SS_NOPREFIX, 230, 112, 82, 22, 0, font);
     create_ctrl(
         dlg,
         dpi,
@@ -962,7 +934,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         "",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         316,
-        143,
+        109,
         108,
         25,
         ID_ADD_COST,
@@ -970,7 +942,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
     );
 
     // 線上搜尋結果列表（加大高度，雙擊直接加入）
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.search_results_header(), SS_NOPREFIX, 18, 182, 406, 20, ID_ADD_STATUS, small_font);
+    create_ctrl(dlg, dpi, dark, "STATIC", lang.search_results_header(), SS_NOPREFIX, 18, 148, 406, 20, ID_ADD_STATUS, small_font);
     create_ctrl(
         dlg,
         dpi,
@@ -979,7 +951,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         "",
         WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY as u32,
         18,
-        204,
+        170,
         406,
         112,
         ID_ADD_LIST,
@@ -995,7 +967,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         lang.btn_add_direct(),
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         214,
-        330,
+        296,
         118,
         27,
         ID_ADD_DIRECT,
@@ -1009,7 +981,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         lang.btn_close(),
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
         340,
-        330,
+        296,
         84,
         27,
         ID_ADD_CLOSE,

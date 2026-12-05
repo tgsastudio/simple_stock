@@ -660,6 +660,10 @@ pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, String> {
         .into_json()
         .map_err(|e| format!("搜尋結果解析失敗: {e}"))?;
 
+    Ok(parse_yahoo_search_quotes(&body))
+}
+
+pub(crate) fn parse_yahoo_search_quotes(body: &Value) -> Vec<SearchResult> {
     let mut out = Vec::new();
     if let Some(arr) = body.get("quotes").and_then(|v| v.as_array()) {
         let pick_str = |q: &Value, key: &str| -> Option<String> {
@@ -707,7 +711,7 @@ pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, String> {
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Heuristic to guess market from user input (digits => TW, letters => US).
@@ -891,5 +895,34 @@ mod tests {
         assert_eq!(format_fx_rate(0.0), "--");
         assert_eq!(format_fx_change(0.085, 32.452), "+0.085");
         assert_eq!(format_fx_change(-0.0012, 0.2135), "-0.0012");
+    }
+
+    #[test]
+    fn test_parse_yahoo_search_quotes_tw_us_filtering() {
+        let json: Value = serde_json::json!({
+            "quotes": [
+                { "symbol": "0050.TW", "shortname": "YUANTA", "longname": "元大台灣50", "exchDisp": "Taiwan" },
+                { "symbol": "8069.TWO", "shortname": "E INK", "longname": "", "exchDisp": "Taipei" },
+                { "symbol": "0050.HK", "shortname": "HK FERRY", "longname": "香港小輪", "exchDisp": "HKSE" },
+                { "symbol": "NVDA", "shortname": "NVIDIA Corporation", "longname": "NVIDIA Corp", "exchDisp": "NASDAQ" },
+                { "symbol": "AAPL", "shortname": "", "longname": "Apple Inc.", "exchDisp": "NASDAQ" },
+                { "symbol": "NVDA.TO", "shortname": "NVIDIA CDR", "exchDisp": "Toronto" }
+            ]
+        });
+        let res = parse_yahoo_search_quotes(&json);
+        assert_eq!(res.len(), 4);
+        assert_eq!((res[0].market, res[0].symbol.as_str(), res[0].name.as_str()), (Market::Tw, "0050", "元大台灣50"));
+        assert_eq!((res[1].market, res[1].symbol.as_str(), res[1].name.as_str()), (Market::Tw, "8069", "E INK"));
+        assert_eq!((res[2].market, res[2].symbol.as_str(), res[2].name.as_str()), (Market::Us, "NVDA", "NVIDIA Corporation"));
+        assert_eq!((res[3].market, res[3].symbol.as_str(), res[3].name.as_str()), (Market::Us, "AAPL", "Apple Inc."));
+    }
+
+    #[test]
+    fn test_guess_market_inputs() {
+        assert_eq!(guess_market("0050"), Market::Tw);
+        assert_eq!(guess_market(" 00406A "), Market::Tw);
+        assert_eq!(guess_market("NVDA"), Market::Us);
+        assert_eq!(guess_market("BRK.B"), Market::Us);
+        assert_eq!(guess_market(""), Market::Us);
     }
 }

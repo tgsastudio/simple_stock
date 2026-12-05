@@ -21,7 +21,7 @@ use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DeleteDC, DeleteObject, DrawTextW, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
     DT_SINGLELINE, DT_VCENTER, Ellipse, EndPaint, FillRect, HBITMAP, HDC, HFONT, IntersectClipRect,
     InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, Polyline, RestoreDC,
     RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
@@ -335,6 +335,31 @@ impl DetailState {
         }
     }
 
+    fn preferred_display_name(&self) -> &str {
+        self.item.resolve_display_name(
+            self.initial_quote.as_ref().map(|q| q.display_name.as_str()),
+            self.chart.as_ref().map(|c| c.display_name.as_str()),
+        )
+    }
+
+    fn sync_window_title(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let lang = self.lang();
+        let sym = self.item.symbol.to_uppercase();
+        let disp_name = self.preferred_display_name();
+        let title = if self.is_market_open_for_timer() {
+            lang.detail_window_title(&sym, disp_name)
+        } else {
+            lang.detail_window_title_closed(&sym, disp_name)
+        };
+        let title_w = to_wide(&title);
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, title_w.as_ptr());
+        }
+    }
+
     fn is_market_open_for_timer(&self) -> bool {
         let now_ts = Utc::now().timestamp();
         let period = self
@@ -589,12 +614,7 @@ impl DetailState {
         draw_pill(dc, &mkt_rc, sc(5), mkt_bg, mkt_bd, self.item.market.badge(), mkt_fg, self.fonts.badge);
         lx += mkt_w + sc(8);
 
-        let disp_name = self
-            .chart
-            .as_ref()
-            .map(|c| c.display_name.as_str())
-            .or_else(|| self.initial_quote.as_ref().map(|q| q.display_name.as_str()))
-            .unwrap_or(&self.item.name);
+        let disp_name = self.preferred_display_name();
         let title_str = if disp_name.is_empty() || disp_name.eq_ignore_ascii_case(&self.item.symbol) {
             self.item.symbol.to_uppercase()
         } else {
@@ -972,14 +992,24 @@ impl DetailState {
                 let idx = (t * (n - 1)) / (ticks - 1);
                 let lbl = self.format_ts_hm(chart.points[idx].ts);
                 let tx = pts[idx].x;
-                let tw = sc(40);
-                let trc = RECT {
-                    left: (tx - tw / 2).max(plot_l),
-                    top: time_y,
-                    right: (tx + tw / 2).min(plot_r),
-                    bottom: time_y + sc(16),
+                let tw = sc(44);
+                let (trc, align) = if t == 0 {
+                    (
+                        RECT { left: plot_l, top: time_y, right: (plot_l + tw).min(plot_r), bottom: time_y + sc(16) },
+                        DT_LEFT,
+                    )
+                } else if t == ticks - 1 {
+                    (
+                        RECT { left: (plot_r - tw).max(plot_l), top: time_y, right: plot_r, bottom: time_y + sc(16) },
+                        DT_RIGHT,
+                    )
+                } else {
+                    (
+                        RECT { left: (tx - tw / 2).max(plot_l), top: time_y, right: (tx + tw / 2).min(plot_r), bottom: time_y + sc(16) },
+                        DT_CENTER,
+                    )
                 };
-                draw_text_rect(dc, &lbl, &trc, text_muted, self.fonts.small, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                draw_text_rect(dc, &lbl, &trc, text_muted, self.fonts.small, align | DT_VCENTER | DT_SINGLELINE);
             }
         } else if n == 1 {
             let trc = RECT { left: plot_l, top: time_y, right: plot_l + sc(45), bottom: time_y + sc(16) };
@@ -1069,7 +1099,44 @@ impl DetailState {
             right: card.right - sc(14),
             bottom: card.top + sc(30),
         };
-        draw_text_rect(dc, lang.detail_market_card(), &title_rc, text_primary, self.fonts.card_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let is_open = self.is_market_open_for_timer();
+        let card_title = if is_open {
+            lang.detail_market_card()
+        } else {
+            lang.detail_market_card_closed()
+        };
+        draw_text_rect(dc, card_title, &title_rc, text_primary, self.fonts.card_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if !is_open {
+            let mut calc_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut wtitle = to_wide(card_title);
+            unsafe {
+                let old_f = SelectObject(dc, self.fonts.card_title as _);
+                DrawTextW(dc, wtitle.as_mut_ptr(), -1, &mut calc_rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, old_f);
+            }
+            let tag_x = title_rc.left + (calc_rc.right - calc_rc.left) + sc(8);
+            if tag_x < title_rc.right {
+                let tag_rc = RECT {
+                    left: tag_x,
+                    top: title_rc.top,
+                    right: title_rc.right,
+                    bottom: title_rc.bottom,
+                };
+                let note_col = if self.config.dark_mode {
+                    rgb(251, 191, 36)
+                } else {
+                    rgb(180, 110, 10)
+                };
+                draw_text_rect(
+                    dc,
+                    lang.detail_prev_trading_day_tag(),
+                    &tag_rc,
+                    note_col,
+                    self.fonts.small,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+        }
 
         let div_y = card.top + sc(34);
         unsafe {
@@ -1409,6 +1476,7 @@ unsafe extern "system" fn detail_wndproc(
                         Ok(data) => {
                             st.chart = Some(data);
                             st.error_text = None;
+                            st.sync_window_title();
                         }
                         Err(e) => {
                             st.error_text = Some(e);
@@ -1682,7 +1750,6 @@ pub fn open_stock_detail_window(
             );
         }
         apply_dark_title_bar(hwnd, config.dark_mode);
-        let _ = SetWindowTextW(hwnd, title_w.as_ptr());
 
         let cached_chart = initial_quote.as_ref().and_then(|q| {
             if q.intraday_points.is_empty() {
@@ -1741,10 +1808,11 @@ pub fn open_stock_detail_window(
             guard.push((stock_key, hwnd as usize));
         }
 
+        let st_ref = &mut *raw_ptr;
+        st_ref.sync_window_title();
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
 
-        let st_ref = &mut *raw_ptr;
         st_ref.reset_timer();
         if need_initial_fetch {
             st_ref.start_fetch();
