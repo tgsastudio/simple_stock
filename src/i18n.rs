@@ -691,6 +691,14 @@ impl Lang {
             Lang::Ja => "更新を確認",
         }
     }
+    pub fn btn_go_website(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "前往網站",
+            Lang::ZhCn => "前往网站",
+            Lang::En => "Website",
+            Lang::Ja => "サイトへ",
+        }
+    }
     pub fn store_update_note(self) -> &'static str {
         match self {
             Lang::ZhTw => "更新由 Microsoft Store 自動管理，可點擊按鈕前往確認",

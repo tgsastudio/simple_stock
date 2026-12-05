@@ -14,6 +14,9 @@ pub const STORE_PROTOCOL_URL: &str = "ms-windows-store://pdp/?productid=9MX5CQC9
 /// Microsoft Store 網頁版商品頁面（當 Store App 無法喚起時作為備援）
 pub const STORE_WEB_URL: &str = "https://apps.microsoft.com/detail/9MX5CQC9PMW0";
 
+/// GitHub Releases 網頁（供 Store 版「前往網站」按鈕開啟）
+pub const GITHUB_RELEASES_WEB_URL: &str = "https://github.com/tgsastudio/simple_stock/releases";
+
 fn should_force_store_from_env(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_some_and(|v| v == "1")
 }

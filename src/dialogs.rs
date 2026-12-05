@@ -8,7 +8,8 @@ use crate::config::{AppConfig, ColorScheme, FxPair, LanguageSetting, Market, Ref
 use crate::i18n::{Lang, resolve_lang};
 use crate::quote::{FxQuoteData, SearchResult, format_fx_rate, fx_decimals, guess_market, search_symbols};
 use crate::updater::{
-    UpdateCheckResult, check_for_updates, is_microsoft_store_package, open_store_update_page,
+    GITHUB_RELEASES_WEB_URL, UpdateCheckResult, check_for_updates, is_microsoft_store_package,
+    open_store_update_page,
 };
 use crate::win32_util::{
     apply_dark_title_bar, font_regular, font_semibold, format_number, format_shares,
@@ -1047,6 +1048,7 @@ const ID_SET_ABOUT_AUTHOR_LBL: i32 = 324;
 const ID_SET_ABOUT_AUTHOR: i32 = 325;
 const ID_SET_ABOUT_FAQ_LBL: i32 = 326;
 const ID_SET_ABOUT_FAQ: i32 = 327;
+const ID_SET_WEBSITE: i32 = 328;
 
 const OPACITY_STEPS: [f32; 8] = [1.0, 0.92, 0.85, 0.75, 0.65, 0.50, 0.35, 0.25];
 
@@ -1219,6 +1221,51 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
     }
 }
 
+fn draw_blue_primary_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str) {
+    let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
+    let bg_col = if is_pressed {
+        rgb(18, 48, 108)
+    } else {
+        rgb(22, 61, 134)
+    };
+    let border_col = rgb(45, 91, 171);
+    let txt_col = rgb(255, 255, 255);
+
+    unsafe {
+        let hdc = dis.hDC;
+        let rc = dis.rcItem;
+        let bg_brush = CreateSolidBrush(bg_col);
+        FillRect(hdc, &rc, bg_brush);
+        DeleteObject(bg_brush as _);
+
+        let border_brush = CreateSolidBrush(border_col);
+        let bw = sc(st.dpi, 1).max(1);
+        let top = RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.top + bw };
+        let bot = RECT { left: rc.left, top: rc.bottom - bw, right: rc.right, bottom: rc.bottom };
+        let lft = RECT { left: rc.left, top: rc.top, right: rc.left + bw, bottom: rc.bottom };
+        let rgt = RECT { left: rc.right - bw, top: rc.top, right: rc.right, bottom: rc.bottom };
+        FillRect(hdc, &top, border_brush);
+        FillRect(hdc, &bot, border_brush);
+        FillRect(hdc, &lft, border_brush);
+        FillRect(hdc, &rgt, border_brush);
+        DeleteObject(border_brush as _);
+
+        let old_font = SelectObject(hdc, st.tab_font as _);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, txt_col);
+        let mut txt_rc = rc;
+        let w = to_wide(label);
+        DrawTextW(
+            hdc,
+            w.as_ptr(),
+            (w.len() as i32) - 1,
+            &mut txt_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_font);
+    }
+}
+
 unsafe extern "system" fn settings_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1329,6 +1376,10 @@ unsafe extern "system" fn settings_wndproc(
                     draw_settings_tab(st, dis, (id - ID_SET_TAB_GENERAL) as usize);
                     return 1;
                 }
+                if id == ID_SET_CHECK_UPD {
+                    draw_blue_primary_button(st, dis, st.lang.btn_check_update());
+                    return 1;
+                }
             }
             0
         }
@@ -1396,6 +1447,8 @@ unsafe extern "system" fn settings_wndproc(
                 if let Some(url) = &st.download_url {
                     open_url_in_browser(url);
                 }
+            } else if id == ID_SET_WEBSITE {
+                open_url_in_browser(GITHUB_RELEASES_WEB_URL);
             } else if id == ID_SET_SAVE {
                 let modes = RefreshMode::all();
                 let r_idx = unsafe {
@@ -1933,36 +1986,36 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         0,
         font,
     ));
+    tab_ctrls[3].push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.btn_check_update(),
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        234,
+        58,
+        92,
+        26,
+        ID_SET_CHECK_UPD,
+        font,
+    ));
     if is_store {
         tab_ctrls[3].push(create_ctrl(
             dlg,
             dpi,
             dark,
             "BUTTON",
-            lang.btn_check_update(),
+            lang.btn_go_website(),
             BS_PUSHBUTTON as u32 | WS_TABSTOP,
-            316,
-            58,
-            110,
-            26,
-            ID_SET_CHECK_UPD,
-            font,
-        ));
-    } else {
-        tab_ctrls[3].push(create_ctrl(
-            dlg,
-            dpi,
-            dark,
-            "BUTTON",
-            lang.btn_check_update(),
-            BS_PUSHBUTTON as u32 | WS_TABSTOP,
-            234,
+            334,
             58,
             92,
             26,
-            ID_SET_CHECK_UPD,
+            ID_SET_WEBSITE,
             font,
         ));
+    } else {
         let btn_dl = create_ctrl(
             dlg,
             dpi,

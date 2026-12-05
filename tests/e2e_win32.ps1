@@ -383,10 +383,12 @@ try {
 
     $hCheckStore = [E2EFull.U32]::GetDlgItem($setDlg4, 310)
     $hDlStore = [E2EFull.U32]::GetDlgItem($setDlg4, 312)
+    $hWebStore = [E2EFull.U32]::GetDlgItem($setDlg4, 328)
     $storeNote = GetCtrlText $setDlg4 311
     $authorBody = GetCtrlText $setDlg4 325
     $faqBody = GetCtrlText $setDlg4 327
     if (-not [E2EFull.U32]::IsWindowVisible($hCheckStore)) { throw "FAIL: Store Check Update button should be visible!" }
+    if (-not [E2EFull.U32]::IsWindowVisible($hWebStore)) { throw "FAIL: Store Go-to-Website button should be visible!" }
     if ($hDlStore -ne [IntPtr]::Zero -and [E2EFull.U32]::IsWindowVisible($hDlStore)) {
         throw "FAIL: GitHub Download button should not exist/be visible in Store mode!"
     }
