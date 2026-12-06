@@ -692,6 +692,42 @@ pub fn fetch_us_quotes_with_cancel(
     (map, last_err)
 }
 
+/// 驗證單一股票代碼是否真實存在且可取得有效報價，成功時回傳顯示名稱
+pub fn verify_stock_symbol(symbol: &str, market: Market) -> Result<String, String> {
+    let clean = sanitize_symbol(symbol);
+    if clean.is_empty() {
+        return Err("Empty symbol".to_string());
+    }
+    let item = StockItem {
+        symbol: clean.clone(),
+        name: clean,
+        market,
+        shares: 0.0,
+        avg_cost: 0.0,
+    };
+    let key = item.key();
+    let agent = build_agent();
+    let (map, err) = match market {
+        Market::Tw => match fetch_tw_batch(&agent, &[&item]) {
+            Ok(m) => (m, None),
+            Err(e) => (HashMap::new(), Some(e)),
+        },
+        Market::Us => fetch_us_quotes(&agent, &[&item], false),
+    };
+    if let Some(q) = map.get(&key)
+        && q.price.is_finite()
+        && q.price > 0.0
+    {
+        let name = q.display_name.trim();
+        return Ok(if name.is_empty() {
+            item.symbol
+        } else {
+            name.to_string()
+        });
+    }
+    Err(err.unwrap_or_else(|| "Quote not found".to_string()))
+}
+
 /// Search symbols (TW & US) via Yahoo Finance public search endpoint.
 pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, String> {
     let trimmed = query.trim();
@@ -1089,5 +1125,14 @@ mod tests {
             }]}
         });
         assert!(parse_yahoo_quote_from_body("NVDA", &item, false, &body_bad_price).is_err());
+    }
+
+    #[test]
+    fn test_verify_stock_symbol_rejects_empty_and_nonexistent() {
+        assert!(verify_stock_symbol("", Market::Tw).is_err());
+        assert!(verify_stock_symbol("   ", Market::Us).is_err());
+        assert!(verify_stock_symbol("999999", Market::Tw).is_err());
+        let ok_tw = verify_stock_symbol("2330", Market::Tw).expect("2330 should verify");
+        assert!(!ok_tw.is_empty());
     }
 }

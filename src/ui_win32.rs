@@ -52,7 +52,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
     HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENWSE,
-    IDC_SIZENS, IDC_SIZEWE, IMAGE_ICON, IsWindow, LWA_ALPHA,
+    IDC_SIZENS, IDC_SIZEWE, IMAGE_ICON, IsWindow, LWA_ALPHA, MB_ICONWARNING, MB_OK, MessageBoxW,
     LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
@@ -312,6 +312,22 @@ impl AppState {
         self.config.save();
         if let Some(w) = &self.worker {
             let _ = w.tx.send(WorkerCommand::UpdateConfig(self.config.clone()));
+        }
+    }
+
+    /// 交易式寫入設定檔：成功則同步給背景 Worker，失敗則立即回滾為 `prev_cfg` 並回傳錯誤訊息
+    fn try_save_and_sync_or_rollback(&mut self, prev_cfg: AppConfig) -> Result<(), (Lang, String)> {
+        match self.config.try_save() {
+            Ok(()) => {
+                if let Some(w) = &self.worker {
+                    let _ = w.tx.send(WorkerCommand::UpdateConfig(self.config.clone()));
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.config = prev_cfg;
+                Err((self.lang(), err))
+            }
         }
     }
 
@@ -2016,6 +2032,14 @@ fn apply_window_style(cell: &RefCell<AppState>, resize_to_mode: bool) {
     update_floating_region(cell);
 }
 
+fn show_save_failed_alert(hwnd: HWND, lang: Lang, err: &str) {
+    let msg = to_wide(&lang.save_failed_msg(err));
+    let ttl = to_wide("Stock TW");
+    unsafe {
+        MessageBoxW(hwnd, msg.as_ptr(), ttl.as_ptr(), MB_OK | MB_ICONWARNING);
+    }
+}
+
 fn open_edit_position(cell: &RefCell<AppState>, idx: usize) {
     let params = {
         let st = cell.borrow();
@@ -2032,12 +2056,21 @@ fn open_edit_position(cell: &RefCell<AppState>, idx: usize) {
         if unsafe { IsWindow(hwnd) } == 0 {
             return;
         }
-        let mut st = cell.borrow_mut();
-        if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == target_key) {
-            target.shares = shares;
-            target.avg_cost = cost;
-            st.save_and_sync();
-            st.repaint();
+        let save_err = {
+            let mut st = cell.borrow_mut();
+            let prev_cfg = st.config.clone();
+            if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == target_key) {
+                target.shares = shares;
+                target.avg_cost = cost;
+                let res = st.try_save_and_sync_or_rollback(prev_cfg);
+                st.repaint();
+                res.err()
+            } else {
+                None
+            }
+        };
+        if let Some((lang, err)) = save_err {
+            show_save_failed_alert(hwnd, lang, &err);
         }
     }
 }
@@ -2096,17 +2129,28 @@ fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
         return;
     }
 
-    let mut st = cell.borrow_mut();
-    let Some(cur_idx) = st.config.watchlist.iter().position(|i| i.key() == target_key) else {
-        return;
+    let save_err = {
+        let mut st = cell.borrow_mut();
+        let Some(cur_idx) = st.config.watchlist.iter().position(|i| i.key() == target_key) else {
+            return;
+        };
+        if cmd == CMD_CTX_DELETE {
+            let prev_cfg = st.config.clone();
+            st.config.watchlist.remove(cur_idx);
+            let res = st.try_save_and_sync_or_rollback(prev_cfg);
+            if res.is_ok() {
+                st.hover_card = None;
+                st.hover_target = None;
+                st.hits.clear();
+            }
+            st.repaint();
+            res.err()
+        } else {
+            None
+        }
     };
-    if cmd == CMD_CTX_DELETE {
-        st.config.watchlist.remove(cur_idx);
-        st.hover_card = None;
-        st.hover_target = None;
-        st.hits.clear();
-        st.save_and_sync();
-        st.repaint();
+    if let Some((lang, err)) = save_err {
+        show_save_failed_alert(hwnd, lang, &err);
     }
 }
 
@@ -2181,22 +2225,33 @@ fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
         return;
     }
 
-    let mut st = cell.borrow_mut();
-    let Some(cur_idx) = st
-        .config
-        .fx_watchlist
-        .iter()
-        .position(|p| p.key() == target_key)
-    else {
-        return;
+    let save_err = {
+        let mut st = cell.borrow_mut();
+        let Some(cur_idx) = st
+            .config
+            .fx_watchlist
+            .iter()
+            .position(|p| p.key() == target_key)
+        else {
+            return;
+        };
+        if cmd == CMD_FX_CTX_DELETE {
+            let prev_cfg = st.config.clone();
+            st.config.fx_watchlist.remove(cur_idx);
+            let res = st.try_save_and_sync_or_rollback(prev_cfg);
+            if res.is_ok() {
+                st.hover_card = None;
+                st.hover_target = None;
+                st.hits.clear();
+            }
+            st.repaint();
+            res.err()
+        } else {
+            None
+        }
     };
-    if cmd == CMD_FX_CTX_DELETE {
-        st.config.fx_watchlist.remove(cur_idx);
-        st.hover_card = None;
-        st.hover_target = None;
-        st.hits.clear();
-        st.save_and_sync();
-        st.repaint();
+    if let Some((lang, err)) = save_err {
+        show_save_failed_alert(hwnd, lang, &err);
     }
 }
 
@@ -2252,18 +2307,27 @@ unsafe extern "system" fn main_wndproc(
         WM_APP_DETAIL_POS_SAVED => {
             let saves = take_pending_pos_saves();
             if !saves.is_empty() {
-                let mut st = cell.borrow_mut();
-                let mut changed = false;
-                for (key, shares, avg_cost) in saves {
-                    if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == key) {
-                        target.shares = shares;
-                        target.avg_cost = avg_cost;
-                        changed = true;
+                let save_err = {
+                    let mut st = cell.borrow_mut();
+                    let prev_cfg = st.config.clone();
+                    let mut changed = false;
+                    for (key, shares, avg_cost) in saves {
+                        if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == key) {
+                            target.shares = shares;
+                            target.avg_cost = avg_cost;
+                            changed = true;
+                        }
                     }
-                }
-                if changed {
-                    st.save_and_sync();
-                    st.repaint();
+                    if changed {
+                        let res = st.try_save_and_sync_or_rollback(prev_cfg);
+                        st.repaint();
+                        res.err()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((lang, err)) = save_err {
+                    show_save_failed_alert(hwnd, lang, &err);
                 }
             }
             0
@@ -2557,25 +2621,41 @@ unsafe extern "system" fn main_wndproc(
                                 return 0;
                             }
                             let k = pair.key();
-                            let mut st = cell.borrow_mut();
-                            if !st.config.fx_watchlist.iter().any(|x| x.key() == k) {
-                                st.config.fx_watchlist.push(pair);
-                                st.save_and_sync();
-                                st.repaint();
+                            let save_err = {
+                                let mut st = cell.borrow_mut();
+                                if !st.config.fx_watchlist.iter().any(|x| x.key() == k) {
+                                    let prev_cfg = st.config.clone();
+                                    st.config.fx_watchlist.push(pair);
+                                    let res = st.try_save_and_sync_or_rollback(prev_cfg);
+                                    st.repaint();
+                                    res.err()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((lang, err)) = save_err {
+                                show_save_failed_alert(hwnd, lang, &err);
                             }
                         }
                     } else {
                         let added = open_add_stock_dialog(hwnd, &cfg_copy);
                         if !added.is_empty() && unsafe { IsWindow(hwnd) } != 0 {
-                            let mut st = cell.borrow_mut();
-                            for item in added {
-                                let k = item.key();
-                                if !st.config.watchlist.iter().any(|x| x.key() == k) {
-                                    st.config.watchlist.push(item);
+                            let save_err = {
+                                let mut st = cell.borrow_mut();
+                                let prev_cfg = st.config.clone();
+                                for item in added {
+                                    let k = item.key();
+                                    if !st.config.watchlist.iter().any(|x| x.key() == k) {
+                                        st.config.watchlist.push(item);
+                                    }
                                 }
+                                let res = st.try_save_and_sync_or_rollback(prev_cfg);
+                                st.repaint();
+                                res.err()
+                            };
+                            if let Some((lang, err)) = save_err {
+                                show_save_failed_alert(hwnd, lang, &err);
                             }
-                            st.save_and_sync();
-                            st.repaint();
                         }
                     }
                 }
@@ -2586,8 +2666,9 @@ unsafe extern "system" fn main_wndproc(
                         if unsafe { IsWindow(hwnd) } == 0 {
                             return 0;
                         }
-                        {
+                        let save_res = {
                             let mut st = cell.borrow_mut();
+                            let prev_cfg = st.config.clone();
                             // 僅合併設定對話框可編輯欄位，保留自選清單與視窗位置記憶
                             st.config.dark_mode = new_cfg.dark_mode;
                             st.config.opacity = new_cfg.opacity;
@@ -2600,11 +2681,17 @@ unsafe extern "system" fn main_wndproc(
                             st.config.loss_alert_pct = new_cfg.loss_alert_pct;
                             st.config.always_on_top = new_cfg.always_on_top;
                             st.config.last_update_check = new_cfg.last_update_check;
+                            st.try_save_and_sync_or_rollback(prev_cfg)
+                        };
+                        match save_res {
+                            Ok(()) => {
+                                apply_window_style(cell, false);
+                                cell.borrow().repaint();
+                            }
+                            Err((lang, err)) => {
+                                show_save_failed_alert(hwnd, lang, &err);
+                            }
                         }
-                        apply_window_style(cell, false);
-                        let st = cell.borrow();
-                        st.save_and_sync();
-                        st.repaint();
                     } else if cfg_copy.last_update_check != prev_check {
                         let mut st = cell.borrow_mut();
                         st.config.last_update_check = cfg_copy.last_update_check;

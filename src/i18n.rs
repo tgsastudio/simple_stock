@@ -194,6 +194,34 @@ impl Lang {
     pub fn search_no_results(self) -> &'static str {
         l10n!(self, "查無符合結果", "未找到匹配结果", "No results", "該当する結果がありません")
     }
+    pub fn verifying_symbol(self) -> &'static str {
+        l10n!(self, "正在驗證股票代碼...", "正在验证股票代码...", "Verifying symbol...", "銘柄コードを確認中...")
+    }
+    pub fn symbol_not_found(self) -> &'static str {
+        l10n!(
+            self,
+            "查無此股票代碼或無法取得報價，請確認代碼或改用線上搜尋",
+            "查无此股票代码或无法获取报价，请确认代码或改用在线搜索",
+            "Symbol not found or quote unavailable; check code or use Search",
+            "銘柄が見つからないか株価を取得できません。コードを確認または検索してください"
+        )
+    }
+    pub fn save_failed_msg(self, err: &str) -> String {
+        match self {
+            Lang::ZhTw => format!(
+                "無法寫入設定檔，本次變更未套用。\n\n請確認磁碟空間或檔案存取權限是否正常。\n錯誤詳情：{err}"
+            ),
+            Lang::ZhCn => format!(
+                "无法写入配置文件，本次变更未应用。\n\n请确认磁盘空间或文件访问权限是否正常。\n错误详情：{err}"
+            ),
+            Lang::En => format!(
+                "Failed to save config file; changes were not applied.\n\nPlease check disk space or file permissions.\nDetails: {err}"
+            ),
+            Lang::Ja => format!(
+                "設定ファイルの書き込みに失敗したため、変更は適用されませんでした。\n\n空き容量やアクセス権限を確認してください。\n詳細: {err}"
+            ),
+        }
+    }
     pub fn search_results_header(self) -> &'static str {
         l10n!(self, "線上搜尋結果（單擊帶入、雙擊直接加入）：", "在线搜索结果（单击带入、双击直接加入）：", "Search results (click to fill, double-click to add):", "検索結果（クリックで入力、ダブルクリックで追加）：")
     }

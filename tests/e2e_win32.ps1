@@ -178,16 +178,27 @@ try {
     if ($after2 -ne $beforeTop) { throw "FAIL: Always-on-top did not toggle back on second click!" }
     Write-Host "[PASS] 3. Always-on-top toggled cleanly ($beforeTop -> $after1 -> $after2)"
 
-    # 4. 新增自選股（直接加入 2454 並設定持股數量 100 / 成本 1000）
+    # 4. 新增自選股（先驗證無效代碼 999999 會攔截並停留視窗，再加入 2454 並設定持股數量 100 / 成本 1000）
     ClickAt $main $c.AddX $c.TopY
     $addDlg = Wait-Window "StockTW_AddStockDlg_v2" 4000
     if ($addDlg -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog did not open!" }
+    SetCtrlText $addDlg 201 "999999"
+    [void][E2EFull.U32]::PostMessageW($addDlg, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
+    $errStatus = ""
+    for ($i = 0; $i -lt 60; $i++) {
+        $errStatus = GetCtrlText $addDlg 209
+        if ($errStatus -match "查無|找不到|not found|見つかり") { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($errStatus -notmatch "查無|找不到|not found|見つかり") {
+        throw "FAIL: Invalid symbol 999999 did not show error status! Got: '$errStatus'"
+    }
     SetCtrlText $addDlg 201 "2454"
     SetCtrlText $addDlg 205 "100"
     SetCtrlText $addDlg 206 "1000"
     [void][E2EFull.U32]::PostMessageW($addDlg, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
-    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 3000)) { throw "FAIL: Add Stock dialog did not close after adding!" }
-    Write-Host "[PASS] 4. Added stock 2454 with position (100 @ 1000) and saved"
+    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 6000)) { throw "FAIL: Add Stock dialog did not close after adding!" }
+    Write-Host "[PASS] 4. Invalid symbol 999999 rejected, then added stock 2454 with position (100 @ 1000)"
 
     # 4b. 重複加入已存在的 2454 應被阻擋並彈出提示，且不關閉新增視窗
     ClickAt $main $c.AddX $c.TopY

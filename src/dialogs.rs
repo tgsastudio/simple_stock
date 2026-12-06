@@ -6,7 +6,10 @@
 
 use crate::config::{AppConfig, ColorScheme, FxPair, LanguageSetting, Market, RefreshMode, StockItem};
 use crate::i18n::{Lang, resolve_lang};
-use crate::quote::{FxQuoteData, SearchResult, format_fx_rate, fx_decimals, guess_market, search_symbols};
+use crate::quote::{
+    FxQuoteData, SearchResult, format_fx_rate, fx_decimals, guess_market, search_symbols,
+    verify_stock_symbol,
+};
 use crate::updater::{
     GITHUB_WIKI_URL, UpdateCheckResult, check_for_updates, is_microsoft_store_package,
     open_store_update_page,
@@ -605,11 +608,14 @@ const ID_ADD_CLOSE: i32 = 210;
 
 struct AddStockState {
     lang: Lang,
+    dark: bool,
     theme: DlgTheme,
     existing_keys: Vec<String>,
     added: RefCell<Vec<StockItem>>,
     results: RefCell<Vec<SearchResult>>,
     search_rx: RefCell<Option<Receiver<Result<Vec<SearchResult>, String>>>>,
+    verify_rx: RefCell<Option<Receiver<(StockItem, Result<String, String>)>>>,
+    status_is_error: Cell<bool>,
     done: AtomicBool,
     alive: Arc<AtomicBool>,
 }
@@ -617,6 +623,7 @@ struct AddStockState {
 fn try_push_stock(hwnd: HWND, st: &AddStockState, item: StockItem) {
     let key = item.key();
     if st.existing_keys.iter().any(|k| k == &key) {
+        st.status_is_error.set(true);
         set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.add_err_duplicate());
         let msg = to_wide(st.lang.add_err_duplicate());
         let ttl = to_wide(st.lang.add_title());
@@ -625,6 +632,7 @@ fn try_push_stock(hwnd: HWND, st: &AddStockState, item: StockItem) {
         }
         return;
     }
+    st.status_is_error.set(false);
     st.added.borrow_mut().push(item);
     st.done.store(true, Ordering::Release);
 }
@@ -641,12 +649,63 @@ unsafe extern "system" fn add_stock_wndproc(
     }
     let st = unsafe { &*ptr };
 
+    if msg == WM_CTLCOLORSTATIC && lparam != 0 {
+        let ctrl_id = unsafe { GetDlgCtrlID(lparam as HWND) };
+        if ctrl_id == ID_ADD_STATUS && st.status_is_error.get() {
+            let hdc = wparam as HDC;
+            let err_col = if st.dark {
+                rgb(248, 113, 113)
+            } else {
+                rgb(200, 30, 30)
+            };
+            unsafe {
+                SetTextColor(hdc, err_col);
+                SetBkColor(hdc, st.theme.bg_col);
+                SetBkMode(hdc, TRANSPARENT as i32);
+            }
+            return st.theme.bg_brush as LRESULT;
+        }
+    }
+
     if let Some(res) = st.theme.handle_color_msg(hwnd, msg, wparam) {
         return res;
     }
 
     match msg {
         WM_APP_DLG_ASYNC => {
+            if wparam == 1 {
+                let recv_verify = {
+                    let mut rx_opt = st.verify_rx.borrow_mut();
+                    if let Some(rx) = rx_opt.as_ref() {
+                        match rx.try_recv() {
+                            Ok(res) => {
+                                *rx_opt = None;
+                                Some(res)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((mut item, verify_res)) = recv_verify {
+                    unsafe {
+                        EnableWindow(GetDlgItem(hwnd, ID_ADD_DIRECT), 1);
+                        EnableWindow(GetDlgItem(hwnd, ID_ADD_SEARCH), 1);
+                    }
+                    match verify_res {
+                        Ok(real_name) => {
+                            item.name = real_name;
+                            try_push_stock(hwnd, st, item);
+                        }
+                        Err(_) => {
+                            st.status_is_error.set(true);
+                            set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.symbol_not_found());
+                        }
+                    }
+                }
+                return 0;
+            }
             let recv_res = {
                 let mut rx_opt = st.search_rx.borrow_mut();
                 if let Some(rx) = rx_opt.as_ref() {
@@ -669,6 +728,7 @@ unsafe extern "system" fn add_stock_wndproc(
                 match res {
                     Ok(list) => {
                         let is_empty = list.is_empty();
+                        st.status_is_error.set(is_empty);
                         for r in &list {
                             let line = format!(
                                 "[{}] {} - {} ({})",
@@ -694,6 +754,7 @@ unsafe extern "system" fn add_stock_wndproc(
                         );
                     }
                     Err(e) => {
+                        st.status_is_error.set(true);
                         set_ctrl_text(hwnd, ID_ADD_STATUS, &e);
                     }
                 }
@@ -704,6 +765,10 @@ unsafe extern "system" fn add_stock_wndproc(
             let id = (wparam & 0xFFFF) as i32;
             let code = ((wparam >> 16) & 0xFFFF) as u16;
             if id == ID_ADD_SYM && code == EN_CHANGE {
+                if st.status_is_error.get() {
+                    st.status_is_error.set(false);
+                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.search_results_header());
+                }
                 let sym = get_ctrl_text(hwnd, ID_ADD_SYM);
                 if !sym.trim().is_empty() {
                     let cb = unsafe { GetDlgItem(hwnd, ID_ADD_MARKET) };
@@ -715,6 +780,7 @@ unsafe extern "system" fn add_stock_wndproc(
             } else if id == ID_ADD_SEARCH {
                 let query = get_ctrl_text(hwnd, ID_ADD_SYM).trim().to_string();
                 if !query.is_empty() {
+                    st.status_is_error.set(false);
                     set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.searching());
                     let (tx, rx) = mpsc::channel();
                     *st.search_rx.borrow_mut() = Some(rx);
@@ -732,36 +798,54 @@ unsafe extern "system" fn add_stock_wndproc(
                 }
             } else if id == ID_ADD_DIRECT {
                 let sym = get_ctrl_text(hwnd, ID_ADD_SYM).trim().to_uppercase();
-                if !sym.is_empty() {
+                if !sym.is_empty() && st.verify_rx.borrow().is_none() {
                     let cb = unsafe { GetDlgItem(hwnd, ID_ADD_MARKET) };
                     let mkt = if unsafe { SendMessageW(cb, CB_GETCURSEL, 0, 0) } == 0 {
                         Market::Tw
                     } else {
                         Market::Us
                     };
-                    let name = {
+                    let shares =
+                        parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_SHARES)).unwrap_or(0.0);
+                    let avg_cost =
+                        parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_COST)).unwrap_or(0.0);
+                    let matched_name = {
                         let results = st.results.borrow();
                         results
                             .iter()
                             .find(|r| r.market == mkt && r.symbol.eq_ignore_ascii_case(&sym))
                             .map(|r| r.name.clone())
-                            .unwrap_or_else(|| sym.clone())
                     };
-                    let shares =
-                        parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_SHARES)).unwrap_or(0.0);
-                    let avg_cost =
-                        parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_COST)).unwrap_or(0.0);
-                    try_push_stock(
-                        hwnd,
-                        st,
-                        StockItem {
-                            symbol: sym,
-                            name,
-                            market: mkt,
-                            shares,
-                            avg_cost,
-                        },
-                    );
+                    let item = StockItem {
+                        symbol: sym.clone(),
+                        name: matched_name.clone().unwrap_or_else(|| sym.clone()),
+                        market: mkt,
+                        shares,
+                        avg_cost,
+                    };
+                    if st.existing_keys.iter().any(|k| k == &item.key()) || matched_name.is_some() {
+                        try_push_stock(hwnd, st, item);
+                    } else {
+                        st.status_is_error.set(false);
+                        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.verifying_symbol());
+                        unsafe {
+                            EnableWindow(GetDlgItem(hwnd, ID_ADD_DIRECT), 0);
+                            EnableWindow(GetDlgItem(hwnd, ID_ADD_SEARCH), 0);
+                        }
+                        let (tx, rx) = mpsc::channel();
+                        *st.verify_rx.borrow_mut() = Some(rx);
+                        let hwnd_num = hwnd as usize;
+                        let alive = st.alive.clone();
+                        thread::spawn(move || {
+                            let res = verify_stock_symbol(&sym, mkt);
+                            if alive.load(Ordering::Acquire) {
+                                let _ = tx.send((item, res));
+                                unsafe {
+                                    PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 1, 0);
+                                }
+                            }
+                        });
+                    }
                 }
             } else if id == ID_ADD_LIST && (code == LBN_DBLCLK || code == LBN_SELCHANGE) {
                 let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
@@ -999,11 +1083,14 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
 
     let mut state = Box::new(AddStockState {
         lang,
+        dark,
         theme: DlgTheme::new(cfg.dark_mode),
         existing_keys: cfg.watchlist.iter().map(|s| s.key()).collect(),
         added: RefCell::new(Vec::new()),
         results: RefCell::new(Vec::new()),
         search_rx: RefCell::new(None),
+        verify_rx: RefCell::new(None),
+        status_is_error: Cell::new(false),
         done: AtomicBool::new(false),
         alive: Arc::new(AtomicBool::new(true)),
     });
