@@ -60,7 +60,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_APP,
     WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW,
+    WS_POPUP,
 };
 
 const WM_APP_AUTO_UPDATE: u32 = WM_APP + 2;
@@ -2804,6 +2805,13 @@ pub fn run_win32_app() {
         );
         if hwnd.is_null() {
             return;
+        }
+
+        // 明確指派小圖示（標題列左上角）與大圖示（工作列／Alt+Tab）。
+        // 僅設定 WNDCLASSW.hIcon 在部分 Windows 11 版本不會繪製標題列圖示，需以 WM_SETICON 補上。
+        if !app_icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, 0, app_icon as isize);
+            SendMessageW(hwnd, WM_SETICON, 1, app_icon as isize);
         }
 
         let dpi = GetDpiForWindow(hwnd).max(96);
