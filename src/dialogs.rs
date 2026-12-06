@@ -303,9 +303,13 @@ fn center_pos(parent: HWND, dlg_w: i32, dlg_h: i32) -> (i32, i32) {
 }
 
 fn parse_finite_nonneg(raw: &str) -> Option<f64> {
-    let v = raw.trim().replace(',', "").parse::<f64>().ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None; // 讓呼叫者顯示警告，禁止靜默 fallback 為 0
+    }
+    let v = trimmed.replace(',', "").parse::<f64>().ok()?;
     if v.is_finite() && v >= 0.0 {
-        Some(if v == 0.0 { 0.0 } else { v })
+        Some(v)
     } else {
         None
     }
@@ -329,7 +333,7 @@ fn is_valid_stock_symbol_format(sym: &str, market: Market) -> bool {
 fn parse_optional_nonneg_decimal(raw: &str) -> Result<f64, ()> {
     let clean = raw.trim().replace(',', "");
     if clean.is_empty() {
-        return Ok(0.0);
+        return Err(()); // 讓呼叫者顯示警告，禁止靜默 fallback 為 0
     }
     let mut dot_count = 0u32;
     let mut has_digit = false;
@@ -4412,8 +4416,9 @@ mod tests {
 
     #[test]
     fn test_parse_optional_nonneg_decimal() {
-        assert_eq!(parse_optional_nonneg_decimal(""), Ok(0.0));
-        assert_eq!(parse_optional_nonneg_decimal("   "), Ok(0.0));
+        // 空欄位/純空白不可靜默 fallback 為 0，須回傳 Err 讓呼叫者顯示警告
+        assert!(parse_optional_nonneg_decimal("").is_err());
+        assert!(parse_optional_nonneg_decimal("   ").is_err());
         assert_eq!(parse_optional_nonneg_decimal("0"), Ok(0.0));
         assert_eq!(parse_optional_nonneg_decimal("100"), Ok(100.0));
         assert_eq!(parse_optional_nonneg_decimal("12.345"), Ok(12.345));

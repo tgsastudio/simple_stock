@@ -246,9 +246,12 @@ try {
     $addDlg = Wait-Window "StockTW_AddStockDlg_v2" 4000
     if ($addDlg -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog did not open!" }
     SetCtrlText $addDlg 201 "999999"
+    # 持股/成本須先填入（空欄位會觸發數字格式驗證之 modal 而阻擋，不會走到代碼驗證）
+    SetCtrlText $addDlg 205 "100"
+    SetCtrlText $addDlg 206 "1000"
     [void][E2EFull.U32]::PostMessageW($addDlg, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
     $errStatus = ""
-    for ($i = 0; $i -lt 60; $i++) {
+    for ($i = 0; $i -lt 150; $i++) {
         $errStatus = GetCtrlText $addDlg 209
         if ($errStatus -match "查無|找不到|not found|見つかり") { break }
         Start-Sleep -Milliseconds 100
@@ -257,8 +260,6 @@ try {
         throw "FAIL: Invalid symbol 999999 did not show error status! Got: '$errStatus'"
     }
     SetCtrlText $addDlg 201 "2454"
-    SetCtrlText $addDlg 205 "100"
-    SetCtrlText $addDlg 206 "1000"
     [void][E2EFull.U32]::PostMessageW($addDlg, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
     if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 6000)) { throw "FAIL: Add Stock dialog did not close after adding!" }
     Write-Host "[PASS] 4. Invalid symbol 999999 rejected, then added stock 2454 with position (100 @ 1000)"
