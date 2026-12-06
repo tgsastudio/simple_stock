@@ -249,6 +249,40 @@ impl Lang {
             "0 から 100 の間で有効なパーセンテージを入力してください"
         )
     }
+    pub fn config_read_failed_msg(self) -> &'static str {
+        l10n!(
+            self,
+            "設定檔目前無法讀取（可能被其他程式鎖定或權限不足）。\n\n為保護您的原有資料，目前已暫以預設清單顯示且禁止覆蓋原檔；請排除佔用或權限問題後重新啟動。",
+            "配置文件当前无法读取（可能被其他程序锁定或权限不足）。\n\n为保护您的原有数据，目前已暂以默认列表显示且禁止覆盖原文件；请排除占用或权限问题后重新启动。",
+            "The config file could not be read (it may be locked or lack permissions).\n\nTo protect your existing data, default settings are shown and overwriting is disabled. Please resolve the lock/permissions and restart.",
+            "設定ファイルを読み込めませんでした（ロック中または権限不足の可能性があります）。\n\n既存データを保護するため、一時的に初期設定で表示し上書きを禁止しています。問題を解消して再起動してください。"
+        )
+    }
+    pub fn config_corrupted_backed_up_msg(self, bak_name: &str) -> String {
+        match self {
+            Lang::ZhTw => format!(
+                "設定檔損壞或無法解密，已自動為您備份原檔至：\n{bak_name}\n\n目前已暫以預設設定啟動。"
+            ),
+            Lang::ZhCn => format!(
+                "配置文件损坏或无法解密，已自动为您备份原文件至：\n{bak_name}\n\n目前已暂以默认设置启动。"
+            ),
+            Lang::En => format!(
+                "The config file was corrupted or could not be decrypted. Your original file was backed up to:\n{bak_name}\n\nStarted with default settings."
+            ),
+            Lang::Ja => format!(
+                "設定ファイルが破損しているか復号できませんでした。元のファイルは以下にバックアップされました：\n{bak_name}\n\n初期設定で起動しました。"
+            ),
+        }
+    }
+    pub fn config_corrupted_unbacked_msg(self) -> &'static str {
+        l10n!(
+            self,
+            "設定檔損壞或無法解密，且自動備份失敗。\n\n為保護您的原有資料，目前已暫以預設清單顯示且禁止覆蓋原檔。",
+            "配置文件损坏或无法解密，且自动备份失败。\n\n为保护您的原有数据，目前已暂以默认列表显示且禁止覆盖原文件。",
+            "The config file was corrupted and automatic backup failed.\n\nTo protect your existing data, default settings are shown and overwriting is disabled.",
+            "設定ファイルが破損しており、自動バックアップにも失敗しました。\n\n既存データを保護するため、一時的に初期設定で表示し上書きを禁止しています。"
+        )
+    }
     pub fn search_results_header(self) -> &'static str {
         l10n!(self, "線上搜尋結果（單擊帶入、雙擊直接加入）：", "在线搜索结果（单击带入、双击直接加入）：", "Search results (click to fill, double-click to add):", "検索結果（クリックで入力、ダブルクリックで追加）：")
     }

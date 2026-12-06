@@ -1757,7 +1757,7 @@ unsafe extern "system" fn settings_wndproc(
                 let loss_val = match parse_optional_nonneg_decimal(loss_trimmed) {
                     Ok(v) if v <= 100.0 => v,
                     Ok(_) => {
-                        switch_settings_tab(hwnd, st, 0);
+                        switch_settings_tab(hwnd, st, 1);
                         let msg = to_wide(st.lang.invalid_percent_msg());
                         let ttl = to_wide(st.lang.settings_title());
                         unsafe {
@@ -1767,7 +1767,7 @@ unsafe extern "system" fn settings_wndproc(
                         return 0;
                     }
                     Err(()) => {
-                        switch_settings_tab(hwnd, st, 0);
+                        switch_settings_tab(hwnd, st, 1);
                         let msg = to_wide(st.lang.invalid_number_msg());
                         let ttl = to_wide(st.lang.settings_title());
                         unsafe {

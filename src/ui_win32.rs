@@ -4,7 +4,7 @@
 //! - 雙緩衝（Double Buffering）GDI 繪製，視覺配色、卡片層次與圓角對齊原 egui 設計
 //! - 完整支援懸停回饋、手型游標、細緻捲軸、三種視窗模式、拖曳排序、持股收益與螢幕邊界保護
 
-use crate::config::{AppConfig, FxPair, Market, MarketFilter, ViewMode, WindowRect};
+use crate::config::{AppConfig, ConfigLoadIssue, FxPair, Market, MarketFilter, ViewMode, WindowRect};
 use crate::detail_window::{
     WM_APP_DETAIL_POS_SAVED, close_all_detail_windows, open_stock_detail_window,
     take_pending_pos_saves,
@@ -2969,6 +2969,24 @@ pub fn run_win32_app() {
             if IsWindow(hwnd) != 0 {
                 state_rc.borrow().repaint();
             }
+        }
+        let startup_issue = {
+            let mut st = state_rc.borrow_mut();
+            st.config.load_issue.take().map(|issue| (st.lang(), issue))
+        };
+        if let Some((lang, issue)) = startup_issue {
+            let msg_str = match issue {
+                ConfigLoadIssue::ReadFailed => lang.config_read_failed_msg().to_string(),
+                ConfigLoadIssue::CorruptedBackedUp(bak) => {
+                    lang.config_corrupted_backed_up_msg(&bak)
+                }
+                ConfigLoadIssue::CorruptedUnbacked => {
+                    lang.config_corrupted_unbacked_msg().to_string()
+                }
+            };
+            let msg = to_wide(&msg_str);
+            let ttl = to_wide("Stock TW");
+            MessageBoxW(hwnd, msg.as_ptr(), ttl.as_ptr(), MB_OK | MB_ICONWARNING);
         }
         drop(state_rc);
 

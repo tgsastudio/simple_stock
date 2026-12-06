@@ -245,6 +245,13 @@ pub enum LanguageSetting {
     Ja,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigLoadIssue {
+    ReadFailed,
+    CorruptedBackedUp(String),
+    CorruptedUnbacked,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -270,6 +277,8 @@ pub struct AppConfig {
     pub fx_watchlist: Vec<FxPair>,
     #[serde(skip)]
     pub(crate) skip_save_on_unbacked: bool,
+    #[serde(skip)]
+    pub(crate) load_issue: Option<ConfigLoadIssue>,
 }
 
 impl Default for AppConfig {
@@ -338,6 +347,7 @@ impl Default for AppConfig {
             loss_alert_pct: 7.0,
             fx_watchlist: default_fx_watchlist(),
             skip_save_on_unbacked: false,
+            load_issue: None,
         }
     }
 }
@@ -474,7 +484,20 @@ impl AppConfig {
             }
             // 解密、讀取或解析失敗：先備份原檔，避免後續 save() 直接覆蓋使用者資料
             let mut cfg = Self::default();
-            let backup_succeeded = Self::backup_corrupted_file(dat_path).is_some();
+            let bak_opt = Self::backup_corrupted_file(dat_path);
+            let backup_succeeded = bak_opt.is_some();
+            if read_failed {
+                cfg.load_issue = Some(ConfigLoadIssue::ReadFailed);
+            } else if let Some(bak_path) = bak_opt {
+                let name = bak_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("config.dat.bak")
+                    .to_string();
+                cfg.load_issue = Some(ConfigLoadIssue::CorruptedBackedUp(name));
+            } else {
+                cfg.load_issue = Some(ConfigLoadIssue::CorruptedUnbacked);
+            }
             if Self::should_refuse_overwrite(read_failed, backup_succeeded) {
                 if read_failed {
                     eprintln!(
@@ -766,11 +789,16 @@ mod tests {
 
         let reloaded = AppConfig::load_from_path(&dat_path);
         assert_eq!(reloaded.watchlist[0].name, "台積電");
+        assert_eq!(reloaded.load_issue, None);
 
         // 2. Corrupted config.dat -> backed up, original untouched if backup skipped
         fs::write(&dat_path, b"not-valid-dpapi").unwrap();
         let recovered = AppConfig::load_from_path(&dat_path);
         assert!(!recovered.skip_save_on_unbacked);
+        assert!(matches!(
+            recovered.load_issue,
+            Some(ConfigLoadIssue::CorruptedBackedUp(ref n)) if n == "config.dat.bak"
+        ));
         assert!(dir.join("config.dat.bak").exists());
 
         // 3. Guard when skip_save_on_unbacked is set: try_save_to_path must not wipe existing file
