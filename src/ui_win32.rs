@@ -979,7 +979,13 @@ impl AppState {
                 self.sc(24)
             };
             let list_top = y;
-            let list_bottom = (height - bottom_bar_h - self.sc(4)).max(list_top + self.sc(40));
+            // 浮動模式底部 8px 為縮放熱區，清單需保留同樣邊距，避免卡片下緣被縮放判定覆蓋。
+            let bottom_gap = if mode == ViewMode::FloatingWidget {
+                self.sc(8)
+            } else {
+                self.sc(4)
+            };
+            let list_bottom = (height - bottom_bar_h - bottom_gap).max(list_top + self.sc(40));
 
             if self.config.market_filter == MarketFilter::FxOnly {
                 let fx_badge_bg = if dark { rgb(18, 72, 64) } else { rgb(209, 250, 229) };
@@ -1744,8 +1750,11 @@ impl AppState {
                     right: width,
                     bottom: height,
                 };
+                let config_readonly = self.config.skip_save_on_unbacked;
                 let status_owned;
-                let status_str = if let Some(err) = &self.error_text {
+                let status_str = if config_readonly {
+                    lang.status_config_readonly()
+                } else if let Some(err) = &self.error_text {
                     err.as_str()
                 } else {
                     match self.worker_status {
@@ -1762,7 +1771,9 @@ impl AppState {
                         WorkerStatus::IdleClosed => lang.status_idle_closed(),
                     }
                 };
-                let status_col = if self.error_text.is_some() {
+                let status_col = if config_readonly {
+                    if dark { rgb(245, 158, 11) } else { rgb(180, 83, 9) }
+                } else if self.error_text.is_some() {
                     rgb(245, 130, 100)
                 } else {
                     text_muted

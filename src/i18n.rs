@@ -283,6 +283,15 @@ impl Lang {
     pub fn status_idle_closed(self) -> &'static str {
         l10n!(self, "休市待機中 (省電暫停)", "休市待机中 (省电暂停)", "Market closed (eco standby)", "休場中（省電力待機）")
     }
+    pub fn status_config_readonly(self) -> &'static str {
+        l10n!(
+            self,
+            "設定檔讀取失敗，本次變更不會儲存",
+            "设置文件读取失败，本次变更不会保存",
+            "Config load failed; changes will not be saved this session",
+            "設定ファイルの読み込みに失敗しました。今回の変更は保存されません"
+        )
+    }
 
     pub fn refresh_label(self, mode: RefreshMode) -> &'static str {
         match (self, mode) {
