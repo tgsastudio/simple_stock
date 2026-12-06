@@ -2885,31 +2885,28 @@ pub fn resolve_fx_rate(
         return Some(1.0);
     }
     let direct_key = format!("{}/{}", from.to_uppercase(), to.to_uppercase());
-    if let Some(q) = fx_quotes.get(&direct_key) {
-        if q.rate.is_finite() && q.rate > 0.0 {
+    if let Some(q) = fx_quotes.get(&direct_key)
+        && q.rate.is_finite() && q.rate > 0.0 {
             return Some(q.rate);
         }
-    }
     let rev_key = format!("{}/{}", to.to_uppercase(), from.to_uppercase());
-    if let Some(q) = fx_quotes.get(&rev_key) {
-        if q.rate.is_finite() && q.rate > 0.0 {
+    if let Some(q) = fx_quotes.get(&rev_key)
+        && q.rate.is_finite() && q.rate > 0.0 {
             let inv = 1.0 / q.rate;
             if inv.is_finite() && inv > 0.0 {
                 return Some(inv);
             }
         }
-    }
     // 透過 TWD 交叉換算
     let to_twd = |cur: &str| -> Option<f64> {
         if cur.eq_ignore_ascii_case("TWD") {
             return Some(1.0);
         }
         let k = format!("{}/TWD", cur.to_uppercase());
-        if let Some(q) = fx_quotes.get(&k) {
-            if q.rate.is_finite() && q.rate > 0.0 {
+        if let Some(q) = fx_quotes.get(&k)
+            && q.rate.is_finite() && q.rate > 0.0 {
                 return Some(q.rate);
             }
-        }
         None
     };
     if let (Some(f_twd), Some(t_twd)) = (to_twd(from), to_twd(to)) {

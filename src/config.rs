@@ -357,16 +357,7 @@ impl AppConfig {
         }
     }
     pub fn config_path() -> PathBuf {
-        // Portable mode: if config.dat or legacy config.json exists next to the executable, use it.
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let portable_dat = dir.join("config.dat");
-                let portable_json = dir.join("config.json");
-                if portable_dat.exists() || portable_json.exists() {
-                    return portable_dat;
-                }
-            }
-        }
+        // 固定使用者設定檔位置（不支援 Portable 模式，避免設定檔散落於執行檔旁）
         if let Some(proj) = directories::ProjectDirs::from("com", "tgsastudio", "simple_stock") {
             return proj.config_dir().join("config.dat");
         }
@@ -399,6 +390,11 @@ impl AppConfig {
         };
         fs::copy(path, &target).ok()?;
         Some(target)
+    }
+
+    /// 讀取失敗或備份失敗時，一律拒絕覆寫既有設定檔；僅「內容損壞且已成功備份」允許重建。
+    fn should_refuse_overwrite(read_failed: bool, backup_succeeded: bool) -> bool {
+        read_failed || !backup_succeeded
     }
 
     /// 正規化並過濾無效與重複的貨幣對
@@ -460,26 +456,38 @@ impl AppConfig {
 
     fn load_from_path(dat_path: &Path) -> Self {
         if dat_path.exists() {
+            // 區分「I/O 讀取失敗」與「內容真的損壞」：讀取失敗即使備份成功也可能只是暫時性鎖檔，
+            // 不可讓後續 save() 覆蓋既有的使用者設定檔。
+            let mut read_failed = false;
             match Self::read_file_with_retry(dat_path) {
                 Ok(raw) => {
-                    if let Ok(bytes) = storage::decrypt_bytes(&raw) {
-                        if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
+                    if let Ok(bytes) = storage::decrypt_bytes(&raw)
+                        && let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
                             cfg.sanitize();
                             return cfg;
                         }
-                    }
                 }
                 Err(e) => {
+                    read_failed = true;
                     eprintln!("[Stock TW] Failed to read config {:?}: {e}", dat_path);
                 }
             }
             // 解密、讀取或解析失敗：先備份原檔，避免後續 save() 直接覆蓋使用者資料
             let mut cfg = Self::default();
-            if Self::backup_corrupted_file(dat_path).is_none() {
-                eprintln!(
-                    "[Stock TW] Failed to back up unreadable config {:?}; refusing to overwrite existing file.",
-                    dat_path
-                );
+            let backup_succeeded = Self::backup_corrupted_file(dat_path).is_some();
+            if Self::should_refuse_overwrite(read_failed, backup_succeeded) {
+                if read_failed {
+                    eprintln!(
+                        "[Stock TW] Config read failed for {:?}; refusing to overwrite existing file to protect user data.",
+                        dat_path
+                    );
+                }
+                if !backup_succeeded {
+                    eprintln!(
+                        "[Stock TW] Failed to back up unreadable config {:?}; refusing to overwrite existing file.",
+                        dat_path
+                    );
+                }
                 cfg.skip_save_on_unbacked = true;
             }
             cfg.sanitize();
@@ -488,17 +496,15 @@ impl AppConfig {
 
         // Seamless migration from legacy plaintext config.json -> encrypted config.dat
         let legacy_json = dat_path.with_extension("json");
-        if legacy_json.exists() {
-            if let Ok(text) = fs::read_to_string(&legacy_json) {
-                if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) {
+        if legacy_json.exists()
+            && let Ok(text) = fs::read_to_string(&legacy_json)
+                && let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) {
                     cfg.sanitize();
                     if cfg.try_save_to_path(dat_path).is_ok() {
                         let _ = fs::remove_file(&legacy_json);
                     }
                     return cfg;
                 }
-            }
-        }
 
         let mut cfg = Self::default();
         cfg.sanitize();
@@ -558,6 +564,16 @@ mod tests {
         assert_eq!(fs::read(&bak2).unwrap(), b"corrupted-v2");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overwrite_protection_truth_table() {
+        // 讀取失敗（可能只是暫時鎖檔）或備份失敗時，一律拒絕覆寫既有設定檔
+        assert!(AppConfig::should_refuse_overwrite(true, true));
+        assert!(AppConfig::should_refuse_overwrite(true, false));
+        assert!(AppConfig::should_refuse_overwrite(false, false));
+        // 僅「內容確實損壞且已成功備份」才允許以預設值重建設定檔
+        assert!(!AppConfig::should_refuse_overwrite(false, true));
     }
 
     #[test]

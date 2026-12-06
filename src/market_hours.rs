@@ -65,7 +65,7 @@ impl TradingPeriod {
 /// (2nd Sunday in March 02:00 EST = 07:00 UTC, to 1st Sunday in November 02:00 EDT = 06:00 UTC).
 fn is_us_dst(utc: chrono::DateTime<Utc>) -> bool {
     let month = utc.month();
-    if month < 3 || month > 11 {
+    if !(3..=11).contains(&month) {
         return false;
     }
     if month > 3 && month < 11 {

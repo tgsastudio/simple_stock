@@ -284,6 +284,38 @@ impl Drop for BackBuffer {
     }
 }
 
+/// 詳情視窗一次性建立的配色集合（深／淺色主題），避免在子繪製函式間傳遞十餘個色彩參數
+#[derive(Clone, Copy)]
+struct ChartPalette {
+    bg_col: u32,
+    card_bg: u32,
+    card_border: u32,
+    text_primary: u32,
+    text_muted: u32,
+    text_dim: u32,
+    div_col: u32,
+    grid_col: u32,
+    up_col: u32,
+    down_col: u32,
+    up_fill: u32,
+    down_fill: u32,
+    amber_col: u32,
+    cyan_col: u32,
+    blue_col: u32,
+}
+
+/// 走勢圖繪圖區版面座標，集中傳遞避免 `paint_chart_data` 參數過多
+#[derive(Clone, Copy)]
+struct PlotGeom {
+    plot_l: i32,
+    plot_r: i32,
+    plot_t: i32,
+    line_b: i32,
+    vol_t: i32,
+    vol_b: i32,
+    axis_w: i32,
+}
+
 struct DetailState {
     hwnd: HWND,
     owner_hwnd: HWND,
@@ -522,40 +554,61 @@ impl DetailState {
         let dpi = self.dpi();
         let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
 
-        // Palette
-        let bg_col = if dark { rgb(18, 21, 28) } else { rgb(243, 246, 251) };
-        let card_bg = if dark { rgb(24, 28, 36) } else { rgb(255, 255, 255) };
-        let card_border = if dark { rgb(40, 48, 64) } else { rgb(214, 222, 234) };
-        let text_primary = if dark { rgb(241, 245, 249) } else { rgb(15, 23, 42) };
-        let text_muted = if dark { rgb(148, 163, 184) } else { rgb(100, 116, 139) };
-        let text_dim = if dark { rgb(100, 116, 139) } else { rgb(148, 163, 184) };
-        let div_col = if dark { rgb(38, 45, 61) } else { rgb(226, 232, 240) };
-        let grid_col = if dark { rgb(35, 41, 54) } else { rgb(236, 240, 247) };
-
-        let up_col = if self.is_red_up() {
-            if dark { rgb(239, 68, 68) } else { rgb(220, 38, 38) }
-        } else {
-            if dark { rgb(34, 197, 94) } else { rgb(22, 163, 74) }
+        // Palette（集中建立後解構回本地名稱，供下方既有繪製程式碼沿用）
+        let pal = ChartPalette {
+            bg_col: if dark { rgb(18, 21, 28) } else { rgb(243, 246, 251) },
+            card_bg: if dark { rgb(24, 28, 36) } else { rgb(255, 255, 255) },
+            card_border: if dark { rgb(40, 48, 64) } else { rgb(214, 222, 234) },
+            text_primary: if dark { rgb(241, 245, 249) } else { rgb(15, 23, 42) },
+            text_muted: if dark { rgb(148, 163, 184) } else { rgb(100, 116, 139) },
+            text_dim: if dark { rgb(100, 116, 139) } else { rgb(148, 163, 184) },
+            div_col: if dark { rgb(38, 45, 61) } else { rgb(226, 232, 240) },
+            grid_col: if dark { rgb(35, 41, 54) } else { rgb(236, 240, 247) },
+            up_col: if self.is_red_up() {
+                if dark { rgb(239, 68, 68) } else { rgb(220, 38, 38) }
+            } else if dark {
+                rgb(34, 197, 94)
+            } else {
+                rgb(22, 163, 74)
+            },
+            down_col: if self.is_red_up() {
+                if dark { rgb(34, 197, 94) } else { rgb(22, 163, 74) }
+            } else if dark {
+                rgb(239, 68, 68)
+            } else {
+                rgb(220, 38, 38)
+            },
+            up_fill: if self.is_red_up() {
+                if dark { rgb(58, 26, 32) } else { rgb(254, 226, 226) }
+            } else if dark {
+                rgb(22, 54, 38)
+            } else {
+                rgb(220, 252, 231)
+            },
+            down_fill: if self.is_red_up() {
+                if dark { rgb(22, 54, 38) } else { rgb(220, 252, 231) }
+            } else if dark {
+                rgb(58, 26, 32)
+            } else {
+                rgb(254, 226, 226)
+            },
+            amber_col: if dark { rgb(245, 158, 11) } else { rgb(217, 119, 6) },
+            cyan_col: if dark { rgb(56, 189, 248) } else { rgb(2, 132, 199) },
+            blue_col: if dark { rgb(96, 165, 250) } else { rgb(37, 99, 235) },
         };
-        let down_col = if self.is_red_up() {
-            if dark { rgb(34, 197, 94) } else { rgb(22, 163, 74) }
-        } else {
-            if dark { rgb(239, 68, 68) } else { rgb(220, 38, 38) }
-        };
-        let up_fill = if self.is_red_up() {
-            if dark { rgb(58, 26, 32) } else { rgb(254, 226, 226) }
-        } else {
-            if dark { rgb(22, 54, 38) } else { rgb(220, 252, 231) }
-        };
-        let down_fill = if self.is_red_up() {
-            if dark { rgb(22, 54, 38) } else { rgb(220, 252, 231) }
-        } else {
-            if dark { rgb(58, 26, 32) } else { rgb(254, 226, 226) }
-        };
-
-        let amber_col = if dark { rgb(245, 158, 11) } else { rgb(217, 119, 6) };
-        let cyan_col = if dark { rgb(56, 189, 248) } else { rgb(2, 132, 199) };
-        let blue_col = if dark { rgb(96, 165, 250) } else { rgb(37, 99, 235) };
+        let ChartPalette {
+            bg_col,
+            card_bg,
+            card_border,
+            text_primary,
+            text_muted,
+            text_dim,
+            up_col,
+            down_col,
+            cyan_col,
+            blue_col,
+            ..
+        } = pal;
 
         unsafe {
             SetBkMode(dc, TRANSPARENT as i32);
@@ -761,6 +814,15 @@ impl DetailState {
         let line_b = plot_t + line_h;
         let vol_t = line_b + sc(10);
         let vol_b = chart_rc.bottom - sc(22);
+        let geom = PlotGeom {
+            plot_l,
+            plot_r,
+            plot_t,
+            line_b,
+            vol_t,
+            vol_b,
+            axis_w,
+        };
 
         self.plot_rect = RECT { left: plot_l, top: plot_t, right: plot_r, bottom: vol_b };
 
@@ -772,22 +834,8 @@ impl DetailState {
                     dc,
                     c,
                     prev_close.unwrap_or(c.prev_close),
-                    plot_l,
-                    plot_r,
-                    plot_t,
-                    line_b,
-                    vol_t,
-                    vol_b,
-                    axis_w,
-                    grid_col,
-                    div_col,
-                    text_muted,
-                    text_dim,
-                    amber_col,
-                    up_col,
-                    down_col,
-                    up_fill,
-                    down_fill,
+                    &geom,
+                    &pal,
                     dark,
                 );
             }
@@ -804,12 +852,12 @@ impl DetailState {
         // 左卡：當日行情
         let left_card = RECT { left: pad, top: cards_top, right: pad + half_w, bottom: cards_bot };
         draw_round_card(dc, &left_card, sc(10), card_bg, card_border);
-        self.paint_market_card(dc, &left_card, cur_price, prev_close, text_primary, text_muted, div_col, up_col, down_col);
+        self.paint_market_card(dc, &left_card, cur_price, prev_close, &pal);
 
         // 右卡：持股與損益
         let right_card = RECT { left: left_card.right + gap, top: cards_top, right: w - pad, bottom: cards_bot };
         draw_round_card(dc, &right_card, sc(10), card_bg, card_border);
-        self.paint_position_card(dc, &right_card, cur_price, text_primary, text_muted, div_col, up_col, down_col, blue_col, card_border, dark);
+        self.paint_position_card(dc, &right_card, cur_price, &pal, dark);
 
         // ─── 4. 底部狀態列 ───
         let foot_top = h - pad - footer_h + sc(4);
@@ -834,30 +882,36 @@ impl DetailState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_chart_data(
         &self,
         dc: HDC,
         chart: &IntradayChartData,
         prev_close: f64,
-        plot_l: i32,
-        plot_r: i32,
-        plot_t: i32,
-        line_b: i32,
-        vol_t: i32,
-        vol_b: i32,
-        axis_w: i32,
-        grid_col: u32,
-        div_col: u32,
-        text_muted: u32,
-        text_dim: u32,
-        amber_col: u32,
-        up_col: u32,
-        down_col: u32,
-        up_fill: u32,
-        down_fill: u32,
+        geom: &PlotGeom,
+        pal: &ChartPalette,
         dark: bool,
     ) {
+        let PlotGeom {
+            plot_l,
+            plot_r,
+            plot_t,
+            line_b,
+            vol_t,
+            vol_b,
+            axis_w,
+        } = *geom;
+        let ChartPalette {
+            grid_col,
+            div_col,
+            text_muted,
+            text_dim,
+            amber_col,
+            up_col,
+            down_col,
+            up_fill,
+            down_fill,
+            ..
+        } = *pal;
         let sc = |px: i32| self.sc(px);
         let lang = self.lang();
         let dec = self.price_decimals();
@@ -897,7 +951,7 @@ impl DetailState {
 
         unsafe {
             // 水平網格與右側價格軸
-            let gpen = CreatePen(PS_SOLID as i32, 1, grid_col);
+            let gpen = CreatePen(PS_SOLID, 1, grid_col);
             let old_pen = SelectObject(dc, gpen as _);
             for i in 0..=4 {
                 let gy = plot_t + (line_h * i) / 4;
@@ -914,7 +968,7 @@ impl DetailState {
             }
 
             // K/折線與成交量分隔線
-            let dpen = CreatePen(PS_SOLID as i32, 1, div_col);
+            let dpen = CreatePen(PS_SOLID, 1, div_col);
             SelectObject(dc, dpen as _);
             MoveToEx(dc, plot_l, line_b + sc(4), ptr::null_mut());
             LineTo(dc, plot_r, line_b + sc(4));
@@ -930,7 +984,7 @@ impl DetailState {
             let mut ppen = ptr::null_mut();
             if has_prev_close {
                 let prev_y = price_to_y(prev_close);
-                ppen = CreatePen(PS_DOT as i32, 1, amber_col);
+                ppen = CreatePen(PS_DOT, 1, amber_col);
                 SelectObject(dc, ppen as _);
                 MoveToEx(dc, plot_l, prev_y, ptr::null_mut());
                 LineTo(dc, plot_r, prev_y);
@@ -981,7 +1035,7 @@ impl DetailState {
             IntersectClipRect(dc, plot_l, plot_t - stroke_w, plot_r + 1, prev_y.max(plot_t));
             if poly_pts.len() >= 3 {
                 let br = CreateSolidBrush(up_fill);
-                let np = CreatePen(PS_SOLID as i32, 0, up_fill);
+                let np = CreatePen(PS_SOLID, 0, up_fill);
                 let obr = SelectObject(dc, br as _);
                 let opn = SelectObject(dc, np as _);
                 Polygon(dc, poly_pts.as_ptr(), poly_pts.len() as i32);
@@ -991,7 +1045,7 @@ impl DetailState {
                 DeleteObject(np as _);
             }
             if pts.len() >= 2 {
-                let pen = CreatePen(PS_SOLID as i32, stroke_w, up_col);
+                let pen = CreatePen(PS_SOLID, stroke_w, up_col);
                 let opn = SelectObject(dc, pen as _);
                 Polyline(dc, pts.as_ptr(), pts.len() as i32);
                 SelectObject(dc, opn);
@@ -1004,7 +1058,7 @@ impl DetailState {
             IntersectClipRect(dc, plot_l, prev_y.min(line_b), plot_r + 1, line_b + stroke_w);
             if poly_pts.len() >= 3 {
                 let br = CreateSolidBrush(down_fill);
-                let np = CreatePen(PS_SOLID as i32, 0, down_fill);
+                let np = CreatePen(PS_SOLID, 0, down_fill);
                 let obr = SelectObject(dc, br as _);
                 let opn = SelectObject(dc, np as _);
                 Polygon(dc, poly_pts.as_ptr(), poly_pts.len() as i32);
@@ -1014,7 +1068,7 @@ impl DetailState {
                 DeleteObject(np as _);
             }
             if pts.len() >= 2 {
-                let pen = CreatePen(PS_SOLID as i32, stroke_w, down_col);
+                let pen = CreatePen(PS_SOLID, stroke_w, down_col);
                 let opn = SelectObject(dc, pen as _);
                 Polyline(dc, pts.as_ptr(), pts.len() as i32);
                 SelectObject(dc, opn);
@@ -1078,13 +1132,13 @@ impl DetailState {
         }
 
         // 十字準線繪製
-        if let Some(hidx) = self.hover_point_idx {
-            if let (Some(hp), Some(pt)) = (pts.get(hidx), chart.points.get(hidx)) {
+        if let Some(hidx) = self.hover_point_idx
+            && let (Some(hp), Some(pt)) = (pts.get(hidx), chart.points.get(hidx)) {
                 let is_up = pt.price >= prev_close;
                 let dot_col = if is_up { up_col } else { down_col };
                 let cross_col = if dark { rgb(148, 163, 184) } else { rgb(100, 116, 139) };
                 unsafe {
-                    let cpen = CreatePen(PS_DOT as i32, 1, cross_col);
+                    let cpen = CreatePen(PS_DOT, 1, cross_col);
                     let opn = SelectObject(dc, cpen as _);
                     MoveToEx(dc, hp.x, plot_t, ptr::null_mut());
                     LineTo(dc, hp.x, vol_b);
@@ -1098,7 +1152,7 @@ impl DetailState {
                     let r_inner = sc(3);
                     let wbr = CreateSolidBrush(rgb(255, 255, 255));
                     let dbr = CreateSolidBrush(dot_col);
-                    let np = CreatePen(PS_SOLID as i32, 1, dot_col);
+                    let np = CreatePen(PS_SOLID, 1, dot_col);
                     let obr = SelectObject(dc, wbr as _);
                     let opn2 = SelectObject(dc, np as _);
                     Ellipse(dc, hp.x - r_outer, hp.y - r_outer, hp.x + r_outer, hp.y + r_outer);
@@ -1134,22 +1188,24 @@ impl DetailState {
                     self.fonts.small_bold,
                 );
             }
-        }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_market_card(
         &self,
         dc: HDC,
         card: &RECT,
         cur_price: Option<f64>,
         prev_close: Option<f64>,
-        text_primary: u32,
-        text_muted: u32,
-        div_col: u32,
-        up_col: u32,
-        down_col: u32,
+        pal: &ChartPalette,
     ) {
+        let ChartPalette {
+            text_primary,
+            text_muted,
+            div_col,
+            up_col,
+            down_col,
+            ..
+        } = *pal;
         let sc = |px: i32| self.sc(px);
         let lang = self.lang();
         let dec = self.price_decimals();
@@ -1201,7 +1257,7 @@ impl DetailState {
 
         let div_y = card.top + sc(34);
         unsafe {
-            let p = CreatePen(PS_SOLID as i32, 1, div_col);
+            let p = CreatePen(PS_SOLID, 1, div_col);
             let op = SelectObject(dc, p as _);
             MoveToEx(dc, card.left + sc(14), div_y, ptr::null_mut());
             LineTo(dc, card.right - sc(14), div_y);
@@ -1270,21 +1326,24 @@ impl DetailState {
         draw_kv_rows(dc, card, div_y + sc(10), &rows, &self.fonts, text_muted);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_position_card(
         &mut self,
         dc: HDC,
         card: &RECT,
         cur_price: Option<f64>,
-        text_primary: u32,
-        text_muted: u32,
-        div_col: u32,
-        up_col: u32,
-        down_col: u32,
-        blue_col: u32,
-        card_border: u32,
+        pal: &ChartPalette,
         dark: bool,
     ) {
+        let ChartPalette {
+            text_primary,
+            text_muted,
+            div_col,
+            up_col,
+            down_col,
+            blue_col,
+            card_border,
+            ..
+        } = *pal;
         let dpi = self.dpi();
         let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
         let lang = self.lang();
@@ -1324,7 +1383,7 @@ impl DetailState {
 
         let div_y = card.top + sc(34);
         unsafe {
-            let p = CreatePen(PS_SOLID as i32, 1, div_col);
+            let p = CreatePen(PS_SOLID, 1, div_col);
             let op = SelectObject(dc, p as _);
             MoveToEx(dc, card.left + sc(14), div_y, ptr::null_mut());
             LineTo(dc, card.right - sc(14), div_y);
@@ -1422,7 +1481,7 @@ fn draw_kv_rows(
 fn draw_round_card(dc: HDC, rc: &RECT, radius: i32, fill: u32, border: u32) {
     unsafe {
         let br = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID as i32, 1, border);
+        let pen = CreatePen(PS_SOLID, 1, border);
         let obr = SelectObject(dc, br as _);
         let opn = SelectObject(dc, pen as _);
         RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
@@ -1553,7 +1612,7 @@ unsafe extern "system" fn detail_wndproc(
                     let mut st = state_rc.borrow_mut();
                     st.paint(hdc, rc.right - rc.left, rc.bottom - rc.top);
                 }
-                unsafe { EndPaint(hwnd, &mut ps) };
+                unsafe { EndPaint(hwnd, &ps) };
             }
             0
         }
@@ -1721,8 +1780,7 @@ unsafe extern "system" fn detail_wndproc(
                     };
                     if let Some((shares, cost)) =
                         open_edit_position_dialog(hwnd, &item, cur_p, &config)
-                    {
-                        if alive.load(Ordering::Acquire) && unsafe { IsWindow(hwnd) != 0 } {
+                        && alive.load(Ordering::Acquire) && unsafe { IsWindow(hwnd) != 0 } {
                             let (key, owner_hwnd) = {
                                 let mut st = state_rc.borrow_mut();
                                 st.item.shares = shares;
@@ -1737,7 +1795,6 @@ unsafe extern "system" fn detail_wndproc(
                                 }
                             }
                         }
-                    }
                 }
                 None => {}
             }
@@ -1835,6 +1892,8 @@ pub fn open_stock_detail_window(
     unsafe {
         let hinst = GetModuleHandleW(ptr::null());
         let cls_name = to_wide("StockTW_DetailWindow_v1");
+        // 注意：此處的 1 是「第一個圖示資源 ID」，並非指標；勿改成 ptr::dangling（其位址為對齊值 2 會載錯資源）
+        #[allow(clippy::manual_dangling_ptr)]
         let app_icon = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 0, 0, 0x0000_8040);
 
         REGISTER_DETAIL_CLASS.call_once(|| {

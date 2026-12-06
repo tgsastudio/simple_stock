@@ -99,11 +99,10 @@ fn parse_f64_opt(v: Option<&Value>) -> Option<f64> {
 fn parse_first_book_price(v: Option<&Value>) -> Option<f64> {
     let s = v?.as_str()?;
     for part in s.split('_') {
-        if let Some(p) = part.trim().parse::<f64>().ok().filter(|v| v.is_finite()) {
-            if p > 0.0 {
+        if let Some(p) = part.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+            && p > 0.0 {
                 return Some(p);
             }
-        }
     }
     None
 }
@@ -187,8 +186,7 @@ pub fn fetch_tw_batch_with_cancel(
             .set("Referer", "https://mis.twse.com.tw/")
             .set("Cache-Control", "no-cache")
             .call()
-        {
-            if let Ok(body) = resp.into_json::<Value>() {
+            && let Ok(body) = resp.into_json::<Value>() {
                 let updated_at = now_hms();
                 if let Some(arr) = body.get("msgArray").and_then(|v| v.as_array()) {
                     for entry in arr {
@@ -252,7 +250,6 @@ pub fn fetch_tw_batch_with_cancel(
                     }
                 }
             }
-        }
     }
 
     // 3. Fallback: Yahoo Finance for any still-missing TW symbols
@@ -261,7 +258,7 @@ pub fn fetch_tw_batch_with_cancel(
             return Ok(result);
         }
         let key = item.key();
-        if !result.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = result.entry(key) {
             let code = sanitize_symbol(&item.symbol);
             if code.is_empty() {
                 continue;
@@ -269,7 +266,7 @@ pub fn fetch_tw_batch_with_cancel(
             if let Ok(q) = fetch_yahoo_single(agent, &format!("{code}.TW"), item, false)
                 .or_else(|_| fetch_yahoo_single(agent, &format!("{code}.TWO"), item, false))
             {
-                result.insert(key, q);
+                e.insert(q);
             }
         }
     }
@@ -547,9 +544,9 @@ fn parse_intraday_points(body: &Value, reg_period: Option<TradingPeriod>, includ
         all_points.push(IntradayPoint { ts, price, volume: vol });
     }
 
-    if !include_extended {
-        if let Some(tp) = reg_period {
-            if tp.reg_start > 0 && tp.reg_end > 0 {
+    if !include_extended
+        && let Some(tp) = reg_period
+            && tp.reg_start > 0 && tp.reg_end > 0 {
                 let reg_points: Vec<IntradayPoint> = all_points
                     .iter()
                     .filter(|p| p.ts >= tp.reg_start && p.ts <= tp.reg_end)
@@ -559,8 +556,6 @@ fn parse_intraday_points(body: &Value, reg_period: Option<TradingPeriod>, includ
                     return reg_points;
                 }
             }
-        }
-    }
     all_points
 }
 

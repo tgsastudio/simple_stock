@@ -359,7 +359,7 @@ pub fn format_number(val: f64, decimals: usize) -> String {
     let int_commas: String = with_commas.chars().rev().collect();
 
     let is_zero = int_part.bytes().all(|b| b == b'0')
-        && dec_part.map_or(true, |d| d.bytes().all(|b| b == b'0'));
+        && dec_part.is_none_or(|d| d.bytes().all(|b| b == b'0'));
     let prefix = if neg && !is_zero { "-" } else { "" };
     match dec_part {
         Some(d) => format!("{prefix}{int_commas}.{d}"),

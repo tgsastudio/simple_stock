@@ -52,7 +52,7 @@ pub enum WorkerEvent {
 
 /// 判斷距上次時間點是否已達到指定間隔；`None` 代表尚未執行過或已要求立即刷新（完全避免 Windows 開機未滿 1 小時 `Instant` 減法溢位）
 fn is_elapsed(last: Option<Instant>, required: Duration) -> bool {
-    last.map_or(true, |t| t.elapsed() >= required)
+    last.is_none_or(|t| t.elapsed() >= required)
 }
 
 /// 取得指定市場的股票代碼集合（不因排序、股數、成本或名稱補齊而觸發重抓）
@@ -186,12 +186,11 @@ impl QuoteWorker {
                                 && is_elapsed(last_tw_probe, Duration::from_secs(60))
                             {
                                 last_tw_probe = Some(Instant::now());
-                                if let Some(tp) = fetch_market_trading_period(&agent, "^TWII") {
-                                    if tw_period != Some(tp) {
+                                if let Some(tp) = fetch_market_trading_period(&agent, "^TWII")
+                                    && tw_period != Some(tp) {
                                         tw_period = Some(tp);
                                         periods_dirty = true;
                                     }
-                                }
                                 if shutdown_worker.load(Ordering::Acquire) {
                                     break;
                                 }
@@ -260,12 +259,11 @@ impl QuoteWorker {
                                 && is_elapsed(last_us_probe, Duration::from_secs(60))
                             {
                                 last_us_probe = Some(Instant::now());
-                                if let Some(tp) = fetch_market_trading_period(&agent, "^GSPC") {
-                                    if us_period != Some(tp) {
+                                if let Some(tp) = fetch_market_trading_period(&agent, "^GSPC")
+                                    && us_period != Some(tp) {
                                         us_period = Some(tp);
                                         periods_dirty = true;
                                     }
-                                }
                                 if shutdown_worker.load(Ordering::Acquire) {
                                     break;
                                 }

@@ -103,12 +103,11 @@ fn parse_github_release_json(body: &Value, current_version: &str) -> UpdateCheck
             if let (Some(name), Some(url)) = (
                 asset.get("name").and_then(|v| v.as_str()),
                 asset.get("browser_download_url").and_then(|v| v.as_str()),
-            ) {
-                if name.to_ascii_lowercase().ends_with(".exe") {
+            )
+                && name.to_ascii_lowercase().ends_with(".exe") {
                     download_url = url.to_string();
                     break;
                 }
-            }
         }
     }
 

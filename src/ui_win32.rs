@@ -51,7 +51,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
-    HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsWindow, LWA_ALPHA,
+    HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENWSE,
+    IDC_SIZENS, IDC_SIZEWE, IMAGE_ICON, IsWindow, LWA_ALPHA,
     LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
@@ -70,6 +71,42 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_NCHITTEST: u32 = 0x0084;
+
+// Win32 非客戶區命中碼（供浮動模式自訂縮放邊緣使用）
+const HTCLIENT: u32 = 1;
+const HTLEFT: u32 = 10;
+const HTRIGHT: u32 = 11;
+const HTTOP: u32 = 12;
+const HTTOPLEFT: u32 = 13;
+const HTTOPRIGHT: u32 = 14;
+const HTBOTTOM: u32 = 15;
+const HTBOTTOMLEFT: u32 = 16;
+const HTBOTTOMRIGHT: u32 = 17;
+
+/// 浮動（無邊框 WS_POPUP）模式下，依游標是否落在視窗邊緣回傳對應的命中碼，
+/// 讓系統接管縮放；不在邊緣則回傳 `HTCLIENT` 維持一般客戶區操作。
+unsafe fn floating_resize_code(hwnd: HWND, x: i32, y: i32, border: i32) -> u32 {
+    let mut wr: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut wr) } == 0 {
+        return HTCLIENT;
+    }
+    let l = x <= wr.left + border;
+    let r = x >= wr.right - border;
+    let t = y <= wr.top + border;
+    let b = y >= wr.bottom - border;
+    match (l, r, t, b) {
+        (true, false, true, false) => HTTOPLEFT,
+        (true, false, false, true) => HTBOTTOMLEFT,
+        (false, true, true, false) => HTTOPRIGHT,
+        (false, true, false, true) => HTBOTTOMRIGHT,
+        (true, false, false, false) => HTLEFT,
+        (false, true, false, false) => HTRIGHT,
+        (false, false, true, false) => HTTOP,
+        (false, false, false, true) => HTBOTTOM,
+        _ => HTCLIENT,
+    }
+}
 
 /// 計算指定市場（台股或美股）的總未實現損益與報酬率，完整防範 NaN / Inf / 0 價 / -0.0 等例外
 fn compute_market_total_pnl(
@@ -134,18 +171,10 @@ fn resolve_window_pos(saved: &WindowRect) -> (i32, i32) {
 
 // 右鍵選單指令 ID
 const CMD_CTX_EDIT: u32 = 1001;
-const CMD_CTX_TOP: u32 = 1002;
-const CMD_CTX_UP: u32 = 1003;
-const CMD_CTX_DOWN: u32 = 1004;
 const CMD_CTX_DELETE: u32 = 1005;
 
 // 匯率卡片右鍵選單指令 ID
-const CMD_FX_CTX_CONVERT: u32 = 1101;
 const CMD_FX_CTX_WEB: u32 = 1102;
-const CMD_FX_CTX_BOT_WEB: u32 = 1107;
-const CMD_FX_CTX_TOP: u32 = 1103;
-const CMD_FX_CTX_UP: u32 = 1104;
-const CMD_FX_CTX_DOWN: u32 = 1105;
 const CMD_FX_CTX_DELETE: u32 = 1106;
 
 /// 畫面上可互動元件的命中目標
@@ -381,12 +410,10 @@ impl AppState {
                     let mut name_updated = false;
                     for (k, q) in map {
                         if let Some(item) = self.config.watchlist.iter_mut().find(|i| i.key() == k)
-                        {
-                            if item.should_sync_quote_name(&q.display_name) {
+                            && item.should_sync_quote_name(&q.display_name) {
                                 item.name = q.display_name.trim().to_string();
                                 name_updated = true;
                             }
-                        }
                         self.quotes.insert(k, q);
                     }
                     if name_updated {
@@ -1219,13 +1246,7 @@ impl AppState {
                     .get(&item.key())
                     .and_then(|q| item.pnl(q.price))
                     .is_some();
-                let card_h = self.sc(if is_compact {
-                    if has_pnl { 72 } else { 48 }
-                } else if has_pnl {
-                    78
-                } else {
-                    54
-                });
+                let card_h = self.sc(if has_pnl { 78 } else { 54 });
                 total_h += card_h + gap;
             }
             let view_h = (list_bottom - list_top).max(1);
@@ -1338,28 +1359,26 @@ impl AppState {
                         let row1_top = card_r.top + self.sc(6);
                         let row1_h = self.sc(20);
                         let mut sx = lx;
-                        if !is_compact {
-                            let badge_r = RECT {
-                                left: sx,
-                                top: row1_top + self.sc(2),
-                                right: sx + self.sc(24),
-                                bottom: row1_top + row1_h - self.sc(2),
-                            };
-                            let (bbg, bfg) = match item.market {
-                                Market::Tw => (tw_badge_bg, tw_badge_fg),
-                                Market::Us => (us_badge_bg, us_badge_fg),
-                            };
-                            draw_round_box(mem_dc, &badge_r, bbg, bbg, self.sc(4));
-                            draw_text(
-                                mem_dc,
-                                item.market.badge(),
-                                &badge_r,
-                                self.fonts.badge,
-                                bfg,
-                                DT_SINGLELINE | DT_VCENTER | DT_CENTER,
-                            );
-                            sx += self.sc(30);
-                        }
+                        let badge_r = RECT {
+                            left: sx,
+                            top: row1_top + self.sc(2),
+                            right: sx + self.sc(24),
+                            bottom: row1_top + row1_h - self.sc(2),
+                        };
+                        let (bbg, bfg) = match item.market {
+                            Market::Tw => (tw_badge_bg, tw_badge_fg),
+                            Market::Us => (us_badge_bg, us_badge_fg),
+                        };
+                        draw_round_box(mem_dc, &badge_r, bbg, bbg, self.sc(4));
+                        draw_text(
+                            mem_dc,
+                            item.market.badge(),
+                            &badge_r,
+                            self.fonts.badge,
+                            bfg,
+                            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                        );
+                        sx += self.sc(30);
 
                         let sym_w = self.sc(if is_compact { 72 } else { 64 });
                         let sym_r = RECT {
@@ -1457,11 +1476,8 @@ impl AppState {
                             );
 
                             let sign = if q.change > 0.0 { "+" } else { "" };
-                            let chg_str = if is_compact {
-                                format!("{sign}{:.2}%", q.change_percent)
-                            } else {
-                                format!("{sign}{:.2} ({sign}{:.2}%)", q.change, q.change_percent)
-                            };
+                            let chg_str =
+                                format!("{sign}{:.2} ({sign}{:.2}%)", q.change, q.change_percent);
                             let chg_r = RECT {
                                 left: right_left,
                                 top: row1_top + row1_h + self.sc(1),
@@ -1515,11 +1531,7 @@ impl AppState {
                                         format_number(profit, dec)
                                     )
                                 };
-                                let pnl_max_left = if is_compact {
-                                    lx
-                                } else {
-                                    right_left - self.sc(42)
-                                };
+                                let pnl_max_left = right_left - self.sc(42);
                                 let alert_pill_r = if is_loss_alert {
                                     let tw = measure_text_width(mem_dc, &pnl_txt, self.fonts.small_bold);
                                     let pill_left = (right_pad - tw - self.sc(12)).max(pnl_max_left);
@@ -1532,31 +1544,29 @@ impl AppState {
                                 } else {
                                     None
                                 };
-                                if !is_compact {
-                                    let hold_right = alert_pill_r
-                                        .map(|pr| (pr.left - self.sc(6)).max(lx))
-                                        .unwrap_or(right_left);
-                                    let hold_r = RECT {
-                                        left: lx,
-                                        top: row3_top,
-                                        right: hold_right,
-                                        bottom: row3_bot,
-                                    };
-                                    let hold_txt = format!(
-                                        "{} {} @ {:.2}",
-                                        lang.label_holding_short(),
-                                        format_shares(item.shares),
-                                        item.avg_cost
-                                    );
-                                    draw_text(
-                                        mem_dc,
-                                        &hold_txt,
-                                        &hold_r,
-                                        self.fonts.small_bold,
-                                        text_muted,
-                                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
-                                    );
-                                }
+                                let hold_right = alert_pill_r
+                                    .map(|pr| (pr.left - self.sc(6)).max(lx))
+                                    .unwrap_or(right_left);
+                                let hold_r = RECT {
+                                    left: lx,
+                                    top: row3_top,
+                                    right: hold_right,
+                                    bottom: row3_bot,
+                                };
+                                let hold_txt = format!(
+                                    "{} {} @ {:.2}",
+                                    lang.label_holding_short(),
+                                    format_shares(item.shares),
+                                    item.avg_cost
+                                );
+                                draw_text(
+                                    mem_dc,
+                                    &hold_txt,
+                                    &hold_r,
+                                    self.fonts.small_bold,
+                                    text_muted,
+                                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                                );
                                 if let Some(pill_r) = alert_pill_r {
                                     let loss_is_green = self.config.color_scheme.is_red_up(item.market);
                                     let (alert_bg, alert_bd, alert_fg) = match (dark, loss_is_green) {
@@ -1650,10 +1660,10 @@ impl AppState {
             // ----------------------------------------------------------------
             // 4. 懸停詳細資訊浮動卡（自動避開目前懸停的卡片）
             // ----------------------------------------------------------------
-            if let (Some(hidx), Some(card_r)) = (self.hover_card, hovered_card_rect) {
-                if self.dragging_idx.is_none() {
-                    if let Some(item) = self.config.watchlist.get(hidx) {
-                        if let Some(q) = self.quotes.get(&item.key()) {
+            if let (Some(hidx), Some(card_r)) = (self.hover_card, hovered_card_rect)
+                && self.dragging_idx.is_none()
+                    && let Some(item) = self.config.watchlist.get(hidx)
+                        && let Some(q) = self.quotes.get(&item.key()) {
                             let mut lines = vec![format!(
                                 "{} ({})  {}{:.2}",
                                 q.display_name,
@@ -1720,9 +1730,6 @@ impl AppState {
                                 );
                             }
                         }
-                    }
-                }
-            }
             }
 
             // ----------------------------------------------------------------
@@ -2029,14 +2036,9 @@ fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
         let Some(item) = st.config.watchlist.get(idx) else {
             return;
         };
-        let target_key = item.key();
-        let vis = st.visible_indices();
-        let vis_pos = vis.iter().position(|&i| i == idx);
-        let has_prev = vis_pos.is_some_and(|p| p > 0);
-        let has_next = vis_pos.is_some_and(|p| p + 1 < vis.len());
-        (st.hwnd, target_key, has_prev, has_next, st.lang())
+        (st.hwnd, item.key(), st.lang())
     };
-    let (hwnd, target_key, has_prev, has_next, lang) = menu_info;
+    let (hwnd, target_key, lang) = menu_info;
 
     let cmd = unsafe {
         let menu = CreatePopupMenu();
@@ -2048,16 +2050,6 @@ fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
             AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
         };
         add_item(CMD_CTX_EDIT, lang.ctx_edit_position());
-        if has_prev || has_next {
-            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        }
-        if has_prev {
-            add_item(CMD_CTX_TOP, lang.ctx_pin_top());
-            add_item(CMD_CTX_UP, lang.ctx_move_up());
-        }
-        if has_next {
-            add_item(CMD_CTX_DOWN, lang.ctx_move_down());
-        }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         add_item(CMD_CTX_DELETE, lang.ctx_delete());
 
@@ -2096,47 +2088,13 @@ fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
     let Some(cur_idx) = st.config.watchlist.iter().position(|i| i.key() == target_key) else {
         return;
     };
-    match cmd {
-        CMD_CTX_TOP => {
-            let vis = st.visible_indices();
-            if let Some(target_pos) = vis.first().copied() {
-                if cur_idx > target_pos && cur_idx < st.config.watchlist.len() {
-                    let it = st.config.watchlist.remove(cur_idx);
-                    st.config.watchlist.insert(target_pos, it);
-                    st.save_and_sync();
-                    st.repaint();
-                }
-            }
-        }
-        CMD_CTX_UP => {
-            let vis = st.visible_indices();
-            if let Some(p) = vis.iter().position(|&i| i == cur_idx) {
-                if p > 0 {
-                    st.config.watchlist.swap(cur_idx, vis[p - 1]);
-                    st.save_and_sync();
-                    st.repaint();
-                }
-            }
-        }
-        CMD_CTX_DOWN => {
-            let vis = st.visible_indices();
-            if let Some(p) = vis.iter().position(|&i| i == cur_idx) {
-                if let Some(&next) = vis.get(p + 1) {
-                    st.config.watchlist.swap(cur_idx, next);
-                    st.save_and_sync();
-                    st.repaint();
-                }
-            }
-        }
-        CMD_CTX_DELETE => {
-            st.config.watchlist.remove(cur_idx);
-            st.hover_card = None;
-            st.hover_target = None;
-            st.hits.clear();
-            st.save_and_sync();
-            st.repaint();
-        }
-        _ => {}
+    if cmd == CMD_CTX_DELETE {
+        st.config.watchlist.remove(cur_idx);
+        st.hover_card = None;
+        st.hover_target = None;
+        st.hits.clear();
+        st.save_and_sync();
+        st.repaint();
     }
 }
 
@@ -2159,15 +2117,9 @@ fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
         let Some(pair) = st.config.fx_watchlist.get(idx) else {
             return;
         };
-        (
-            st.hwnd,
-            pair.key(),
-            idx > 0,
-            idx + 1 < st.config.fx_watchlist.len(),
-            st.lang(),
-        )
+        (st.hwnd, pair.key(), st.lang())
     };
-    let (hwnd, target_key, has_prev, has_next, lang) = menu_info;
+    let (hwnd, target_key, lang) = menu_info;
 
     let cmd = unsafe {
         let menu = CreatePopupMenu();
@@ -2178,19 +2130,9 @@ fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
             let w = to_wide(text);
             AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
         };
-        add_item(CMD_FX_CTX_CONVERT, lang.ctx_fx_convert());
         add_item(CMD_FX_CTX_WEB, lang.ctx_fx_open_web());
-        add_item(CMD_FX_CTX_BOT_WEB, lang.ctx_fx_open_bot_web());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        if has_prev {
-            add_item(CMD_FX_CTX_TOP, lang.ctx_pin_top());
-            add_item(CMD_FX_CTX_UP, lang.ctx_move_up());
-        }
-        if has_next {
-            add_item(CMD_FX_CTX_DOWN, lang.ctx_move_down());
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        add_item(CMD_FX_CTX_DELETE, lang.ctx_delete());
+        add_item(CMD_FX_CTX_DELETE, lang.ctx_fx_delete());
 
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -2212,18 +2154,6 @@ fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
         return;
     }
 
-    if cmd == CMD_FX_CTX_BOT_WEB {
-        open_url_in_browser("https://rate.bot.com.tw/xrt?Lang=zh-TW");
-        return;
-    }
-    if cmd == CMD_FX_CTX_CONVERT {
-        let cur_idx = {
-            let st = cell.borrow();
-            st.config.fx_watchlist.iter().position(|p| p.key() == target_key)
-        };
-        open_fx_converter_for(cell, cur_idx);
-        return;
-    }
     if cmd == CMD_FX_CTX_WEB {
         let url_opt = {
             let st = cell.borrow();
@@ -2248,32 +2178,13 @@ fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
     else {
         return;
     };
-    match cmd {
-        CMD_FX_CTX_TOP if cur_idx > 0 => {
-            let it = st.config.fx_watchlist.remove(cur_idx);
-            st.config.fx_watchlist.insert(0, it);
-            st.save_and_sync();
-            st.repaint();
-        }
-        CMD_FX_CTX_UP if cur_idx > 0 => {
-            st.config.fx_watchlist.swap(cur_idx, cur_idx - 1);
-            st.save_and_sync();
-            st.repaint();
-        }
-        CMD_FX_CTX_DOWN if cur_idx + 1 < st.config.fx_watchlist.len() => {
-            st.config.fx_watchlist.swap(cur_idx, cur_idx + 1);
-            st.save_and_sync();
-            st.repaint();
-        }
-        CMD_FX_CTX_DELETE => {
-            st.config.fx_watchlist.remove(cur_idx);
-            st.hover_card = None;
-            st.hover_target = None;
-            st.hits.clear();
-            st.save_and_sync();
-            st.repaint();
-        }
-        _ => {}
+    if cmd == CMD_FX_CTX_DELETE {
+        st.config.fx_watchlist.remove(cur_idx);
+        st.hover_card = None;
+        st.hover_target = None;
+        st.hits.clear();
+        st.save_and_sync();
+        st.repaint();
     }
 }
 
@@ -2320,11 +2231,10 @@ unsafe extern "system" fn main_wndproc(
                     }
                 })
             };
-            if let Some((latest_version, download_url, cfg_copy)) = prompt_info {
-                if open_update_prompt_dialog(hwnd, &cfg_copy, &latest_version) {
+            if let Some((latest_version, download_url, cfg_copy)) = prompt_info
+                && open_update_prompt_dialog(hwnd, &cfg_copy, &latest_version) {
                     open_url_in_browser(&download_url);
                 }
-            }
             0
         }
         WM_APP_DETAIL_POS_SAVED => {
@@ -2346,8 +2256,32 @@ unsafe extern "system" fn main_wndproc(
             }
             0
         }
+        WM_NCHITTEST => {
+            let is_floating = cell.borrow().config.view_mode == ViewMode::FloatingWidget;
+            if is_floating {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let border = cell.borrow().sc(8);
+                return unsafe { floating_resize_code(hwnd, x, y, border) } as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_SETCURSOR => {
-            if (lparam & 0xFFFF) == 1 /* HTCLIENT */ {
+            let hit = (lparam & 0xFFFF) as u32;
+            let resize_cursor = match hit {
+                HTLEFT | HTRIGHT => Some(IDC_SIZEWE),
+                HTTOP | HTBOTTOM => Some(IDC_SIZENS),
+                HTTOPLEFT | HTBOTTOMRIGHT => Some(IDC_SIZENWSE),
+                HTTOPRIGHT | HTBOTTOMLEFT => Some(IDC_SIZENESW),
+                _ => None,
+            };
+            if let Some(c) = resize_cursor {
+                unsafe {
+                    SetCursor(LoadCursorW(ptr::null_mut(), c));
+                }
+                return 1;
+            }
+            if hit == HTCLIENT {
                 let is_btn = cell
                     .borrow()
                     .hover_target
@@ -2490,8 +2424,7 @@ unsafe extern "system" fn main_wndproc(
             if let Some(from_idx) = st.dragging_fx_idx {
                 if let Some(HitTarget::FxCard(to_idx) | HitTarget::FxDragHandle(to_idx)) =
                     st.hit_test(x, y)
-                {
-                    if from_idx != to_idx
+                    && from_idx != to_idx
                         && from_idx < st.config.fx_watchlist.len()
                         && to_idx < st.config.fx_watchlist.len()
                     {
@@ -2501,7 +2434,6 @@ unsafe extern "system" fn main_wndproc(
                         st.drag_dirty = true;
                         st.repaint();
                     }
-                }
             } else if let Some(from_idx) = st.dragging_idx {
                 if let Some(
                     HitTarget::StockCard(to_idx)
@@ -2509,8 +2441,7 @@ unsafe extern "system" fn main_wndproc(
                     | HitTarget::OpenQuote(to_idx)
                     | HitTarget::EditPos(to_idx),
                 ) = st.hit_test(x, y)
-                {
-                    if from_idx != to_idx
+                    && from_idx != to_idx
                         && from_idx < st.config.watchlist.len()
                         && to_idx < st.config.watchlist.len()
                     {
@@ -2520,7 +2451,6 @@ unsafe extern "system" fn main_wndproc(
                         st.drag_dirty = true;
                         st.repaint();
                     }
-                }
             } else {
                 let hit = st.hit_test(x, y);
                 let new_hover_card = match hit {
@@ -2828,6 +2758,8 @@ pub fn run_win32_app() {
 
         let hinst = GetModuleHandleW(ptr::null());
         let cls_name = to_wide("StockTW_MainWindow_v2");
+        // 注意：此處的 1 是「第一個圖示資源 ID」，並非指標；勿改成 ptr::dangling（其位址為對齊值 2 會載錯資源）
+        #[allow(clippy::manual_dangling_ptr)]
         let app_icon = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 0, 0, 0x0000_8040);
 
         let wc = WNDCLASSW {
