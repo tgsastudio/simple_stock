@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="520" viewBox="0 0 1000 520" font-family="'Segoe UI','Microsoft JhengHei',sans-serif">
+  <rect x="0" y="0" width="1000" height="520" fill="#0f1218"/>
+  <text x="40" y="34" fill="#e8eef6" font-size="16" font-weight="700">重點 3｜底部狀態列錯誤訊息過長被截斷</text>
+
+  <!-- ===== CURRENT ===== -->
+  <g>
+    <rect x="40" y="60" width="560" height="170" rx="6" fill="#12161e" stroke="#2a3242" stroke-width="1.5"/>
+    <text x="56" y="86" fill="#f87171" font-size="13" font-weight="700">現況：錯誤只顯示被 ... 截斷的片段</text>
+    <!-- cards -->
+    <rect x="56" y="100" width="528" height="46" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="72" y="128" fill="#ecf1f9" font-size="13" font-weight="600">2330 台積電</text>
+    <text x="568" y="128" fill="#8c96a8" font-size="15" font-weight="700" text-anchor="end">--</text>
+    <!-- status bar -->
+    <rect x="40" y="196" width="560" height="34" fill="#0d1016"/>
+    <line x1="40" y1="196" x2="600" y2="196" stroke="#242b38"/>
+    <text x="56" y="218" fill="#f58564" font-size="12">Cnyes 連線失敗: error sending request for url (https://ws.api.cnyes....</text>
+    <text x="56" y="258" fill="#9aa4b4" font-size="12">✕ 完整錯誤無法查看，使用者無從排查（網路？DNS？防火牆？）</text>
+    <text x="56" y="278" fill="#9aa4b4" font-size="12">✕ 也無法複製錯誤內容回報問題</text>
+  </g>
+
+  <text x="620" y="150" fill="#60a5fa" font-size="34" font-weight="700">→</text>
+
+  <!-- ===== RECOMMENDED ===== -->
+  <g>
+    <rect x="660" y="60" width="300" height="170" rx="6" fill="#12161e" stroke="#2a3242" stroke-width="1.5"/>
+    <text x="676" y="86" fill="#34a853" font-size="13" font-weight="700">建議：可展開 / 可複製</text>
+    <rect x="676" y="100" width="268" height="46" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="692" y="128" fill="#ecf1f9" font-size="13" font-weight="600">2330 台積電</text>
+    <text x="928" y="128" fill="#8c96a8" font-size="15" font-weight="700" text-anchor="end">--</text>
+    <rect x="660" y="196" width="300" height="34" fill="#0d1016"/>
+    <line x1="660" y1="196" x2="960" y2="196" stroke="#242b38"/>
+    <text x="676" y="218" fill="#f58564" font-size="12">⚠ 行情連線失敗，點我看詳情 ›</text>
+
+    <!-- expanded error popover -->
+    <rect x="560" y="250" width="400" height="150" rx="6" fill="#1d2330" stroke="#f58564" stroke-width="1.5"/>
+    <text x="576" y="276" fill="#f58564" font-size="13" font-weight="700">⚠ 錯誤詳情</text>
+    <text x="576" y="300" fill="#c8d0dc" font-size="11">Cnyes 連線失敗: error sending request for url</text>
+    <text x="576" y="318" fill="#c8d0dc" font-size="11">(https://ws.api.cnyes.com/ws/api/v1/quote/quotes/...)</text>
+    <text x="576" y="340" fill="#9aa4b4" font-size="11">可能原因：網路未連線 / DNS / 防火牆 / 服務暫時中斷</text>
+    <rect x="576" y="356" width="90" height="26" rx="4" fill="#2a3242" stroke="#3a4458"/>
+    <text x="621" y="373" fill="#e8eef6" font-size="11" text-anchor="middle">複製錯誤</text>
+    <rect x="672" y="356" width="70" height="26" rx="4" fill="#16407a" stroke="#2d5bab"/>
+    <text x="707" y="373" fill="#ffffff" font-size="11" text-anchor="middle">重新整理</text>
+  </g>
+
+  <!-- note -->
+  <g>
+    <rect x="40" y="320" width="920" height="170" rx="6" fill="#161b24" stroke="#2a3242"/>
+    <text x="56" y="346" fill="#e8eef6" font-size="13" font-weight="600">設計重點</text>
+    <circle cx="62" cy="372" r="5" fill="#f58564"/>
+    <text x="76" y="376" fill="#c8d0dc" font-size="12">狀態列保持單行簡潔，但錯誤時提供「查看詳情」入口（點擊 / 懸停 tooltip）</text>
+    <circle cx="62" cy="398" r="5" fill="#60a5fa"/>
+    <text x="76" y="402" fill="#c8d0dc" font-size="12">詳情視窗顯示完整錯誤 + 可能原因 + 「複製錯誤」方便使用者回報</text>
+    <circle cx="62" cy="424" r="5" fill="#34a853"/>
+    <text x="76" y="428" fill="#c8d0dc" font-size="12">網路恢復後自動重試（現有退避機制已具備），狀態恢復「已更新」</text>
+    <text x="56" y="462" fill="#6a7488" font-size="11">對應 UX_REQUIREMENTS §2 操作回饋、§3 錯誤處理「以使用者易懂的語言說明、建議如何解決」</text>
+  </g>
+</svg>

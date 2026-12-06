@@ -340,6 +340,54 @@ pub fn set_prevent_sleep(prevent: bool) {
     }
 }
 
+/// 將 UTF-8 文字複製到 Windows 系統剪貼簿（CF_UNICODETEXT）；成功回傳 `true`
+pub fn copy_to_clipboard(text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    const CF_UNICODETEXT: u32 = 13;
+
+    // 以 UTF-16 編碼並附帶字串結尾的 null 終止字元
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = (wide.len() * std::mem::size_of::<u16>()) as usize;
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hglobal.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let locked = GlobalLock(hglobal) as *mut u16;
+        if locked.is_null() {
+            GlobalFree(hglobal);
+            CloseClipboard();
+            return false;
+        }
+        ptr::copy_nonoverlapping(wide.as_ptr(), locked, wide.len());
+        GlobalUnlock(hglobal);
+        let ok = SetClipboardData(CF_UNICODETEXT, hglobal) != ptr::null_mut();
+        CloseClipboard();
+        ok
+    }
+}
+
+/// 載入應用程式正式圖示（assets/icon.ico 編入的第一個 ICON 資源），供各視窗標題列使用。
+/// 回傳 HICON 的位址值（失敗時回傳 0）。
+pub fn load_app_icon() -> isize {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON};
+    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+    // 1 = 第一個 ICON 資源；0x0000_8040 = LR_DEFAULTSIZE | LR_SHARED
+    unsafe { LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 0, 0, 0x0000_8040) as isize }
+}
+
 /// 將數值格式化為帶千分位逗號的字串
 pub fn format_number(val: f64, decimals: usize) -> String {
     let neg = val < 0.0;

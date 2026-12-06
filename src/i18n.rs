@@ -860,6 +860,108 @@ impl Lang {
             format!("{base} / {quote}")
         }
     }
+
+    // ------------------------------------------------------------------------
+    // 鍵盤無障礙 / 未儲存變更 / 錯誤詳情 / 無持股提示（UX 修正）
+    // ------------------------------------------------------------------------
+    /// 底部狀態列右側的鍵盤操作提示
+    pub fn hint_keyboard(self) -> &'static str {
+        l10n!(
+            self,
+            "↑↓ 選取・Enter 詳情・E 持股・Del 移除・←→ 分頁",
+            "↑↓ 选择・Enter 详情・E 持股・Del 移除・←→ 分页",
+            "↑↓ Select · Enter Detail · E Pos · Del Remove · ←→ Tabs",
+            "↑↓ 選択・Enter 詳細・E 保有・Del 削除・←→ タブ"
+        )
+    }
+
+    /// 狀態列錯誤右側的「查看詳情」提示
+    pub fn hint_view_error(self) -> &'static str {
+        l10n!(self, "點擊查看詳情", "点击查看详情", "Click for details", "クリックで詳細")
+    }
+
+    pub fn error_detail_title(self) -> &'static str {
+        l10n!(self, "錯誤詳情", "错误详情", "Error Details", "エラー詳細")
+    }
+
+    pub fn possible_causes(self) -> &'static str {
+        l10n!(
+            self,
+            "可能原因：網路未連線、DNS 解析失敗、防火牆或防毒軟體阻擋、報價服務暫時中斷。",
+            "可能原因：网络未连接、DNS 解析失败、防火墙或杀毒软件阻挡、报价服务暂时中断。",
+            "Possible causes: no network connection, DNS failure, firewall/antivirus blocking, or the quote service is temporarily down.",
+            "考えられる原因：ネットワーク未接続、DNS 解決失敗、ファイアウォール/ウイルス対策による遮断、株価サービスの一時的な停止。"
+        )
+    }
+
+    pub fn btn_copy_error(self) -> &'static str {
+        l10n!(self, "複製錯誤", "复制错误", "Copy Error", "エラーをコピー")
+    }
+
+    pub fn btn_refresh(self) -> &'static str {
+        l10n!(self, "重新整理", "重新整理", "Refresh", "再読み込み")
+    }
+
+    pub fn unsaved_changes_title(self) -> &'static str {
+        l10n!(self, "未儲存的變更", "未保存的更改", "Unsaved Changes", "未保存の変更")
+    }
+
+    pub fn unsaved_changes_body(self) -> &'static str {
+        l10n!(
+            self,
+            "您有未儲存的變更，確定要捨棄嗎？",
+            "您有未保存的更改，确定要放弃吗？",
+            "You have unsaved changes. Discard them?",
+            "保存されていない変更があります。破棄しますか？"
+        )
+    }
+
+    pub fn hint_no_position_summary(self) -> &'static str {
+        l10n!(
+            self,
+            "尚未設定持股收益，點擊卡片「持股」按鈕開始",
+            "尚未设置持股收益，点击卡片「持股」按钮开始",
+            "No position P&L yet. Click a card's \"Pos\" button to start.",
+            "保有損益が未設定です。カードの「保有」ボタンから開始"
+        )
+    }
+
+    /// 有持股但報價尚未取得時的提示（避免與「未設定持股」混淆）
+    pub fn hint_no_quote_yet(self) -> &'static str {
+        l10n!(
+            self,
+            "已設定持股，尚未取得報價，待行情更新後顯示收益",
+            "已设置持股，尚未取得报价，待行情更新后显示收益",
+            "Position set; waiting for a quote to show P&L.",
+            "保有情報は設定済み。株価取得後に損益を表示します。"
+        )
+    }
+
+    /// 複製錯誤到剪貼簿失敗時的提示
+    pub fn copy_failed_msg(self) -> &'static str {
+        l10n!(
+            self,
+            "無法複製到剪貼簿（可能被其他程式佔用），請手動選取錯誤文字複製。",
+            "无法复制到剪贴板（可能被其他程序占用），请手动选取错误文字复制。",
+            "Couldn't copy to the clipboard (it may be in use by another app). Please select the error text and copy it manually.",
+            "クリップボードにコピーできませんでした（他のアプリが使用中の可能性）。エラー文字を選択して手動でコピーしてください。"
+        )
+    }
+
+    /// 主題訊息框「確定」按鈕
+    pub fn btn_ok(self) -> &'static str {
+        l10n!(self, "確定", "确定", "OK", "OK")
+    }
+
+    /// 主題訊息框「是」按鈕
+    pub fn btn_yes(self) -> &'static str {
+        l10n!(self, "是", "是", "Yes", "はい")
+    }
+
+    /// 主題訊息框「否」按鈕
+    pub fn btn_no(self) -> &'static str {
+        l10n!(self, "否", "否", "No", "いいえ")
+    }
 }
 
 #[cfg(test)]

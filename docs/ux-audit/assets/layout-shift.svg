@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="500" viewBox="0 0 1000 500" font-family="'Segoe UI','Microsoft JhengHei',sans-serif">
+  <rect x="0" y="0" width="1000" height="500" fill="#0f1218"/>
+  <text x="40" y="34" fill="#e8eef6" font-size="16" font-weight="700">重點 4｜無持股時「總收益列」消失造成版面跳動</text>
+
+  <!-- ===== WITH position ===== -->
+  <g>
+    <rect x="40" y="60" width="440" height="360" rx="6" fill="#12161e" stroke="#2a3242" stroke-width="1.5"/>
+    <text x="56" y="86" fill="#34a853" font-size="13" font-weight="700">有持股：顯示總收益列</text>
+    <rect x="56" y="100" width="408" height="24" rx="5" fill="#2b4c7e"/>
+    <text x="72" y="117" fill="#ecf1f9" font-size="11">台股</text>
+    <rect x="120" y="100" width="408" height="24" rx="5" fill="#12161e"/>
+    <!-- summary bar PRESENT -->
+    <rect x="56" y="132" width="408" height="26" rx="6" fill="#1c222e" stroke="#2a3242"/>
+    <text x="68" y="150" fill="#fbbf24" font-size="12">總收益  |  TWD +12,345 (+1.23%)</text>
+    <rect x="56" y="166" width="408" height="54" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="72" y="190" fill="#ecf1f9" font-size="13" font-weight="600">2330 台積電</text>
+    <text x="448" y="190" fill="#f85c5c" font-size="15" font-weight="700" text-anchor="end">1,000.00</text>
+    <text x="72" y="210" fill="#8c96a8" font-size="11">持股 100 · 成本 900</text>
+    <rect x="56" y="228" width="408" height="54" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="72" y="252" fill="#ecf1f9" font-size="13" font-weight="600">0050 元大台灣50</text>
+    <text x="448" y="252" fill="#34d373" font-size="15" font-weight="700" text-anchor="end">200.50</text>
+  </g>
+
+  <!-- ===== NO position (current: bar gone, jump) ===== -->
+  <g>
+    <rect x="540" y="60" width="420" height="360" rx="6" fill="#12161e" stroke="#2a3242" stroke-width="1.5"/>
+    <text x="556" y="86" fill="#f87171" font-size="13" font-weight="700">現況：無持股 → 整列消失，卡片往上跳</text>
+    <rect x="556" y="100" width="388" height="24" rx="5" fill="#2b4c7e"/>
+    <text x="572" y="117" fill="#ecf1f9" font-size="11">台股</text>
+    <rect x="610" y="100" width="334" height="24" rx="5" fill="#12161e"/>
+    <!-- NO summary bar: cards jump up -->
+    <rect x="556" y="132" width="388" height="54" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="572" y="156" fill="#ecf1f9" font-size="13" font-weight="600">2330 台積電</text>
+    <text x="928" y="156" fill="#8c96a8" font-size="15" font-weight="700" text-anchor="end">--</text>
+    <text x="572" y="176" fill="#8c96a8" font-size="11">尚未設定持股</text>
+    <rect x="556" y="194" width="388" height="54" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="572" y="218" fill="#ecf1f9" font-size="13" font-weight="600">0050 元大台灣50</text>
+    <text x="928" y="218" fill="#34d373" font-size="15" font-weight="700" text-anchor="end">200.50</text>
+    <!-- jump indicator -->
+    <path d="M700 270 l0 -30 l-8 8 M700 240 l8 8" stroke="#f87171" stroke-width="2" fill="none"/>
+    <text x="556" y="300" fill="#9aa4b4" font-size="12">✕ 設定/清除持股時，下方卡片會突然上下跳動</text>
+    <text x="556" y="322" fill="#9aa4b4" font-size="12">✕ 視覺不穩定， click 位置可能落空</text>
+  </g>
+
+  <!-- note -->
+  <g>
+    <rect x="40" y="436" width="920" height="50" rx="6" fill="#161b24" stroke="#2a3242"/>
+    <text x="56" y="458" fill="#e8eef6" font-size="12" font-weight="600">建議：</text>
+    <text x="116" y="458" fill="#c8d0dc" font-size="12">無持股時改顯示固定高度的提示列（如「尚未設定持股，點擊『持股』按鈕開始」），維持版面高度一致、避免跳動</text>
+  </g>
+</svg>

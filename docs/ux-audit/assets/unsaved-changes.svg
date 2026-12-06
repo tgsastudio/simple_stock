@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="560" viewBox="0 0 1000 560" font-family="'Segoe UI','Microsoft JhengHei',sans-serif">
+  <rect x="0" y="0" width="1000" height="560" fill="#0f1218"/>
+  <text x="40" y="34" fill="#e8eef6" font-size="16" font-weight="700">重點 2｜對話框關閉時未警告「未儲存變更」</text>
+
+  <!-- ===== CURRENT ===== -->
+  <g>
+    <rect x="40" y="60" width="300" height="230" rx="6" fill="#181d27" stroke="#2a3242" stroke-width="1.5"/>
+    <rect x="40" y="60" width="300" height="32" rx="6" fill="#1d2330"/>
+    <text x="56" y="81" fill="#e8eef6" font-size="14" font-weight="600">設定</text>
+    <text x="316" y="81" fill="#8c96a8" font-size="15">✕</text>
+    <text x="56" y="120" fill="#c8d0dc" font-size="12">介面語言：[ English ▼ ]</text>
+    <rect x="56" y="132" width="200" height="22" rx="3" fill="#232a38" stroke="#2a3242"/>
+    <text x="64" y="147" fill="#e8eef6" font-size="12">English</text>
+    <text x="56" y="180" fill="#c8d0dc" font-size="12">☑ 深色主題　☐ 視窗置頂</text>
+    <rect x="56" y="196" width="120" height="22" rx="3" fill="#1c222e"/>
+    <text x="116" y="211" fill="#8c96a8" font-size="11" text-anchor="middle">深色</text>
+    <text x="56" y="250" fill="#f87171" font-size="12" font-weight="600">✕ 直接關閉</text>
+    <text x="56" y="270" fill="#9aa4b4" font-size="11">所有改動靜默丟棄，使用者無預警</text>
+  </g>
+
+  <text x="360" y="180" fill="#60a5fa" font-size="34" font-weight="700">→</text>
+
+  <!-- ===== RECOMMENDED ===== -->
+  <g>
+    <!-- dimmed settings behind -->
+    <rect x="430" y="60" width="300" height="230" rx="6" fill="#12161e" stroke="#2a3242" stroke-width="1.5"/>
+    <rect x="430" y="60" width="300" height="32" rx="6" fill="#161b24"/>
+    <text x="446" y="81" fill="#5a6478" font-size="14" font-weight="600">設定</text>
+    <text x="446" y="120" fill="#5a6478" font-size="12">介面語言：[ English ▼ ]</text>
+    <text x="446" y="180" fill="#5a6478" font-size="12">☑ 深色主題　☐ 視窗置頂</text>
+
+    <!-- confirm dialog on top -->
+    <rect x="470" y="120" width="300" height="150" rx="6" fill="#1d2330" stroke="#f59e0b" stroke-width="1.5"/>
+    <text x="488" y="150" fill="#fbbf24" font-size="15" font-weight="700">⚠ 尚未儲存變更</text>
+    <text x="488" y="176" fill="#c8d0dc" font-size="12">您已修改設定但尚未儲存。</text>
+    <text x="488" y="196" fill="#c8d0dc" font-size="12">確定要捨棄這些變更嗎？</text>
+    <rect x="620" y="224" width="66" height="26" rx="4" fill="#2a3242" stroke="#3a4458"/>
+    <text x="653" y="241" fill="#e8eef6" font-size="12" text-anchor="middle">繼續編輯</text>
+    <rect x="692" y="224" width="62" height="26" rx="4" fill="#7a4a12" stroke="#b9791f"/>
+    <text x="723" y="241" fill="#ffe9c2" font-size="12" text-anchor="middle">捨棄</text>
+  </g>
+
+  <!-- note -->
+  <g>
+    <rect x="430" y="320" width="530" height="200" rx="6" fill="#161b24" stroke="#2a3242"/>
+    <text x="446" y="346" fill="#e8eef6" font-size="13" font-weight="600">設計重點</text>
+    <circle cx="452" cy="372" r="5" fill="#f59e0b"/>
+    <text x="466" y="376" fill="#c8d0dc" font-size="12">對話框若已有未儲存改動，按 ✕ / 取消 / Esc 時先確認</text>
+    <circle cx="452" cy="398" r="5" fill="#60a5fa"/>
+    <text x="466" y="402" fill="#c8d0dc" font-size="12">「繼續編輯」為預設焦點（Enter 直覺取消捨棄動作）</text>
+    <circle cx="452" cy="424" r="5" fill="#34a853"/>
+    <text x="466" y="428" fill="#c8d0dc" font-size="12">僅在「真的改動過」時才提示，無改動直接關閉不打扰</text>
+    <text x="446" y="456" fill="#9aa4b4" font-size="12">適用：設定對話框、編輯持股對話框（有改動輸入時）</text>
+    <text x="446" y="500" fill="#6a7488" font-size="11">對應 UX_REQUIREMENTS §4「捨棄未儲存的變更前應先警告使用者」</text>
+  </g>
+</svg>

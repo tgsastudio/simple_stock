@@ -10,8 +10,8 @@ use crate::detail_window::{
     take_pending_pos_saves,
 };
 use crate::dialogs::{
-    open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog, open_fx_converter_dialog,
-    open_settings_dialog, open_update_prompt_dialog,
+    open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog, open_error_detail_dialog,
+    open_fx_converter_dialog, open_settings_dialog, open_update_prompt_dialog,
 };
 use crate::i18n::{Lang, resolve_lang};
 use crate::market_hours::{TradingPeriod, UsPhase, resolve_tw_open, resolve_us_phase};
@@ -35,9 +35,10 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, Ellipse, EndPaint, FillRect, HDC, HFONT,
-    IntersectClipRect, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, RoundRect,
-    RestoreDC, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, Ellipse, EndPaint, FillRect, GetStockObject,
+    HDC, HFONT, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, PAINTSTRUCT,
+    PS_SOLID, RoundRect, RestoreDC, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor,
+    SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -45,20 +46,22 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_DELETE,
+    VK_DOWN, VK_E, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
     HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENWSE,
-    IDC_SIZENS, IDC_SIZEWE, IMAGE_ICON, IsWindow, LWA_ALPHA, MB_ICONWARNING, MB_OK, MessageBoxW,
+    IDC_SIZENS, IDC_SIZEWE, IMAGE_ICON, IsWindow, LWA_ALPHA,
     LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
     WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW,
     WS_POPUP,
@@ -174,6 +177,59 @@ fn resolve_window_pos(saved: &WindowRect) -> (i32, i32) {
 const CMD_CTX_EDIT: u32 = 1001;
 const CMD_CTX_DELETE: u32 = 1005;
 
+// ── 鍵盤無障礙純邏輯 helper（抽離以便單元測試，避免在 WNDPROC 內難以驗證）──
+
+/// 計算 ↑/↓ 後的鍵盤焦點索引（以 visible_indices() 的 nth 表示）。
+/// len==0（空清單）→ None；首次按鍵（cur=None）→ ↑ 取最後、↓ 取第一。
+fn next_kbd_focus(cur: Option<usize>, len: usize, up: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match cur {
+        None => {
+            if up {
+                len - 1
+            } else {
+                0
+            }
+        }
+        Some(i) => {
+            if up {
+                i.saturating_sub(1)
+            } else {
+                (i + 1).min(len - 1)
+            }
+        }
+    })
+}
+
+/// 在長度 len 的清單中，向後/向前循環後的索引（←→ 切換分頁用）。
+fn cycled_index(cur: usize, len: usize, backward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cur = cur % len;
+    if backward {
+        (cur + len - 1) % len
+    } else {
+        (cur + 1) % len
+    }
+}
+
+/// 是否於狀態列左側顯示鍵盤提示（唯讀、有錯誤、無焦點時不顯示）。
+fn should_show_kbd_hint(config_readonly: bool, has_error: bool, has_focus: bool) -> bool {
+    !config_readonly && !has_error && has_focus
+}
+
+/// 無有效持倉報價時的提示文案：區分「已設定持股但無報價」與「尚未設定持股」。
+fn summary_hint(has_position: bool, lang: Lang) -> &'static str {
+    if has_position {
+        lang.hint_no_quote_yet()
+    } else {
+        lang.hint_no_position_summary()
+    }
+}
+
 // 匯率卡片右鍵選單指令 ID
 const CMD_FX_CTX_WEB: u32 = 1102;
 const CMD_FX_CTX_DELETE: u32 = 1106;
@@ -196,6 +252,8 @@ enum HitTarget {
     FxConverterBar,
     FxDragHandle(usize),
     FxCard(usize),
+    /// 底部狀態列錯誤訊息（點擊開啟錯誤詳情）
+    ErrorDetail,
 }
 
 impl HitTarget {
@@ -296,6 +354,13 @@ struct AppState {
     last_minimized: bool,
     is_focused: bool,
     preventing_sleep: bool,
+
+    // 鍵盤無障礙焦點（以 visible_indices() 的 nth 表示，滑鼠操作時設為 None）
+    kbd_focus: Option<usize>,
+    /// 由 paint() 快取目前可見股票卡矩形（依 visible 索引順序），供鍵盤捲動定位
+    kbd_cards: Vec<RECT>,
+    /// 由 paint() 快取清單可視範圍 (list_top, list_bottom)
+    kbd_view: (i32, i32),
 }
 
 impl AppState {
@@ -512,6 +577,23 @@ impl AppState {
             }
         }
         None
+    }
+
+    /// 調整 scroll_y 使鍵盤焦點卡（nth）完整落入可視範圍
+    fn ensure_kbd_visible(&mut self, nth: usize) {
+        let (vt, vb) = self.kbd_view;
+        if let Some(cr) = self.kbd_cards.get(nth) {
+            let delta = if cr.top < vt {
+                cr.top - vt
+            } else if cr.bottom > vb {
+                cr.bottom - vb
+            } else {
+                0
+            };
+            if delta != 0 {
+                self.scroll_y = (self.scroll_y + delta).clamp(0, self.max_scroll);
+            }
+        }
     }
 
     /// 雙緩衝 GDI 畫面主繪製函式（配色與間距精準對齊原 egui 介面）
@@ -982,6 +1064,43 @@ impl AppState {
                         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
                     );
                     y += sum_h + self.sc(6);
+                } else if self
+                    .config
+                    .watchlist
+                    .iter()
+                    .any(|it| it.market == active_market)
+                {
+                    // 無有效持倉報價時，仍畫一條同高提示列，避免版面高度跳動；
+                    // 並區分「已設定持股但尚無報價」與「尚未設定持股」兩種情境
+                    let has_position = self
+                        .config
+                        .watchlist
+                        .iter()
+                        .any(|it| it.market == active_market && it.has_position());
+                    let hint_txt = summary_hint(has_position, lang);
+                    let sum_h = self.sc(26);
+                    let sum_r = RECT {
+                        left: pad,
+                        top: y,
+                        right: width - pad,
+                        bottom: y + sum_h,
+                    };
+                    draw_round_box(mem_dc, &sum_r, card_col, card_border, self.sc(6));
+                    let txt_r = RECT {
+                        left: sum_r.left + self.sc(8),
+                        top: sum_r.top,
+                        right: sum_r.right - self.sc(8),
+                        bottom: sum_r.bottom,
+                    };
+                    draw_text(
+                        mem_dc,
+                        hint_txt,
+                        &txt_r,
+                        self.fonts.small,
+                        text_muted,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                    );
+                    y += sum_h + self.sc(6);
                 }
                 }
             }
@@ -1257,6 +1376,9 @@ impl AppState {
                 RestoreDC(mem_dc, saved_dc);
             } else {
             let indices = self.visible_indices();
+            // 快取鍵盤焦點定位資訊（清單可視範圍與各卡矩形）
+            self.kbd_cards.clear();
+            self.kbd_view = (list_top, list_bottom);
 
             let allow_drag = !is_compact;
 
@@ -1323,7 +1445,7 @@ impl AppState {
                 );
             } else {
                 let mut cy = list_top - self.scroll_y;
-                for &idx in &indices {
+                for (nth, &idx) in indices.iter().enumerate() {
                     let item = &self.config.watchlist[idx];
                     let quote = self.quotes.get(&item.key());
                     let has_pnl = quote.and_then(|q| item.pnl(q.price)).is_some();
@@ -1333,6 +1455,13 @@ impl AppState {
                         78
                     } else {
                         54
+                    });
+                    // 快取此可見卡的矩形（供鍵盤焦點捲動定位，不受是否繪製影響）
+                    self.kbd_cards.push(RECT {
+                        left: pad,
+                        top: cy,
+                        right: card_right_edge,
+                        bottom: cy + card_h,
                     });
 
                     if cy + card_h >= list_top && cy <= list_bottom {
@@ -1355,6 +1484,11 @@ impl AppState {
                             card_border
                         };
                         draw_round_box(mem_dc, &card_r, fill_c, border_c, self.sc(8));
+
+                        // 鍵盤焦點環（藍色外框，深淺色皆適用）
+                        if self.kbd_focus == Some(nth) {
+                            draw_focus_ring(mem_dc, &card_r, accent_blue, self.sc(8), self.sc(2));
+                        }
 
                         push_clipped_hit(&mut self.hits, card_r, list_top, list_bottom, HitTarget::StockCard(idx));
 
@@ -1771,7 +1905,9 @@ impl AppState {
                 let status_str = if config_readonly {
                     lang.status_config_readonly()
                 } else if let Some(err) = &self.error_text {
-                    err.as_str()
+                    // 錯誤時附加「點擊查看詳情」提示，並可點擊開啟完整錯誤
+                    status_owned = format!("⚠ {} · {}", err, lang.hint_view_error());
+                    status_owned.as_str()
                 } else {
                     match self.worker_status {
                         WorkerStatus::Initializing => lang.status_init(),
@@ -1800,14 +1936,32 @@ impl AppState {
                     right: width - pad - self.sc(92),
                     bottom: bar_r.bottom,
                 };
+                // 有鍵盤焦點（且無錯誤、非唯讀）時，左側改顯示鍵盤操作提示（左列較寬，避免截斷）
+                let show_kbd_hint = should_show_kbd_hint(
+                    config_readonly,
+                    self.error_text.is_some(),
+                    self.kbd_focus.is_some(),
+                );
+                let left_text = if show_kbd_hint {
+                    lang.hint_keyboard()
+                } else {
+                    status_str
+                };
                 draw_text(
                     mem_dc,
-                    status_str,
+                    left_text,
                     &left_r,
                     self.fonts.small,
                     status_col,
                     DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
                 );
+                // 有錯誤時，狀態列左側可點擊開啟「錯誤詳情」
+                if !config_readonly && self.error_text.is_some() {
+                    self.hits.push(HitRect {
+                        rect: left_r,
+                        target: HitTarget::ErrorDetail,
+                    });
+                }
 
                 let right_r = RECT {
                     left: width - pad - self.sc(104),
@@ -1815,13 +1969,14 @@ impl AppState {
                     right: width - pad,
                     bottom: bar_r.bottom,
                 };
+                // 右側固定顯示刷新頻率標籤
                 draw_text(
                     mem_dc,
                     lang.refresh_label(self.config.refresh_mode),
                     &right_r,
                     self.fonts.small,
                     text_muted,
-                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS,
                 );
             }
 
@@ -1869,6 +2024,19 @@ unsafe fn draw_dot(hdc: HDC, cx: i32, cy: i32, r: i32, color: u32) {
         SelectObject(hdc, old_b);
         SelectObject(hdc, old_p);
         DeleteObject(brush as _);
+        DeleteObject(pen as _);
+    }
+}
+
+/// 以指定粗細的描邊繪製圓角焦點框（不填色，用於鍵盤焦點環）
+unsafe fn draw_focus_ring(hdc: HDC, r: &RECT, color: u32, radius: i32, width: i32) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width, color);
+        let old_p = SelectObject(hdc, pen as _);
+        let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH as i32) as _);
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
         DeleteObject(pen as _);
     }
 }
@@ -2032,12 +2200,8 @@ fn apply_window_style(cell: &RefCell<AppState>, resize_to_mode: bool) {
     update_floating_region(cell);
 }
 
-fn show_save_failed_alert(hwnd: HWND, lang: Lang, err: &str) {
-    let msg = to_wide(&lang.save_failed_msg(err));
-    let ttl = to_wide("Stock TW");
-    unsafe {
-        MessageBoxW(hwnd, msg.as_ptr(), ttl.as_ptr(), MB_OK | MB_ICONWARNING);
-    }
+fn show_save_failed_alert(hwnd: HWND, dark: bool, lang: Lang, err: &str) {
+    crate::dialogs::show_themed_message(hwnd, "Stock TW", &lang.save_failed_msg(err), crate::dialogs::MsgKind::Warn, dark, lang);
 }
 
 fn open_edit_position(cell: &RefCell<AppState>, idx: usize) {
@@ -2070,7 +2234,7 @@ fn open_edit_position(cell: &RefCell<AppState>, idx: usize) {
             }
         };
         if let Some((lang, err)) = save_err {
-            show_save_failed_alert(hwnd, lang, &err);
+            show_save_failed_alert(hwnd, cfg.dark_mode, lang, &err);
         }
     }
 }
@@ -2081,9 +2245,9 @@ fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
         let Some(item) = st.config.watchlist.get(idx) else {
             return;
         };
-        (st.hwnd, item.key(), st.lang())
+        (st.hwnd, item.key(), st.lang(), st.config.dark_mode)
     };
-    let (hwnd, target_key, lang) = menu_info;
+    let (hwnd, target_key, lang, dark) = menu_info;
 
     let cmd = unsafe {
         let menu = CreatePopupMenu();
@@ -2150,7 +2314,7 @@ fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
         }
     };
     if let Some((lang, err)) = save_err {
-        show_save_failed_alert(hwnd, lang, &err);
+        show_save_failed_alert(hwnd, dark, lang, &err);
     }
 }
 
@@ -2173,9 +2337,9 @@ fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
         let Some(pair) = st.config.fx_watchlist.get(idx) else {
             return;
         };
-        (st.hwnd, pair.key(), st.lang())
+        (st.hwnd, pair.key(), st.lang(), st.config.dark_mode)
     };
-    let (hwnd, target_key, lang) = menu_info;
+    let (hwnd, target_key, lang, dark) = menu_info;
 
     let cmd = unsafe {
         let menu = CreatePopupMenu();
@@ -2251,7 +2415,85 @@ fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
         }
     };
     if let Some((lang, err)) = save_err {
-        show_save_failed_alert(hwnd, lang, &err);
+        show_save_failed_alert(hwnd, dark, lang, &err);
+    }
+}
+
+/// 切換市場分頁（台股 / 美股 / 匯率），沿用滑鼠點擊分頁的 needs_initial / save_and_sync / 重設捲動邏輯
+fn switch_market_filter(cell: &RefCell<AppState>, f: MarketFilter) {
+    let mut st = cell.borrow_mut();
+    if st.config.market_filter == f {
+        return;
+    }
+    st.config.market_filter = f;
+    st.scroll_y = 0;
+    st.hover_card = None;
+    st.hover_target = None;
+    st.hits.clear();
+    st.error_text = None;
+    // 分頁切換後可見清單不同，清除鍵盤焦點
+    st.kbd_focus = None;
+    let needs_initial = match f {
+        MarketFilter::TwOnly => st
+            .config
+            .watchlist
+            .iter()
+            .any(|s| s.market == Market::Tw && !st.quotes.contains_key(&s.key())),
+        MarketFilter::UsOnly => st
+            .config
+            .watchlist
+            .iter()
+            .any(|s| s.market == Market::Us && !st.quotes.contains_key(&s.key())),
+        MarketFilter::FxOnly => st.fx_quotes.is_empty() && !st.config.fx_watchlist.is_empty(),
+    };
+    if needs_initial {
+        st.worker_status = WorkerStatus::Updating;
+    }
+    st.save_and_sync();
+    st.repaint();
+}
+
+/// 觸發手動強制刷新（沿用「刷」按鈕邏輯）
+fn trigger_force_refresh(cell: &RefCell<AppState>) {
+    let mut st = cell.borrow_mut();
+    if let Some(w) = &st.worker {
+        let _ = w.tx.send(WorkerCommand::ForceRefresh);
+    }
+    st.worker_status = WorkerStatus::Updating;
+    st.repaint();
+}
+
+/// 刪除自選股前跳出主題確認框；回傳 `true` 表示確認刪除
+fn confirm_delete_item(hwnd: HWND, dark: bool, lang: Lang) -> bool {
+    crate::dialogs::show_themed_message(hwnd, "Stock TW", lang.ctx_delete(), crate::dialogs::MsgKind::Confirm, dark, lang)
+        == crate::dialogs::MsgResult::Yes
+}
+
+/// 以 key 交易式刪除自選股（與右鍵選單 CMD_CTX_DELETE 相同：失敗回滾並彈窗）
+fn delete_watch_item(cell: &RefCell<AppState>, key: &str) {
+    let (hwnd, dark) = {
+        let st = cell.borrow();
+        (st.hwnd, st.config.dark_mode)
+    };
+    let save_err = {
+        let mut st = cell.borrow_mut();
+        let Some(cur_idx) = st.config.watchlist.iter().position(|i| i.key() == key) else {
+            return;
+        };
+        let prev_cfg = st.config.clone();
+        st.config.watchlist.remove(cur_idx);
+        let res = st.try_save_and_sync_or_rollback(prev_cfg);
+        if res.is_ok() {
+            st.hover_card = None;
+            st.hover_target = None;
+            st.kbd_focus = None;
+            st.hits.clear();
+        }
+        st.repaint();
+        res.err()
+    };
+    if let Some((lang, err)) = save_err {
+        show_save_failed_alert(hwnd, dark, lang, &err);
     }
 }
 
@@ -2307,6 +2549,7 @@ unsafe extern "system" fn main_wndproc(
         WM_APP_DETAIL_POS_SAVED => {
             let saves = take_pending_pos_saves();
             if !saves.is_empty() {
+                let dark = cell.borrow().config.dark_mode;
                 let save_err = {
                     let mut st = cell.borrow_mut();
                     let prev_cfg = st.config.clone();
@@ -2327,10 +2570,97 @@ unsafe extern "system" fn main_wndproc(
                     }
                 };
                 if let Some((lang, err)) = save_err {
-                    show_save_failed_alert(hwnd, lang, &err);
+                    show_save_failed_alert(hwnd, dark, lang, &err);
                 }
             }
             0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            let (len, cur) = {
+                let st = cell.borrow();
+                (st.visible_indices().len(), st.kbd_focus)
+            };
+            match vk {
+                VK_UP | VK_DOWN => {
+                    if len > 0 {
+                        let next = next_kbd_focus(cur, len, vk == VK_UP).unwrap_or(0);
+                        let mut st = cell.borrow_mut();
+                        st.kbd_focus = Some(next);
+                        // 確保焦點卡完整顯示於可視範圍
+                        st.ensure_kbd_visible(next);
+                        st.repaint();
+                    }
+                    0
+                }
+                VK_LEFT | VK_RIGHT => {
+                    // 在 [台股, 美股, 匯率] 間循環切換分頁
+                    let order = [
+                        MarketFilter::TwOnly,
+                        MarketFilter::UsOnly,
+                        MarketFilter::FxOnly,
+                    ];
+                    let cur_filter = cell.borrow().config.market_filter;
+                    let cur_pos = order.iter().position(|f| *f == cur_filter).unwrap_or(0);
+                    let next_pos = cycled_index(cur_pos, order.len(), vk == VK_LEFT);
+                    switch_market_filter(cell, order[next_pos]);
+                    0
+                }
+                VK_RETURN => {
+                    if let Some(nth) = cur {
+                        let idx_opt = cell.borrow().visible_indices().get(nth).copied();
+                        if let Some(idx) = idx_opt {
+                            let detail_args = {
+                                let st = cell.borrow();
+                                st.config.watchlist.get(idx).cloned().map(|item| {
+                                    let initial_quote = st.quotes.get(&item.key()).cloned();
+                                    (item, initial_quote, st.config.clone())
+                                })
+                            };
+                            if let Some((item, initial_quote, cfg_copy)) = detail_args {
+                                open_stock_detail_window(hwnd, idx, item, initial_quote, cfg_copy);
+                            }
+                        }
+                    }
+                    0
+                }
+                VK_E => {
+                    if let Some(nth) = cur {
+                        let idx_opt = cell.borrow().visible_indices().get(nth).copied();
+                        if let Some(idx) = idx_opt {
+                            open_edit_position(cell, idx);
+                        }
+                    }
+                    0
+                }
+                VK_DELETE | VK_BACK => {
+                    if let Some(nth) = cur {
+                        // 先取 key（單次借用），再離開借用後才彈確認框（避免跨 RefCell 借用重入）
+                        let key_opt = {
+                            let st = cell.borrow();
+                            st.visible_indices()
+                                .get(nth)
+                                .and_then(|&i| st.config.watchlist.get(i))
+                                .map(|it| it.key())
+                        };
+                        if let Some(key) = key_opt {
+                            let (hwnd2, dark, lang) = {
+                                let st = cell.borrow();
+                                (st.hwnd, st.config.dark_mode, st.lang())
+                            };
+                            if confirm_delete_item(hwnd2, dark, lang) {
+                                delete_watch_item(cell, &key);
+                            }
+                        }
+                    }
+                    0
+                }
+                VK_ESCAPE => unsafe {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    0
+                },
+                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
         }
         WM_NCHITTEST => {
             let is_floating = cell.borrow().config.view_mode == ViewMode::FloatingWidget;
@@ -2540,7 +2870,13 @@ unsafe extern "system" fn main_wndproc(
                     ) => Some(i),
                     _ => None,
                 };
-                if hit != st.hover_target || new_hover_card != st.hover_card {
+                // 滑鼠操作時清除鍵盤焦點（鍵盤操作時才設為 Some）
+                let mut changed = hit != st.hover_target || new_hover_card != st.hover_card;
+                if st.kbd_focus.is_some() {
+                    st.kbd_focus = None;
+                    changed = true;
+                }
+                if changed {
                     st.hover_target = hit;
                     st.hover_card = new_hover_card;
                     st.repaint();
@@ -2603,12 +2939,7 @@ unsafe extern "system" fn main_wndproc(
                     st.repaint();
                 }
                 Some(HitTarget::Refresh) => {
-                    let mut st = cell.borrow_mut();
-                    if let Some(w) = &st.worker {
-                        let _ = w.tx.send(WorkerCommand::ForceRefresh);
-                    }
-                    st.worker_status = WorkerStatus::Updating;
-                    st.repaint();
+                    trigger_force_refresh(cell);
                 }
                 Some(HitTarget::AddStock) => {
                     let (is_fx, cfg_copy) = {
@@ -2634,7 +2965,7 @@ unsafe extern "system" fn main_wndproc(
                                 }
                             };
                             if let Some((lang, err)) = save_err {
-                                show_save_failed_alert(hwnd, lang, &err);
+                                show_save_failed_alert(hwnd, cfg_copy.dark_mode, lang, &err);
                             }
                         }
                     } else {
@@ -2654,7 +2985,7 @@ unsafe extern "system" fn main_wndproc(
                                 res.err()
                             };
                             if let Some((lang, err)) = save_err {
-                                show_save_failed_alert(hwnd, lang, &err);
+                                show_save_failed_alert(hwnd, cfg_copy.dark_mode, lang, &err);
                             }
                         }
                     }
@@ -2689,7 +3020,7 @@ unsafe extern "system" fn main_wndproc(
                                 cell.borrow().repaint();
                             }
                             Err((lang, err)) => {
-                                show_save_failed_alert(hwnd, lang, &err);
+                                show_save_failed_alert(hwnd, new_cfg.dark_mode, lang, &err);
                             }
                         }
                     } else if cfg_copy.last_update_check != prev_check {
@@ -2702,35 +3033,7 @@ unsafe extern "system" fn main_wndproc(
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 },
                 Some(HitTarget::Filter(f)) => {
-                    let mut st = cell.borrow_mut();
-                    if st.config.market_filter != f {
-                        st.config.market_filter = f;
-                        st.scroll_y = 0;
-                        st.hover_card = None;
-                        st.hover_target = None;
-                        st.hits.clear();
-                        st.error_text = None;
-                        let needs_initial = match f {
-                            MarketFilter::TwOnly => st
-                                .config
-                                .watchlist
-                                .iter()
-                                .any(|s| s.market == Market::Tw && !st.quotes.contains_key(&s.key())),
-                            MarketFilter::UsOnly => st
-                                .config
-                                .watchlist
-                                .iter()
-                                .any(|s| s.market == Market::Us && !st.quotes.contains_key(&s.key())),
-                            MarketFilter::FxOnly => {
-                                st.fx_quotes.is_empty() && !st.config.fx_watchlist.is_empty()
-                            }
-                        };
-                        if needs_initial {
-                            st.worker_status = WorkerStatus::Updating;
-                        }
-                        st.save_and_sync();
-                        st.repaint();
-                    }
+                    switch_market_filter(cell, f);
                 }
                 Some(HitTarget::EditPos(idx)) => {
                     open_edit_position(cell, idx);
@@ -2763,6 +3066,18 @@ unsafe extern "system" fn main_wndproc(
                         SetCapture(hwnd);
                     }
                     cell.borrow().repaint();
+                }
+                Some(HitTarget::ErrorDetail) => {
+                    // 狀態列錯誤：開啟完整錯誤詳情；按下重新整理則強制刷新
+                    let (err_opt, cfg_copy) = {
+                        let st = cell.borrow();
+                        (st.error_text.clone(), st.config.clone())
+                    };
+                    if let Some(err) = err_opt
+                        && open_error_detail_dialog(hwnd, &err, &cfg_copy)
+                    {
+                        trigger_force_refresh(cell);
+                    }
                 }
                 _ => {}
             }
@@ -2940,6 +3255,9 @@ pub fn run_win32_app() {
             last_minimized: false,
             is_focused: false,
             preventing_sleep: false,
+            kbd_focus: None,
+            kbd_cards: Vec::new(),
+            kbd_view: (0, 0),
         };
 
         state.worker = Some(QuoteWorker::spawn(initial_cfg, hwnd as usize));
@@ -2972,9 +3290,12 @@ pub fn run_win32_app() {
         }
         let startup_issue = {
             let mut st = state_rc.borrow_mut();
-            st.config.load_issue.take().map(|issue| (st.lang(), issue))
+            st.config
+                .load_issue
+                .take()
+                .map(|issue| (st.lang(), st.config.dark_mode, issue))
         };
-        if let Some((lang, issue)) = startup_issue {
+        if let Some((lang, dark, issue)) = startup_issue {
             let msg_str = match issue {
                 ConfigLoadIssue::ReadFailed => lang.config_read_failed_msg().to_string(),
                 ConfigLoadIssue::CorruptedBackedUp(bak) => {
@@ -2984,9 +3305,14 @@ pub fn run_win32_app() {
                     lang.config_corrupted_unbacked_msg().to_string()
                 }
             };
-            let msg = to_wide(&msg_str);
-            let ttl = to_wide("Stock TW");
-            MessageBoxW(hwnd, msg.as_ptr(), ttl.as_ptr(), MB_OK | MB_ICONWARNING);
+            crate::dialogs::show_themed_message(
+                hwnd,
+                "Stock TW",
+                &msg_str,
+                crate::dialogs::MsgKind::Warn,
+                dark,
+                lang,
+            );
         }
         drop(state_rc);
 
@@ -3066,5 +3392,61 @@ mod tests {
         // 無有效持股或無報價回傳 None
         assert_eq!(compute_market_total_pnl(&[], &quotes, Market::Tw), None);
         assert_eq!(compute_market_total_pnl(&watchlist, &HashMap::new(), Market::Us), None);
+    }
+
+    #[test]
+    fn kbd_focus_navigation_edges() {
+        // 空清單：任何方向皆 None
+        assert_eq!(next_kbd_focus(None, 0, true), None);
+        assert_eq!(next_kbd_focus(None, 0, false), None);
+        assert_eq!(next_kbd_focus(Some(0), 0, false), None);
+        // 首次按鍵：↑ 取最後、↓ 取第一
+        assert_eq!(next_kbd_focus(None, 3, true), Some(2));
+        assert_eq!(next_kbd_focus(None, 3, false), Some(0));
+        // 單一項目：上下皆停留 0
+        assert_eq!(next_kbd_focus(None, 1, true), Some(0));
+        assert_eq!(next_kbd_focus(Some(0), 1, false), Some(0));
+        // 中間移動與邊界夾住（不環繞、不溢位）
+        assert_eq!(next_kbd_focus(Some(1), 3, true), Some(0));
+        assert_eq!(next_kbd_focus(Some(0), 3, true), Some(0)); // 頂端再上 -> 停在 0
+        assert_eq!(next_kbd_focus(Some(2), 3, false), Some(2)); // 底端再下 -> 停在最後
+        assert_eq!(next_kbd_focus(Some(1), 3, false), Some(2));
+    }
+
+    #[test]
+    fn filter_cycle_edges() {
+        // 3 個分頁循環
+        assert_eq!(cycled_index(0, 3, false), 1);
+        assert_eq!(cycled_index(2, 3, false), 0); // 向後到底 -> 回第一
+        assert_eq!(cycled_index(0, 3, true), 2); // 向前到頂 -> 回最後
+        assert_eq!(cycled_index(1, 3, true), 0);
+        // 防呆：len==0 回 0、cur 超出範圍先取模
+        assert_eq!(cycled_index(0, 0, false), 0);
+        assert_eq!(cycled_index(5, 3, false), 0); // 5%3=2 -> +1 -> 0
+    }
+
+    #[test]
+    fn kbd_hint_visibility_truth_table() {
+        // 只有「非唯讀、無錯誤、有焦點」才顯示鍵盤提示
+        assert!(should_show_kbd_hint(false, false, true));
+        assert!(!should_show_kbd_hint(true, false, true)); // 唯讀
+        assert!(!should_show_kbd_hint(false, true, true)); // 有錯誤
+        assert!(!should_show_kbd_hint(false, false, false)); // 無焦點
+        assert!(!should_show_kbd_hint(true, true, false));
+    }
+
+    #[test]
+    fn summary_hint_selects_by_position() {
+        // 有持股但無報價 -> 尚無報價提示；無持股 -> 未設定提示（兩者文案不同）
+        let has = summary_hint(true, Lang::ZhTw);
+        let none = summary_hint(false, Lang::ZhTw);
+        assert_eq!(has, Lang::ZhTw.hint_no_quote_yet());
+        assert_eq!(none, Lang::ZhTw.hint_no_position_summary());
+        assert_ne!(has, none);
+        // 四語系皆能取得不為空的字串
+        for lang in [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
+            assert!(!summary_hint(true, lang).is_empty());
+            assert!(!summary_hint(false, lang).is_empty());
+        }
     }
 }

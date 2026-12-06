@@ -104,6 +104,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "D:\dev\projects\stock widge
 cargo test -- --nocapture
 ```
 
+### C. 多語系 × 多解析度排版驗證（新增/修改任何 UI 文字或固定尺寸控制項時必跑）
+> 對應 `UX_REQUIREMENTS.md` 第 8 條。任何新 UI 字串或固定尺寸控制項，須以 GDI `DT_CALCRECT` 量測測試，對 **4 語系（繁中/簡中/英/日）× 多 DPI（96/120/144/168/192/240/288）** 矩陣逐一斷言不跑版（換行高度 ≤ 控制項高度、單行寬 ≤ 可用寬）。英文/日文通常最長，為重點對象；不得只驗 192 DPI 繁中。
+```powershell
+cargo test new_strings_fit_across_dpi_and_langs -- --nocapture
+```
+> 新增固定尺寸控制項或 UI 字串時，須同步擴充該矩陣測試涵蓋新項目。
+
 ---
 
 ## 5. 封裝與發布流程（Release）

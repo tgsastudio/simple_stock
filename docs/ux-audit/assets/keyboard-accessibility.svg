@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="620" viewBox="0 0 1000 620" font-family="'Segoe UI','Microsoft JhengHei',sans-serif">
+  <rect x="0" y="0" width="1000" height="620" fill="#0f1218"/>
+  <text x="40" y="34" fill="#e8eef6" font-size="16" font-weight="700">重點 1｜主視窗鍵盤無障礙</text>
+
+  <!-- ===== CURRENT (mouse only) ===== -->
+  <g>
+    <rect x="40" y="60" width="440" height="480" rx="6" fill="#12161e" stroke="#2a3242" stroke-width="1.5"/>
+    <text x="56" y="86" fill="#f87171" font-size="13" font-weight="700">現況：完全無法用鍵盤操作</text>
+    <!-- top bar -->
+    <text x="56" y="116" fill="#ecf1f9" font-size="14" font-weight="700">Stock TW</text>
+    <rect x="300" y="100" width="70" height="22" rx="5" fill="#1c222e"/>
+    <text x="335" y="115" fill="#8c96a8" font-size="11" text-anchor="middle">設定</text>
+    <rect x="376" y="100" width="26" height="22" rx="5" fill="#1c222e"/>
+    <text x="389" y="115" fill="#8c96a8" font-size="11" text-anchor="middle">＋</text>
+    <line x1="56" y1="130" x2="464" y2="130" stroke="#242b38"/>
+    <!-- cards -->
+    <rect x="56" y="146" width="408" height="60" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="72" y="172" fill="#ecf1f9" font-size="13" font-weight="600">2330 台積電</text>
+    <text x="448" y="172" fill="#f85c5c" font-size="15" font-weight="700" text-anchor="end">1,000.00</text>
+    <rect x="56" y="214" width="408" height="60" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="72" y="240" fill="#ecf1f9" font-size="13" font-weight="600">0050 元大台灣50</text>
+    <text x="448" y="240" fill="#34d373" font-size="15" font-weight="700" text-anchor="end">200.50</text>
+    <rect x="56" y="282" width="408" height="60" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="72" y="308" fill="#ecf1f9" font-size="13" font-weight="600">NVDA NVIDIA</text>
+    <text x="448" y="308" fill="#f85c5c" font-size="15" font-weight="700" text-anchor="end">140.20</text>
+    <!-- mouse cursor only -->
+    <path d="M300 400 l0 26 l7 -7 l6 12 l6 -3 l-6 -12 l10 0 z" fill="#e8eef6" stroke="#0f1218"/>
+    <text x="56" y="470" fill="#9aa4b4" font-size="12">✕ 無 Tab 焦點、無方向鍵捲動、無 Enter 開啟</text>
+    <text x="56" y="490" fill="#9aa4b4" font-size="12">✕ 無 Esc 關閉、無快速鍵，純滑鼠專用</text>
+    <text x="56" y="518" fill="#6a7488" font-size="11">違反 UX_REQUIREMENTS §7「驗證鍵盤操作與無障礙」</text>
+  </g>
+
+  <!-- arrow -->
+  <text x="500" y="300" fill="#60a5fa" font-size="34" font-weight="700">→</text>
+
+  <!-- ===== RECOMMENDED ===== -->
+  <g>
+    <rect x="540" y="60" width="420" height="480" rx="6" fill="#12161e" stroke="#2a3242" stroke-width="1.5"/>
+    <text x="556" y="86" fill="#34a853" font-size="13" font-weight="700">建議：焦點環 + 快速鍵提示</text>
+    <text x="556" y="116" fill="#ecf1f9" font-size="14" font-weight="700">Stock TW</text>
+    <rect x="840" y="100" width="70" height="22" rx="5" fill="#1c222e"/>
+    <text x="875" y="115" fill="#8c96a8" font-size="11" text-anchor="middle">設定</text>
+    <line x1="556" y1="130" x2="944" y2="130" stroke="#242b38"/>
+    <!-- card 1 normal -->
+    <rect x="556" y="146" width="388" height="60" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="572" y="172" fill="#ecf1f9" font-size="13" font-weight="600">2330 台積電</text>
+    <text x="928" y="172" fill="#f85c5c" font-size="15" font-weight="700" text-anchor="end">1,000.00</text>
+    <!-- card 2 FOCUSED -->
+    <rect x="552" y="210" width="396" height="68" rx="8" fill="#1c222e" stroke="#60a5fa" stroke-width="2.5"/>
+    <text x="572" y="240" fill="#ecf1f9" font-size="13" font-weight="600">0050 元大台灣50</text>
+    <text x="928" y="240" fill="#34d373" font-size="15" font-weight="700" text-anchor="end">200.50</text>
+    <rect x="556" y="216" width="4" height="56" rx="2" fill="#60a5fa"/>
+    <text x="572" y="262" fill="#60a5fa" font-size="11">← 鍵盤焦點（藍色外框）</text>
+    <!-- card 3 -->
+    <rect x="556" y="286" width="388" height="60" rx="8" fill="#1c222e" stroke="#2a3242"/>
+    <text x="572" y="312" fill="#ecf1f9" font-size="13" font-weight="600">NVDA NVIDIA</text>
+    <text x="928" y="312" fill="#f85c5c" font-size="15" font-weight="700" text-anchor="end">140.20</text>
+
+    <!-- shortcut hint bar -->
+    <rect x="556" y="360" width="388" height="150" rx="8" fill="#161b24" stroke="#2a3242"/>
+    <text x="572" y="384" fill="#e8eef6" font-size="12" font-weight="600">鍵盤操作提示（可於設定開啟）</text>
+    <text x="572" y="410" fill="#c8d0dc" font-size="12">↑ / ↓　捲動清單、移動焦點</text>
+    <text x="572" y="432" fill="#c8d0dc" font-size="12">Enter　開啟個股詳情</text>
+    <text x="572" y="454" fill="#c8d0dc" font-size="12">E　編輯持股　　Del　移除自選股</text>
+    <text x="572" y="476" fill="#c8d0dc" font-size="12">← / →　切換台股 / 美股 / 匯率</text>
+    <text x="572" y="498" fill="#c8d0dc" font-size="12">Esc　關閉視窗</text>
+  </g>
+</svg>

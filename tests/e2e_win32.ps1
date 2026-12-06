@@ -21,6 +21,11 @@ Add-Type -MemberDefinition '
 [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
 [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr hWndParent, IntPtr hWndChildAfter, string lpszClass, string lpszWindow);
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+[DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+[DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+[DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+[DllImport("gdi32.dll")] public static extern uint GetPixel(IntPtr hdc, int nXPos, int nYPos);
+public struct POINT { public int X; public int Y; }
 public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 public static IntPtr FindProcessWindow(string cls, uint pid) {
     IntPtr cur = IntPtr.Zero;
@@ -59,6 +64,64 @@ function SetCtrlText([IntPtr]$dlg, [int]$id, [string]$text) {
     [void][E2EFull.U32]::SendMessageW($ctrl, 0x000C, [IntPtr]::Zero, $text) # WM_SETTEXT
     $wp = [IntPtr]((0x0300 -shl 16) -bor $id)
     [void][E2EFull.U32]::PostMessageW($dlg, 0x0111, $wp, $ctrl)
+}
+
+# 驗證子控制項「存在 + 可見 + 尺寸非零 + 完整落在父視窗客戶區內」，
+# 用於抓「版面跑版 / 按鈕被推出視窗 / 比例錯誤」等問題。
+function Assert-ChildInClient([IntPtr]$parent, [int]$childId, [string]$name) {
+    $child = [E2EFull.U32]::GetDlgItem($parent, $childId)
+    if ($child -eq [IntPtr]::Zero) { throw "FAIL: $name 子控制項 $childId 不存在!" }
+    if (-not [E2EFull.U32]::IsWindowVisible($child)) { throw "FAIL: $name 子控制項 $childId 不可見 (跑版/被推出視窗)!" }
+    $cr = New-Object E2EFull.U32+RECT
+    [void][E2EFull.U32]::GetWindowRect($child, [ref]$cr)
+    $cw = $cr.Right - $cr.Left; $ch = $cr.Bottom - $cr.Top
+    if ($cw -le 0 -or $ch -le 0) { throw "FAIL: $name 子控制項 $childId 尺寸異常 ($cw x $ch)!" }
+    # 父視窗客戶區換算為螢幕座標
+    $client = New-Object E2EFull.U32+RECT
+    [void][E2EFull.U32]::GetClientRect($parent, [ref]$client)
+    $org = New-Object E2EFull.U32+POINT
+    [void][E2EFull.U32]::ClientToScreen($parent, [ref]$org)
+    $cl = $org.X; $ct = $org.Y
+    $crr = $org.X + $client.Right; $cb = $org.Y + $client.Bottom
+    if ($cr.Left -lt $cl -or $cr.Top -lt $ct -or $cr.Right -gt $crr -or $cr.Bottom -gt $cb) {
+        throw "FAIL: $name 子控制項 $childId 超出客戶區 (跑版)! child=($($cr.Left),$($cr.Top),$($cr.Right),$($cr.Bottom)) client=($cl,$ct,$crr,$cb)"
+    }
+    Write-Host "  [layout OK] $name #$childId 在客戶區內 ($cw x $ch) @ ($($cr.Left),$($cr.Top))"
+}
+
+# 掃描父視窗「左上角圖示區」，統計琥珀色（警示）像素數，>0 代表圖示/驚嘆號確實被繪製。
+# 用於抓「只剩外框、沒有驚嘆號」或圖示完全沒畫出的問題。
+function Assert-IconRendered([IntPtr]$parent, [string]$name) {
+    $dpi = [Math]::Max(96, [int][E2EFull.U32]::GetDpiForWindow($parent))
+    $sc = { param($px) [int][Math]::Round($px * $dpi / 96.0) }
+    $x0 = & $sc 18; $x1 = & $sc 54
+    $y0 = & $sc 18; $y1 = & $sc 60
+    $hdc = [E2EFull.U32]::GetDC($parent)
+    $amber = 0
+    for ($y = $y0; $y -le $y1; $y += 2) {
+        for ($x = $x0; $x -le $x1; $x += 2) {
+            $pix = [E2EFull.U32]::GetPixel($hdc, $x, $y)
+            $r = $pix -band 0xFF; $g = ($pix -shr 8) -band 0xFF; $b = ($pix -shr 16) -band 0xFF
+            if ($r -ge 170 -and $g -ge 90 -and $g -le 215 -and $b -le 90) { $amber++ }
+        }
+    }
+    [void][E2EFull.U32]::ReleaseDC($parent, $hdc)
+    if ($amber -lt 5) { throw "FAIL: $name 圖示未正確繪製 (琥珀像素=$amber，可能只剩外框/缺驚嘆號)!" }
+    Write-Host "  [icon OK] $name 圖示已繪製 (琥珀像素=$amber)"
+}
+
+# 取父視窗客戶區「頂部中段」的背景像素（避開左側圖示與底部按鈕），回傳 "R,G,B"。
+# 注意：GetDC(hwnd) 回傳「客戶區原點」DC，GetPixel 使用客戶座標（非螢幕座標）。
+function Get-ClientBgColor([IntPtr]$parent) {
+    $client = New-Object E2EFull.U32+RECT
+    [void][E2EFull.U32]::GetClientRect($parent, [ref]$client)
+    $sx = [int]($client.Right / 2)
+    $sy = 4
+    $hdc = [E2EFull.U32]::GetDC($parent)
+    $pix = [E2EFull.U32]::GetPixel($hdc, $sx, $sy)
+    [void][E2EFull.U32]::ReleaseDC($parent, $hdc)
+    $r = $pix -band 0xFF; $g = ($pix -shr 8) -band 0xFF; $b = ($pix -shr 16) -band 0xFF
+    return "$r,$g,$b"
 }
 
 function Wait-Window([string]$cls, [int]$timeoutMs = 5000, [uint32]$ProcessId = 0) {
@@ -206,9 +269,20 @@ try {
     if ($addDup -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog did not reopen for duplicate test!" }
     SetCtrlText $addDup 201 "2454"
     [void][E2EFull.U32]::PostMessageW($addDup, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
-    $msgBox = Wait-Window "#32770" 3000 ([uint32]$proc.Id)
-    if ($msgBox -eq [IntPtr]::Zero) { throw "FAIL: Duplicate stock warning MessageBox did not appear!" }
-    [void][E2EFull.U32]::PostMessageW($msgBox, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE MessageBox
+    $msgBox = Wait-Window "StockTW_MsgBoxDlg_v1" 3000
+    if ($msgBox -eq [IntPtr]::Zero) { throw "FAIL: Duplicate stock themed warning dialog did not appear!" }
+    Start-Sleep -Milliseconds 150
+    # 版面驗證：自繪訊息框「確定」按鈕(ID_MSG_OK=1) 必須可見且完整落在客戶區內（抓跑版/按鈕被推出）
+    Assert-ChildInClient $msgBox 1 "MsgBox(確定)"
+    Assert-IconRendered $msgBox "MsgBox(深色)"
+    # 色彩驗證：預設深色模式下，訊息框背景應為深色（各通道 < 100）
+    $dbg = Get-ClientBgColor $msgBox
+    $parts = $dbg -split ','
+    if (([int]$parts[0]) -ge 100 -or ([int]$parts[1]) -ge 100 -or ([int]$parts[2]) -ge 100) {
+        throw "FAIL: 深色模式下 MsgBox 背景非深色! RGB=$dbg"
+    }
+    Write-Host "  [theme OK] 深色 MsgBox 背景 RGB=$dbg"
+    [void][E2EFull.U32]::PostMessageW($msgBox, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE themed msgbox
     Start-Sleep -Milliseconds 250
     if ((Wait-Window "StockTW_AddStockDlg_v2" 500) -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog closed unexpectedly on duplicate!" }
     [void][E2EFull.U32]::PostMessageW($addDup, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE AddStockDlg
@@ -281,6 +355,9 @@ try {
     if (-not [E2EFull.U32]::IsWindowVisible($hColor) -or [E2EFull.U32]::IsWindowVisible($hLang)) {
         throw "FAIL: Appearance tab switch failed!"
     }
+    # 取消勾選「深色主題」(ID_SET_DARK=308) → 切換為淺色主題（後續步驟於淺色下驗證）
+    $hDark = [E2EFull.U32]::GetDlgItem($setDlg, 308)
+    [void][E2EFull.U32]::SendMessageW($hDark, 0x00F1, [IntPtr]0, [IntPtr]::Zero) # BM_SETCHECK = BST_UNCHECKED
 
     # 切換分頁 2（刷新）
     [void][E2EFull.U32]::PostMessageW($setDlg, 0x0111, [IntPtr]322, [IntPtr]::Zero) # ID_SET_TAB_REFRESH
@@ -328,6 +405,30 @@ try {
         throw "FAIL: Windows auto-start registry value was not removed when unchecked!"
     }
     Write-Host "[PASS] 7. Settings 4-tab switch, Windows auto-start toggle (ON/OFF), & GitHub update check succeeded: '$updText'"
+
+    # 7c. 淺色主題驗證：此時 App 已切為淺色，再觸發一次重複股票自繪警示框，
+    #     驗證版面（按鈕在客戶區內）且背景為淺色（各通道 > 200），確認有跟著深/淺色設定走。
+    ClickAt $main $c.AddX $c.TopY
+    $addLight = Wait-Window "StockTW_AddStockDlg_v2" 4000
+    if ($addLight -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog did not open for light-mode test!" }
+    SetCtrlText $addLight 201 "2454"
+    [void][E2EFull.U32]::PostMessageW($addLight, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
+    $msgLight = Wait-Window "StockTW_MsgBoxDlg_v1" 3000
+    if ($msgLight -eq [IntPtr]::Zero) { throw "FAIL: Light-mode themed warning dialog did not appear!" }
+    Start-Sleep -Milliseconds 150
+    Assert-ChildInClient $msgLight 1 "MsgBox(淺色確定)"
+    Assert-IconRendered $msgLight "MsgBox(淺色)"
+    $lbg = Get-ClientBgColor $msgLight
+    $lp = $lbg -split ','
+    if (([int]$lp[0]) -le 200 -or ([int]$lp[1]) -le 200 -or ([int]$lp[2]) -le 200) {
+        throw "FAIL: 淺色模式下 MsgBox 背景非淺色! RGB=$lbg"
+    }
+    Write-Host "  [theme OK] 淺色 MsgBox 背景 RGB=$lbg"
+    [void][E2EFull.U32]::PostMessageW($msgLight, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
+    Start-Sleep -Milliseconds 150
+    [void][E2EFull.U32]::PostMessageW($addLight, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE addDlg
+    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 3000)) { throw "FAIL: Add Stock dialog did not close after light test!" }
+    Write-Host "[PASS] 7c. Light theme themed msgbox layout + color verified (RGB=$lbg)"
 
     # 8. 篩選分頁（台股 / 美股 / 匯率）、捲動後分頁點擊不被後方卡片攔截、匯率對話框與立即刷新
     # 先向下捲動使第一張卡片部分超出 list_top，再雙擊「美股」分頁，驗證不會誤觸後方卡片的編輯持股視窗
