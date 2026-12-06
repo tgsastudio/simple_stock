@@ -67,20 +67,17 @@ pub struct IntradayChartData {
 }
 
 pub fn build_agent() -> ureq::Agent {
-    // 先建立共用的連線設定（逾時、User-Agent）
-    let builder = ureq::AgentBuilder::new()
+    let tls = std::sync::Arc::new(
+        native_tls::TlsConnector::new().expect("Failed to initialize Windows TLS"),
+    );
+    ureq::AgentBuilder::new()
+        .tls_connector(tls)
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(8))
         .timeout_write(Duration::from_secs(6))
         .timeout(Duration::from_secs(15))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
-
-    // 嘗試以 Windows 原生 TLS (SChannel) 初始化；若系統 TLS 損壞或被原則封鎖，
-    // 退回 ureq 內建 TLS（仍為 native-tls），讓程式正常啟動而非直接崩潰。
-    match native_tls::TlsConnector::new() {
-        Ok(tls) => builder.tls_connector(std::sync::Arc::new(tls)).build(),
-        Err(_) => builder.build(),
-    }
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .build()
 }
 
 fn parse_f64_opt(v: Option<&Value>) -> Option<f64> {
