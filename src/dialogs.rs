@@ -294,6 +294,66 @@ fn parse_finite_nonneg(raw: &str) -> Option<f64> {
     }
 }
 
+/// 檢查直接加入自選股時的股票代碼格式（不含空白、中文或無效字元）
+fn is_valid_stock_symbol_format(sym: &str, market: Market) -> bool {
+    let s = sym.trim();
+    if s.is_empty() || s.len() > 20 {
+        return false;
+    }
+    match market {
+        Market::Tw => s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'),
+        Market::Us => s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '^')),
+    }
+}
+
+/// 嚴格解析選填非負十進位數值（空白視為 0.0；非空白僅允許數字、千分位逗號與最多一個小數點）
+fn parse_optional_nonneg_decimal(raw: &str) -> Result<f64, ()> {
+    let clean = raw.trim().replace(',', "");
+    if clean.is_empty() {
+        return Ok(0.0);
+    }
+    let mut dot_count = 0u32;
+    let mut has_digit = false;
+    for ch in clean.chars() {
+        if ch.is_ascii_digit() {
+            has_digit = true;
+        } else if ch == '.' {
+            dot_count += 1;
+            if dot_count > 1 {
+                return Err(());
+            }
+        } else {
+            return Err(());
+        }
+    }
+    if !has_digit {
+        return Err(());
+    }
+    match clean.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Ok(if v == 0.0 { 0.0 } else { v }),
+        _ => Err(()),
+    }
+}
+
+/// 驗證對話框內數值輸入欄位；格式錯誤時跳出警告並將游標聚焦回該欄位
+fn validate_decimal_field(hwnd: HWND, ctrl_id: i32, lang: Lang, title: &str) -> Option<f64> {
+    let raw = get_ctrl_text(hwnd, ctrl_id);
+    match parse_optional_nonneg_decimal(&raw) {
+        Ok(v) => Some(v),
+        Err(()) => {
+            let msg = to_wide(lang.invalid_number_msg());
+            let ttl = to_wide(title);
+            unsafe {
+                MessageBoxW(hwnd, msg.as_ptr(), ttl.as_ptr(), MB_OK | MB_ICONWARNING);
+                SetFocus(GetDlgItem(hwnd, ctrl_id));
+            }
+            None
+        }
+    }
+}
+
 fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
     unsafe {
         if !parent.is_null() {
@@ -372,8 +432,16 @@ unsafe extern "system" fn edit_pos_wndproc(
             if (id == ID_EP_SHARES || id == ID_EP_COST) && code == EN_CHANGE {
                 update_edit_pos_preview(hwnd, st);
             } else if id == ID_EP_SAVE {
-                let shares = parse_finite_nonneg(&get_ctrl_text(hwnd, ID_EP_SHARES)).unwrap_or(0.0);
-                let cost = parse_finite_nonneg(&get_ctrl_text(hwnd, ID_EP_COST)).unwrap_or(0.0);
+                let Some(shares) =
+                    validate_decimal_field(hwnd, ID_EP_SHARES, st.lang, st.lang.edit_pos_title())
+                else {
+                    return 0;
+                };
+                let Some(cost) =
+                    validate_decimal_field(hwnd, ID_EP_COST, st.lang, st.lang.edit_pos_title())
+                else {
+                    return 0;
+                };
                 st.result = Some((shares, cost));
                 st.done.store(true, Ordering::Release);
             } else if id == ID_EP_CLEAR {
@@ -620,6 +688,22 @@ struct AddStockState {
     alive: Arc<AtomicBool>,
 }
 
+fn read_add_position(hwnd: HWND, st: &AddStockState) -> Option<(f64, f64)> {
+    let Some(shares) = validate_decimal_field(hwnd, ID_ADD_SHARES, st.lang, st.lang.add_title())
+    else {
+        st.status_is_error.set(true);
+        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_number_msg());
+        return None;
+    };
+    let Some(avg_cost) = validate_decimal_field(hwnd, ID_ADD_COST, st.lang, st.lang.add_title())
+    else {
+        st.status_is_error.set(true);
+        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_number_msg());
+        return None;
+    };
+    Some((shares, avg_cost))
+}
+
 fn try_push_stock(hwnd: HWND, st: &AddStockState, item: StockItem) {
     let key = item.key();
     if st.existing_keys.iter().any(|k| k == &key) {
@@ -805,10 +889,20 @@ unsafe extern "system" fn add_stock_wndproc(
                     } else {
                         Market::Us
                     };
-                    let shares =
-                        parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_SHARES)).unwrap_or(0.0);
-                    let avg_cost =
-                        parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_COST)).unwrap_or(0.0);
+                    if !is_valid_stock_symbol_format(&sym, mkt) {
+                        st.status_is_error.set(true);
+                        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_symbol_format_msg());
+                        let msg = to_wide(st.lang.invalid_symbol_format_msg());
+                        let ttl = to_wide(st.lang.add_title());
+                        unsafe {
+                            MessageBoxW(hwnd, msg.as_ptr(), ttl.as_ptr(), MB_OK | MB_ICONWARNING);
+                            SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
+                        }
+                        return 0;
+                    }
+                    let Some((shares, avg_cost)) = read_add_position(hwnd, st) else {
+                        return 0;
+                    };
                     let matched_name = {
                         let results = st.results.borrow();
                         results
@@ -857,10 +951,9 @@ unsafe extern "system" fn add_stock_wndproc(
                 };
                 if let Some(r) = picked {
                     if code == LBN_DBLCLK {
-                        let shares =
-                            parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_SHARES)).unwrap_or(0.0);
-                        let avg_cost =
-                            parse_finite_nonneg(&get_ctrl_text(hwnd, ID_ADD_COST)).unwrap_or(0.0);
+                        let Some((shares, avg_cost)) = read_add_position(hwnd, st) else {
+                            return 0;
+                        };
                         let item = StockItem {
                             symbol: r.symbol,
                             name: r.name,
@@ -1661,6 +1754,29 @@ unsafe extern "system" fn settings_wndproc(
                 let always_on_top = is_checked(hwnd, ID_SET_TOP);
                 let loss_cleaned = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT).replace('%', "");
                 let loss_trimmed = loss_cleaned.trim();
+                let loss_val = match parse_optional_nonneg_decimal(loss_trimmed) {
+                    Ok(v) if v <= 100.0 => v,
+                    Ok(_) => {
+                        switch_settings_tab(hwnd, st, 0);
+                        let msg = to_wide(st.lang.invalid_percent_msg());
+                        let ttl = to_wide(st.lang.settings_title());
+                        unsafe {
+                            MessageBoxW(hwnd, msg.as_ptr(), ttl.as_ptr(), MB_OK | MB_ICONWARNING);
+                            SetFocus(GetDlgItem(hwnd, ID_SET_LOSS_ALERT));
+                        }
+                        return 0;
+                    }
+                    Err(()) => {
+                        switch_settings_tab(hwnd, st, 0);
+                        let msg = to_wide(st.lang.invalid_number_msg());
+                        let ttl = to_wide(st.lang.settings_title());
+                        unsafe {
+                            MessageBoxW(hwnd, msg.as_ptr(), ttl.as_ptr(), MB_OK | MB_ICONWARNING);
+                            SetFocus(GetDlgItem(hwnd, ID_SET_LOSS_ALERT));
+                        }
+                        return 0;
+                    }
+                };
 
                 {
                     let mut cfg = st.cfg.borrow_mut();
@@ -1677,11 +1793,7 @@ unsafe extern "system" fn settings_wndproc(
                     }
                     cfg.dark_mode = dark_mode;
                     cfg.always_on_top = always_on_top;
-                    if loss_trimmed.is_empty() {
-                        cfg.loss_alert_pct = 0.0;
-                    } else if let Some(v) = parse_finite_nonneg(loss_trimmed) {
-                        cfg.loss_alert_pct = v.min(100.0);
-                    }
+                    cfg.loss_alert_pct = loss_val;
                 }
 
                 // 啟用時一律重寫（修正失效路徑）；停用時僅在原本已啟用才移除
@@ -3542,5 +3654,43 @@ mod tests {
         assert_eq!(format_amount_input_live("0.25").as_deref(), Some("0.25"));
         assert_eq!(format_amount_input_live("").as_deref(), Some(""));
         assert_eq!(format_amount_input_live("abc"), None);
+    }
+
+    #[test]
+    fn test_parse_optional_nonneg_decimal() {
+        assert_eq!(parse_optional_nonneg_decimal(""), Ok(0.0));
+        assert_eq!(parse_optional_nonneg_decimal("   "), Ok(0.0));
+        assert_eq!(parse_optional_nonneg_decimal("0"), Ok(0.0));
+        assert_eq!(parse_optional_nonneg_decimal("100"), Ok(100.0));
+        assert_eq!(parse_optional_nonneg_decimal("12.345"), Ok(12.345));
+        assert_eq!(parse_optional_nonneg_decimal("1,234.56"), Ok(1234.56));
+        assert_eq!(parse_optional_nonneg_decimal(".5"), Ok(0.5));
+
+        assert!(parse_optional_nonneg_decimal("-1").is_err());
+        assert!(parse_optional_nonneg_decimal("+10").is_err());
+        assert!(parse_optional_nonneg_decimal("abc").is_err());
+        assert!(parse_optional_nonneg_decimal("100a").is_err());
+        assert!(parse_optional_nonneg_decimal("12.3.4").is_err());
+        assert!(parse_optional_nonneg_decimal(".").is_err());
+        assert!(parse_optional_nonneg_decimal("1e5").is_err());
+        assert!(parse_optional_nonneg_decimal("NaN").is_err());
+        assert!(parse_optional_nonneg_decimal("inf").is_err());
+    }
+
+    #[test]
+    fn test_stock_symbol_format_validation() {
+        assert!(is_valid_stock_symbol_format("2330", Market::Tw));
+        assert!(is_valid_stock_symbol_format("00631L", Market::Tw));
+        assert!(is_valid_stock_symbol_format("2330.TW", Market::Tw));
+        assert!(is_valid_stock_symbol_format("NVDA", Market::Us));
+        assert!(is_valid_stock_symbol_format("BRK-B", Market::Us));
+        assert!(is_valid_stock_symbol_format("BRK.B", Market::Us));
+        assert!(is_valid_stock_symbol_format("^GSPC", Market::Us));
+
+        assert!(!is_valid_stock_symbol_format("", Market::Tw));
+        assert!(!is_valid_stock_symbol_format("台積電", Market::Tw));
+        assert!(!is_valid_stock_symbol_format("2330 0050", Market::Tw));
+        assert!(!is_valid_stock_symbol_format("AAPL!", Market::Us));
+        assert!(!is_valid_stock_symbol_format("蘋果", Market::Us));
     }
 }

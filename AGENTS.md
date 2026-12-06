@@ -17,6 +17,9 @@
   - **視窗位置記憶**：包含標準模式與浮動模式獨立記憶、支援 Windows DWM 隱形邊框負座標、浮動 `✕` 須走 `WM_CLOSE`、`WM_EXITSIZEMOVE` 即時存檔。
   - **高 DPI 適配**：開發者實機為 **200% 縮放（192 DPI）**，所有介面、對話框、按鈕與文字排版皆須 Per-Monitor V2 DPI 感知，不得重疊或截斷。
   - **資料安全與保留**：所有設定與持股成本皆經 Windows DPAPI + 熵值加密儲存於 `%APPDATA%\tgsastudio\simple_stock\config\config.dat`；**嚴禁刪除或覆蓋使用者的個人 `config.dat`**。
+  - **輸入格式驗證與交易式存檔**：
+    - 所有使用者輸入欄位皆須依欄位語意做嚴格格式檢查（不只數值欄位——包含股票代碼格式、持股數量／成本非負小數、百分比 `0..=100` 範圍等），格式錯誤時須明確提示並阻止送出，**嚴禁靜默 fallback 為 `0`、截斷或預設值**。
+    - 主動變更清單或設定的存檔（新增／刪除／編輯持股／設定儲存／匯率變更）須採交易式寫入（`try_save()`），寫檔失敗時必須立即回滾為原本狀態並明確跳出警告，不得在畫面呈現未寫入的項目或套用未保存的設定。
   - **最小權限原則**：`assets/app.manifest` 須維持 `requestedExecutionLevel level="asInvoker" uiAccess="false"`，`installer/simple_stock.iss` 須維持 `PrivilegesRequired=lowest`（不啟用 `PrivilegesRequiredOverridesAllowed=dialog`），確保執行檔與安裝程式皆不觸發 UAC 系統管理員提權。
 
 ---

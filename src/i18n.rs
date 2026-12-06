@@ -222,6 +222,33 @@ impl Lang {
             ),
         }
     }
+    pub fn invalid_number_msg(self) -> &'static str {
+        l10n!(
+            self,
+            "請輸入有效的數字（僅限數字與小數點，不可為負數）",
+            "请输入有效的数字（仅限数字与小数点，不可为负数）",
+            "Please enter a valid number (digits and decimal point only, non-negative)",
+            "有効な数値を入力してください（数字と小数点のみ・負数不可）"
+        )
+    }
+    pub fn invalid_symbol_format_msg(self) -> &'static str {
+        l10n!(
+            self,
+            "股票代碼格式不正確（請輸入英數代碼，若要以名稱查詢請按「線上搜尋」）",
+            "股票代码格式不正确（请输入英数代码，若要以名称查询请按「在线搜索」）",
+            "Invalid symbol format (use alphanumeric ticker, or click Search for names)",
+            "銘柄コードの形式が正しくありません（英数字コードを入力するか検索をご利用ください）"
+        )
+    }
+    pub fn invalid_percent_msg(self) -> &'static str {
+        l10n!(
+            self,
+            "請輸入 0 到 100 之間的有效百分比",
+            "请输入 0 到 100 之间的有效百分比",
+            "Please enter a valid percentage between 0 and 100",
+            "0 から 100 の間で有効なパーセンテージを入力してください"
+        )
+    }
     pub fn search_results_header(self) -> &'static str {
         l10n!(self, "線上搜尋結果（單擊帶入、雙擊直接加入）：", "在线搜索结果（单击带入、双击直接加入）：", "Search results (click to fill, double-click to add):", "検索結果（クリックで入力、ダブルクリックで追加）：")
     }
