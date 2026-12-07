@@ -163,3 +163,27 @@ cargo test new_strings_fit_across_dpi_and_langs -- --nocapture
 
 - 全程使用**繁體中文**回覆。
 - 回覆保持精簡、重點條列，不重複貼出冗長內容。
+
+---
+
+## 7. 專案指定知識庫（NotebookLM）
+
+- **知識庫名稱**：`Stock TW 開發知識庫`
+- **Notebook ID**：`461922ad-655b-47ff-8202-7183aca35b17`
+- **網址**：https://notebook.google.com/notebook/461922ad-655b-47ff-8202-7183aca35b17
+- **使用方式**：當使用者要求查詢知識庫或需要參考專案背景、設計與歷史決策時，優先透過 `notebooklm` MCP（`notebook_query` / `notebook_get`）查詢此 Notebook ID。
+- **團隊成員本機設定（每人一次）**：
+  1. 安裝 CLI：`uv tool install notebooklm-mcp-cli`
+  2. 登入已授權的 Google 帳號：`nlm login`
+  3. 於全域 `~/.gemini/config/mcp_config.json` 加入（`uvx` 可跨電腦通用）：
+     ```json
+     {
+       "mcpServers": {
+         "notebooklm": {
+           "command": "uvx",
+           "args": ["--from", "notebooklm-mcp-cli", "notebooklm-mcp"],
+           "env": { "NOTEBOOKLM_HL": "zh-TW" }
+         }
+       }
+     }
+     ```
