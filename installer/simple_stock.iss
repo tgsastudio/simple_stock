@@ -120,16 +120,19 @@ var
   SepLine: TBevel;
   IconImg: TBitmapImage;
   PromptLabel: TNewStaticText;
+  MeasureLbl: TNewStaticText;
   DeleteBtn: TNewButton;
   KeepBtn: TNewButton;
   IconSize: Integer;
   ContentHeight: Integer;
   TextW: Integer;
   TextH: Integer;
+  BtnW: Integer;
+  MaxBtnW: Integer;
   R: TRect;
 begin
   Result := False;
-  Form := CreateCustomForm(ScaleY(420), ScaleY(145), False, True);
+  Form := CreateCustomForm(ScaleX(420), ScaleY(145), False, True);
   try
     Form.Caption := CustomMessage('DeleteDataTitle');
     Form.BorderStyle := bsDialog;
@@ -158,7 +161,7 @@ begin
     IconSize := ScaleY(32);
     IconImg := TBitmapImage.Create(Form);
     IconImg.Parent := TopPanel;
-    IconImg.SetBounds(ScaleY(22), ScaleY(24), IconSize, IconSize);
+    IconImg.SetBounds(ScaleX(22), ScaleY(24), IconSize, IconSize);
     IconImg.Bitmap.Width := IconSize;
     IconImg.Bitmap.Height := IconSize;
     R.Left := 0;
@@ -181,9 +184,9 @@ begin
 
     PromptLabel := TNewStaticText.Create(Form);
     PromptLabel.Parent := TopPanel;
-    PromptLabel.Left := ScaleY(68);
+    PromptLabel.Left := ScaleX(68);
     PromptLabel.Top := ScaleY(24);
-    PromptLabel.Width := Form.ClientWidth - ScaleY(88);
+    PromptLabel.Width := Form.ClientWidth - ScaleX(88);
     PromptLabel.WordWrap := True;
     PromptLabel.AutoSize := True;
     PromptLabel.Caption := CustomMessage('DeleteDataPrompt');
@@ -196,20 +199,41 @@ begin
     KeepBtn := TNewButton.Create(Form);
     KeepBtn.Parent := BottomPanel;
     KeepBtn.Caption := CustomMessage('KeepDataBtn');
-    KeepBtn.Width := ScaleY(104);
+
+    DeleteBtn := TNewButton.Create(Form);
+    DeleteBtn.Parent := BottomPanel;
+    DeleteBtn.Caption := CustomMessage('DeleteDataBtn');
+
+    MeasureLbl := TNewStaticText.Create(Form);
+    try
+      MeasureLbl.Parent := BottomPanel;
+      MeasureLbl.WordWrap := False;
+      MeasureLbl.AutoSize := True;
+      MeasureLbl.Caption := KeepBtn.Caption;
+      BtnW := MeasureLbl.Width + ScaleX(28);
+      MeasureLbl.Caption := DeleteBtn.Caption;
+      if MeasureLbl.Width + ScaleX(28) > BtnW then
+        BtnW := MeasureLbl.Width + ScaleX(28);
+    finally
+      MeasureLbl.Free;
+    end;
+    if BtnW < ScaleX(104) then
+      BtnW := ScaleX(104);
+    MaxBtnW := (Form.ClientWidth - ScaleX(38)) div 2;
+    if BtnW > MaxBtnW then
+      BtnW := MaxBtnW;
+
+    KeepBtn.Width := BtnW;
     KeepBtn.Height := ScaleY(26);
-    KeepBtn.Left := Form.ClientWidth - KeepBtn.Width - ScaleY(14);
+    KeepBtn.Left := Form.ClientWidth - KeepBtn.Width - ScaleX(14);
     KeepBtn.Top := ScaleY(10);
     KeepBtn.ModalResult := mrNo;
     KeepBtn.Cancel := True;
     KeepBtn.Default := True;
 
-    DeleteBtn := TNewButton.Create(Form);
-    DeleteBtn.Parent := BottomPanel;
-    DeleteBtn.Caption := CustomMessage('DeleteDataBtn');
-    DeleteBtn.Width := ScaleY(104);
+    DeleteBtn.Width := BtnW;
     DeleteBtn.Height := ScaleY(26);
-    DeleteBtn.Left := KeepBtn.Left - DeleteBtn.Width - ScaleY(10);
+    DeleteBtn.Left := KeepBtn.Left - DeleteBtn.Width - ScaleX(10);
     DeleteBtn.Top := ScaleY(10);
     DeleteBtn.ModalResult := mrYes;
 

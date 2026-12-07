@@ -392,6 +392,9 @@ pub fn load_app_icon() -> isize {
 
 /// 將數值格式化為帶千分位逗號的字串
 pub fn format_number(val: f64, decimals: usize) -> String {
+    if !val.is_finite() {
+        return "--".to_string();
+    }
     let neg = val < 0.0;
     let abs = val.abs();
     let formatted = format!("{abs:.decimals$}");
@@ -419,10 +422,13 @@ pub fn format_number(val: f64, decimals: usize) -> String {
 
 /// 格式化持股數量（整數不顯示小數點，零股自動去除尾端多餘 0）
 pub fn format_shares(shares: f64) -> String {
+    if !shares.is_finite() {
+        return "--".to_string();
+    }
     if (shares - shares.round()).abs() < 1e-6 {
         format_number(shares, 0)
     } else {
-        format!("{shares:.4}")
+        format_number(shares, 4)
             .trim_end_matches('0')
             .trim_end_matches('.')
             .to_string()
@@ -621,12 +627,30 @@ mod tests {
 
     #[test]
     fn test_format_number_no_negative_zero() {
+        assert_eq!(format_number(f64::NAN, 2), "--");
+        assert_eq!(format_number(f64::INFINITY, 2), "--");
+        assert_eq!(format_number(f64::NEG_INFINITY, 0), "--");
         assert_eq!(format_number(0.0, 2), "0.00");
         assert_eq!(format_number(-0.0, 2), "0.00");
         assert_eq!(format_number(-0.0001, 2), "0.00");
         assert_eq!(format_number(-0.4, 0), "0");
         assert_eq!(format_number(-1234.5, 2), "-1,234.50");
         assert_eq!(format_number(1234.5, 2), "1,234.50");
+    }
+
+    #[test]
+    fn test_format_shares_commas_and_non_finite() {
+        assert_eq!(format_shares(f64::NAN), "--");
+        assert_eq!(format_shares(f64::INFINITY), "--");
+        assert_eq!(format_shares(f64::NEG_INFINITY), "--");
+        assert_eq!(format_shares(0.0), "0");
+        assert_eq!(format_shares(-0.0), "0");
+        assert_eq!(format_shares(-0.00001), "0");
+        assert_eq!(format_shares(0.25), "0.25");
+        assert_eq!(format_shares(1234.5), "1,234.5");
+        assert_eq!(format_shares(1000.0), "1,000");
+        assert_eq!(format_shares(1_000_000.125), "1,000,000.125");
+        assert_eq!(format_shares(-1234.5), "-1,234.5");
     }
 
     #[test]

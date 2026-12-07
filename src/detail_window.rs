@@ -10,8 +10,8 @@ use crate::market_hours::{UsPhase, current_market_status, us_eastern_offset};
 use crate::quote::{IntradayChartData, QuoteData, build_agent, fetch_intraday_chart, sanitize_symbol};
 use crate::win32_util::{
     apply_dark_title_bar, draw_text_fit, font_bold, font_regular, font_semibold,
-    format_compact_volume, format_number, format_shares, measure_text_width_gdi,
-    monitor_work_area, open_url_in_browser, rgb, to_wide,
+    format_compact_amount, format_compact_volume, format_number, format_shares,
+    measure_text_width_gdi, monitor_work_area, open_url_in_browser, rgb, to_wide,
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use std::cell::RefCell;
@@ -24,10 +24,11 @@ use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, Ellipse, EndPaint, FillRect, HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect,
-    InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, Polyline, RestoreDC,
-    RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteDC, DeleteObject, DrawTextW, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, Ellipse, EndPaint, FillRect,
+    HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT,
+    PS_DOT, PS_SOLID, Polygon, Polyline, RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -766,7 +767,7 @@ impl DetailState {
         };
 
         let (st_label, st_bg, st_fg) = self.market_status_badge();
-        let st_w = sc(76);
+        let st_w = (measure_text_width_gdi(dc, st_label, self.fonts.badge) + sc(18)).max(sc(68));
         let st_rc = RECT {
             left: w - pad - st_w,
             top: row2_y + sc(3),
@@ -888,7 +889,7 @@ impl DetailState {
         }
         let plot_l = chart_rc.left + sc(12);
         let plot_r = (chart_rc.right - axis_w - sc(8)).max(plot_l + sc(100));
-        let plot_t = chart_rc.top + sc(32);
+        let plot_t = chart_rc.top + sc(36);
         let total_plot_h = (chart_rc.bottom - sc(24) - plot_t).max(sc(90));
         let line_h = ((total_plot_h as f32) * 0.72).round() as i32;
         let line_b = plot_t + line_h;
@@ -1101,12 +1102,14 @@ impl DetailState {
                 LineTo(dc, plot_r, prev_y);
 
                 let prev_lbl = format!("{} {}", lang.chart_prev_close(), format_number(prev_close, dec));
-                let prev_lbl_y = if prev_y - sc(16) >= plot_t { prev_y - sc(16) } else { prev_y + sc(2) };
+                let prev_lbl_y = if prev_y - sc(18) >= plot_t { prev_y - sc(18) } else { prev_y + sc(2) };
+                let prev_w = (measure_text_width_gdi(dc, &prev_lbl, self.fonts.small) + sc(8))
+                    .min((plot_r - plot_l - sc(8)).max(sc(40)));
                 let prev_rc = RECT {
                     left: plot_l + sc(4),
                     top: prev_lbl_y,
-                    right: plot_l + sc(120),
-                    bottom: prev_lbl_y + sc(14),
+                    right: plot_l + sc(4) + prev_w,
+                    bottom: prev_lbl_y + sc(16),
                 };
                 draw_text_rect(dc, &prev_lbl, &prev_rc, amber_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
@@ -1349,13 +1352,13 @@ impl DetailState {
                 } else {
                     rgb(180, 110, 10)
                 };
-                draw_text_rect(
+                draw_text_fit(
                     dc,
                     lang.detail_prev_trading_day_tag(),
                     &tag_rc,
                     note_col,
-                    self.fonts.small,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    &[self.fonts.small, self.fonts.badge],
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
             }
         }
@@ -1435,6 +1438,7 @@ impl DetailState {
                 KvCell {
                     label: lang.volume(),
                     value: vol_disp,
+                    compact_value: None,
                     color: text_primary,
                     tooltip: vol_tip,
                 },
@@ -1525,24 +1529,75 @@ impl DetailState {
                 right: card.right - sc(14),
                 bottom: card.bottom - sc(12),
             };
-            draw_text_rect(dc, lang.no_position_hint(), &hint_rc, text_muted, self.fonts.small, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let hint_txt = lang.no_position_hint();
+            let wide = to_wide(hint_txt);
+            let mut calc_rc = RECT {
+                left: 0,
+                top: 0,
+                right: (hint_rc.right - hint_rc.left).max(1),
+                bottom: 0,
+            };
+            let th = unsafe {
+                let old_f = SelectObject(dc, self.fonts.small as _);
+                DrawTextW(
+                    dc,
+                    wide.as_ptr(),
+                    (wide.len().saturating_sub(1)) as i32,
+                    &mut calc_rc,
+                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+                );
+                SelectObject(dc, old_f);
+                (calc_rc.bottom - calc_rc.top).max(0)
+            };
+            let top = (hint_rc.top + (hint_rc.bottom - hint_rc.top - th) / 2).max(hint_rc.top);
+            let draw_rc = RECT {
+                left: hint_rc.left,
+                top,
+                right: hint_rc.right,
+                bottom: hint_rc.bottom,
+            };
+            draw_text_rect(
+                dc,
+                hint_txt,
+                &draw_rc,
+                text_muted,
+                self.fonts.small,
+                DT_WORDBREAK | DT_CENTER,
+            );
             return;
         }
 
         let cost_basis = self.item.shares * self.item.avg_cost;
-        let (mkt_val_str, pnl_str, pct_str, pnl_col) = match cur_price.and_then(|p| self.item.pnl(p).map(|res| (p, res))) {
-            Some((p, (pnl, pct))) => {
-                let sgn = if pnl >= 0.0 { "+" } else { "" };
-                let col = if pnl >= 0.0 { up_col } else { down_col };
-                (
-                    format_number(self.item.shares * p, dec),
-                    format!("{sgn}{}", format_number(pnl, dec)),
-                    format!("{sgn}{pct:.2}%"),
-                    col,
-                )
-            }
-            None => ("--".to_string(), "--".to_string(), "--".to_string(), text_muted),
-        };
+        let cost_compact = (cost_basis.is_finite() && cost_basis.abs() >= 10_000.0)
+            .then(|| format_compact_amount(cost_basis, lang));
+        let (mkt_val_str, mkt_compact, pnl_str, pnl_compact, pct_str, pnl_col) =
+            match cur_price.and_then(|p| self.item.pnl(p).map(|res| (p, res))) {
+                Some((p, (pnl, pct))) => {
+                    let sgn = if pnl >= 0.0 { "+" } else { "" };
+                    let col = if pnl >= 0.0 { up_col } else { down_col };
+                    let mkt_val = self.item.shares * p;
+                    let mkt_c = (mkt_val.is_finite() && mkt_val.abs() >= 10_000.0)
+                        .then(|| format_compact_amount(mkt_val, lang));
+                    let pnl_c = (pnl.is_finite() && pnl.abs() >= 10_000.0)
+                        .then(|| format!("{sgn}{}", format_compact_amount(pnl, lang)));
+                    (
+                        format_number(mkt_val, dec),
+                        mkt_c,
+                        format!("{sgn}{}", format_number(pnl, dec)),
+                        pnl_c,
+                        format!("{sgn}{pct:.2}%"),
+                        col,
+                    )
+                }
+                None => (
+                    "--".to_string(),
+                    None,
+                    "--".to_string(),
+                    None,
+                    "--".to_string(),
+                    text_muted,
+                ),
+            };
 
         let rows = [
             (
@@ -1550,11 +1605,14 @@ impl DetailState {
                 KvCell::new(lang.lbl_avg_cost(), format_number(self.item.avg_cost, dec), text_primary),
             ),
             (
-                KvCell::new(lang.lbl_total_cost(), format_number(cost_basis, dec), text_primary),
-                KvCell::new(lang.lbl_market_value(), mkt_val_str, text_primary),
+                KvCell::new(lang.lbl_total_cost(), format_number(cost_basis, dec), text_primary)
+                    .with_compact(cost_compact),
+                KvCell::new(lang.lbl_market_value(), mkt_val_str, text_primary)
+                    .with_compact(mkt_compact),
             ),
             (
-                KvCell::new(lang.lbl_unrealized_pnl(), pnl_str, pnl_col),
+                KvCell::new(lang.lbl_unrealized_pnl(), pnl_str, pnl_col)
+                    .with_compact(pnl_compact),
                 KvCell::new(lang.lbl_return_pct(), pct_str, pnl_col),
             ),
         ];
@@ -1574,6 +1632,7 @@ impl DetailState {
 struct KvCell<'a> {
     label: &'a str,
     value: String,
+    compact_value: Option<String>,
     color: u32,
     tooltip: Option<String>,
 }
@@ -1583,9 +1642,15 @@ impl<'a> KvCell<'a> {
         Self {
             label,
             value,
+            compact_value: None,
             color,
             tooltip: None,
         }
+    }
+
+    fn with_compact(mut self, compact: Option<String>) -> Self {
+        self.compact_value = compact;
+        self
     }
 }
 
@@ -1645,7 +1710,7 @@ fn draw_kv_rows(
     let col_gap = sc(8);
     let avail_total = (x_end - x_start - col_gap).max(sc(80));
     let half = avail_total / 2;
-    let min_col = sc(60).min(avail_total / 3).max(sc(30));
+    let min_col = sc(52).min(avail_total / 3).max(sc(30));
     let lbl_gap = sc(6);
     let row_h = ((card.bottom - sc(8) - start_y) / 3).max(sc(22));
     let val_fonts = [fonts.body_bold, fonts.small_bold, fonts.badge];
@@ -1668,6 +1733,12 @@ fn draw_kv_rows(
         } else if right_needed > half && left_needed < half {
             let spare_left = half - left_needed;
             (half - (right_needed - half).min(spare_left)).max(left_needed.max(min_col))
+        } else if left_needed > half && right_needed > half {
+            let min_v1_w = measure_text_width_gdi(dc, &c1.value, fonts.badge);
+            let min_v2_w = measure_text_width_gdi(dc, &c2.value, fonts.badge);
+            let w1 = (l1_w + min_v1_w).max(1) as i64;
+            let w2 = (l2_w + min_v2_w).max(1) as i64;
+            ((avail_total as i64 * w1) / (w1 + w2)) as i32
         } else {
             half
         };
@@ -1700,16 +1771,24 @@ fn draw_kv_rows(
                 fonts.small,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
+            let val_avail_w = (r_val.right - r_val.left).max(0);
+            let use_compact = cell.compact_value.is_some()
+                && measure_text_width_gdi(dc, &cell.value, fonts.badge) > val_avail_w;
+            let disp_val = if use_compact {
+                cell.compact_value.as_deref().unwrap_or(&cell.value)
+            } else {
+                &cell.value
+            };
             let truncated = draw_text_fit(
                 dc,
-                &cell.value,
+                disp_val,
                 &r_val,
                 cell.color,
                 &val_fonts,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
             let tip_opt = cell.tooltip.clone().or_else(|| {
-                if truncated {
+                if use_compact || truncated {
                     Some(format_kv_tooltip(cell.label, &cell.value))
                 } else {
                     None
@@ -1804,9 +1883,10 @@ unsafe extern "system" fn detail_wndproc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_GETMINMAXINFO => {
+            let (_, _, wa_w, wa_h) = monitor_work_area(hwnd);
             let (min_x, min_y) = {
                 let st = state_rc.borrow();
-                (st.sc(560), st.sc(460))
+                (st.sc(560).min(wa_w), st.sc(460).min(wa_h))
             };
             let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
             mmi.ptMinTrackSize.x = min_x;

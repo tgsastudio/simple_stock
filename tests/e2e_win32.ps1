@@ -169,9 +169,9 @@ function GetTopBarCoords([IntPtr]$main) {
     $pinX = 0
     if (-not $isCompact) {
         $refX = $rx - (& $sc 11); $rx -= (& $sc 22) + (& $sc 4)
-        $pinX = $rx - (& $sc 13); $rx -= (& $sc 26) + (& $sc 4)
+        $pinX = $rx - (& $sc 14); $rx -= (& $sc 28) + (& $sc 4)
     }
-    $floatX = $rx - (& $sc 17); $rx -= (& $sc 34) + (& $sc 4)
+    $floatX = $rx - (& $sc 18); $rx -= (& $sc 36) + (& $sc 4)
     $stdX   = $rx - (& $sc 17)
 
     return @{

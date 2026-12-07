@@ -66,9 +66,14 @@ const EN_CHANGE: u16 = 0x0300;
 const LBN_DBLCLK: u16 = 2;
 const LBN_SELCHANGE: u16 = 1;
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
+const SS_ENDELLIPSIS: u32 = 0x0000_4000;
 const SS_NOPREFIX: u32 = 0x0000_0080;
+const BS_MULTILINE: u32 = 0x0000_2000;
 const ES_MULTILINE_STYLE: u32 = 0x0004;
+const ES_AUTOVSCROLL: u32 = 0x0040;
 const ES_READONLY_STYLE: u32 = 0x0800;
+const WS_HSCROLL: u32 = 0x0010_0000;
+const LB_SETHORIZONTALEXTENT: u32 = 0x0194;
 const EM_SETMARGINS_MSG: u32 = 0x00D3;
 const EC_LEFTMARGIN_FLAG: usize = 0x0001;
 const EC_RIGHTMARGIN_FLAG: usize = 0x0002;
@@ -174,6 +179,26 @@ fn dpi_of(parent: HWND) -> u32 {
 
 fn sc(dpi: u32, px: i32) -> i32 {
     ((px as f32) * (dpi as f32) / 96.0).round() as i32
+}
+
+/// 依邏輯客戶區尺寸與對話框視窗樣式，透過 `AdjustWindowRectExForDpi` 精確計算外框像素尺寸
+fn dlg_outer_size(dpi: u32, client_w_l: i32, client_h_l: i32) -> (i32, i32) {
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: sc(dpi, client_w_l),
+        bottom: sc(dpi, client_h_l),
+    };
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &mut wr,
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            0,
+            WS_EX_DLGMODALFRAME,
+            dpi,
+        );
+    }
+    (wr.right - wr.left, wr.bottom - wr.top)
 }
 
 fn get_ctrl_text(hwnd: HWND, id: i32) -> String {
@@ -527,41 +552,86 @@ fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState) {
     if shares > 0.0 && cost > 0.0 && basis.is_finite() {
         let dec = if st.item.market == Market::Tw { 0 } else { 2 };
         let cost_part = format!("{}{}", st.lang.label_cost_basis(), format_number(basis, dec));
+        let compact_cost = || {
+            format!(
+                "{}{}",
+                st.lang.label_cost_basis(),
+                crate::win32_util::format_compact_amount(basis, st.lang)
+            )
+        };
+        let preview_bounds = unsafe {
+            let ctrl = GetDlgItem(hwnd, ID_EP_PREVIEW);
+            let mut rc: RECT = std::mem::zeroed();
+            if !ctrl.is_null() && GetClientRect(ctrl, &mut rc) != 0 {
+                let avail_w = (rc.right - rc.left).max(0);
+                let hdc = GetDC(ctrl);
+                if !hdc.is_null() {
+                    Some((ctrl, hdc, avail_w))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
         let text = if let Some(p) = st.current_price.filter(|p| p.is_finite()) {
-            let profit = shares * p - basis;
-            let pct = (profit / basis) * 100.0;
-            let sign = if profit > 0.0 { "+" } else { "" };
-            let pnl_part = format!(
-                "{}: {sign}{} ({sign}{pct:.2}%)",
-                st.lang.label_pnl(),
-                format_number(profit, dec)
-            );
-            let single_line = format!("{cost_part}  |  {pnl_part}");
-            let fits_single = unsafe {
-                let ctrl = GetDlgItem(hwnd, ID_EP_PREVIEW);
-                let mut rc: RECT = std::mem::zeroed();
-                if !ctrl.is_null() && GetClientRect(ctrl, &mut rc) != 0 {
-                    let avail_w = (rc.right - rc.left).max(0);
-                    let hdc = GetDC(ctrl);
-                    if !hdc.is_null() {
-                        let w = measure_text_width_gdi(hdc, &single_line, st.font);
-                        ReleaseDC(ctrl, hdc);
-                        w <= avail_w
+            let market_val = shares * p;
+            let pnl = market_val - basis;
+            let pct = (pnl / basis) * 100.0;
+            if market_val.is_finite() && pnl.is_finite() && pct.is_finite() {
+                let sign = if pnl > 0.0 { "+" } else { "" };
+                let pnl_part = format!(
+                    "{}: {sign}{} ({sign}{pct:.2}%)",
+                    st.lang.label_pnl(),
+                    format_number(pnl, dec)
+                );
+                let single_line = format!("{cost_part}  |  {pnl_part}");
+                if let Some((_, hdc, avail_w)) = preview_bounds {
+                    if measure_text_width_gdi(hdc, &single_line, st.font) <= avail_w {
+                        single_line
                     } else {
-                        true
+                        let cost_line = if measure_text_width_gdi(hdc, &cost_part, st.font) > avail_w {
+                            compact_cost()
+                        } else {
+                            cost_part
+                        };
+                        let pnl_line = if measure_text_width_gdi(hdc, &pnl_part, st.font) > avail_w {
+                            format!(
+                                "{}: {sign}{} ({sign}{pct:.2}%)",
+                                st.lang.label_pnl(),
+                                crate::win32_util::format_compact_amount(pnl, st.lang)
+                            )
+                        } else {
+                            pnl_part
+                        };
+                        format!("{cost_line}\r\n{pnl_line}")
                     }
                 } else {
-                    true
+                    single_line
                 }
-            };
-            if fits_single {
-                single_line
+            } else if let Some((_, hdc, avail_w)) = preview_bounds {
+                if measure_text_width_gdi(hdc, &cost_part, st.font) > avail_w {
+                    compact_cost()
+                } else {
+                    cost_part
+                }
             } else {
-                format!("{cost_part}\r\n{pnl_part}")
+                cost_part
+            }
+        } else if let Some((_, hdc, avail_w)) = preview_bounds {
+            if measure_text_width_gdi(hdc, &cost_part, st.font) > avail_w {
+                compact_cost()
+            } else {
+                cost_part
             }
         } else {
             cost_part
         };
+        if let Some((ctrl, hdc, _)) = preview_bounds {
+            unsafe {
+                ReleaseDC(ctrl, hdc);
+            }
+        }
         set_ctrl_text(hwnd, ID_EP_PREVIEW, &text);
     } else {
         set_ctrl_text(hwnd, ID_EP_PREVIEW, "");
@@ -592,8 +662,7 @@ pub fn open_edit_position_dialog(
         RegisterClassW(&wc);
     }
 
-    let dlg_w = sc(dpi, 360);
-    let dlg_h = sc(dpi, 216);
+    let (dlg_w, dlg_h) = dlg_outer_size(dpi, 352, 184);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(&format!(
         "{} - {} {}",
@@ -669,7 +738,7 @@ pub fn open_edit_position_dialog(
         font,
     );
 
-    create_ctrl(dlg, dpi, dark, "STATIC", "", SS_NOPREFIX, 18, 86, 316, 40, ID_EP_PREVIEW, font);
+    create_ctrl(dlg, dpi, dark, "STATIC", "", SS_NOPREFIX, 18, 86, 316, 42, ID_EP_PREVIEW, font);
 
     create_ctrl(
         dlg,
@@ -679,7 +748,7 @@ pub fn open_edit_position_dialog(
         lang.btn_save(),
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         66,
-        138,
+        140,
         82,
         26,
         ID_EP_SAVE,
@@ -693,7 +762,7 @@ pub fn open_edit_position_dialog(
         lang.btn_clear_pos(),
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
         156,
-        138,
+        140,
         82,
         26,
         ID_EP_CLEAR,
@@ -707,7 +776,7 @@ pub fn open_edit_position_dialog(
         lang.btn_cancel(),
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
         246,
-        138,
+        140,
         82,
         26,
         ID_EP_CANCEL,
@@ -758,6 +827,7 @@ const ID_ADD_CLOSE: i32 = 210;
 struct AddStockState {
     lang: Lang,
     dark: bool,
+    dpi: u32,
     theme: DlgTheme,
     existing_keys: Vec<String>,
     added: RefCell<Vec<StockItem>>,
@@ -887,11 +957,23 @@ unsafe extern "system" fn add_stock_wndproc(
                 let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
                 unsafe {
                     SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+                    SendMessageW(lb, LB_SETHORIZONTALEXTENT, 0, 0);
                 }
                 match res {
                     Ok(list) => {
                         let is_empty = list.is_empty();
                         st.status_is_error.set(is_empty);
+                        let mut max_w: i32 = 0;
+                        let hdc = if !is_empty {
+                            unsafe { CreateCompatibleDC(ptr::null_mut()) }
+                        } else {
+                            ptr::null_mut()
+                        };
+                        let list_font = if !hdc.is_null() {
+                            font_regular(sc(st.dpi, 13))
+                        } else {
+                            ptr::null_mut()
+                        };
                         for r in &list {
                             let line = format!(
                                 "[{}] {} - {} ({})",
@@ -900,10 +982,34 @@ unsafe extern "system" fn add_stock_wndproc(
                                 r.name,
                                 r.exchange
                             );
+                            if !hdc.is_null() && !list_font.is_null() {
+                                let w_px = measure_text_width_gdi(hdc, &line, list_font);
+                                if w_px > max_w {
+                                    max_w = w_px;
+                                }
+                            }
                             let w = to_wide(&line);
                             unsafe {
                                 SendMessageW(lb, LB_ADDSTRING, 0, w.as_ptr() as isize);
                             }
+                        }
+                        if !list_font.is_null() {
+                            unsafe {
+                                DeleteObject(list_font as _);
+                            }
+                        }
+                        if !hdc.is_null() {
+                            unsafe {
+                                DeleteDC(hdc);
+                            }
+                        }
+                        let extent = if is_empty || max_w <= 0 {
+                            0
+                        } else {
+                            (max_w + sc(st.dpi, 24)) as usize
+                        };
+                        unsafe {
+                            SendMessageW(lb, LB_SETHORIZONTALEXTENT, extent, 0);
                         }
                         *st.results.borrow_mut() = list;
                         set_ctrl_text(
@@ -1087,8 +1193,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         RegisterClassW(&wc);
     }
 
-    let dlg_w = sc(dpi, 456);
-    let dlg_h = sc(dpi, 376);
+    let (dlg_w, dlg_h) = dlg_outer_size(dpi, 442, 346);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(lang.add_title());
 
@@ -1130,7 +1235,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         18,
         38,
-        306,
+        290,
         25,
         ID_ADD_SYM,
         font,
@@ -1142,9 +1247,9 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         "BUTTON",
         lang.btn_search(),
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
-        332,
+        316,
         37,
-        92,
+        108,
         27,
         ID_ADD_SEARCH,
         font,
@@ -1207,16 +1312,16 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
     );
 
     // 線上搜尋結果列表（加大高度，雙擊直接加入）
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.search_results_header(), SS_NOPREFIX, 18, 148, 406, 20, ID_ADD_STATUS, small_font);
+    create_ctrl(dlg, dpi, dark, "STATIC", lang.search_results_header(), SS_NOPREFIX, 18, 144, 406, 34, ID_ADD_STATUS, small_font);
     create_ctrl(
         dlg,
         dpi,
         dark,
         "LISTBOX",
         "",
-        WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY as u32,
+        WS_BORDER | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | LBS_NOTIFY as u32,
         18,
-        170,
+        180,
         406,
         112,
         ID_ADD_LIST,
@@ -1232,7 +1337,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         lang.btn_add_direct(),
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         214,
-        296,
+        304,
         118,
         27,
         ID_ADD_DIRECT,
@@ -1246,7 +1351,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         lang.btn_close(),
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
         340,
-        296,
+        304,
         84,
         27,
         ID_ADD_CLOSE,
@@ -1256,6 +1361,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
     let mut state = Box::new(AddStockState {
         lang,
         dark,
+        dpi,
         theme: DlgTheme::new(cfg.dark_mode),
         existing_keys: cfg.watchlist.iter().map(|s| s.key()).collect(),
         added: RefCell::new(Vec::new()),
@@ -1345,9 +1451,9 @@ fn switch_settings_tab(dlg: HWND, st: &SettingsState, tab: usize) {
     }
     st.active_tab.set(tab);
     let (target_h, btn_y) = if tab == 3 {
-        (sc(st.dpi, 540), sc(st.dpi, 460))
+        (dlg_outer_size(st.dpi, 444, 516).1, sc(st.dpi, 472))
     } else {
-        (sc(st.dpi, 286), sc(st.dpi, 206))
+        (dlg_outer_size(st.dpi, 444, 260).1, sc(st.dpi, 216))
     };
     let btn_w = sc(st.dpi, 84);
     let btn_h = sc(st.dpi, 26);
@@ -1715,9 +1821,9 @@ unsafe extern "system" fn settings_wndproc(
                 FillRect(hdc, &mid_div, div_brush);
             }
             let bot_y = if active_tab == 3 {
-                sc(st.dpi, 448)
+                sc(st.dpi, 460)
             } else {
-                sc(st.dpi, 194)
+                sc(st.dpi, 204)
             };
             let bot_div = RECT {
                 left: sc(st.dpi, 16),
@@ -2015,8 +2121,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         RegisterClassW(&wc);
     }
 
-    let dlg_w = sc(dpi, 460);
-    let dlg_h = sc(dpi, 286);
+    let (dlg_w, dlg_h) = dlg_outer_size(dpi, 444, 260);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(lang.settings_title());
 
@@ -2150,6 +2255,11 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
 
     let autostart_supported = is_autostart_supported();
     let initial_autostart = autostart_supported && is_windows_autostart_enabled();
+    let (autostart_style, autostart_h) = if autostart_supported {
+        (BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 24)
+    } else {
+        (BS_AUTOCHECKBOX as u32 | BS_MULTILINE | WS_TABSTOP, 42)
+    };
     let chk_autostart = create_ctrl(
         dlg,
         dpi,
@@ -2160,11 +2270,11 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         } else {
             lang.autostart_unsupported()
         },
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        autostart_style,
         18,
         130,
         408,
-        24,
+        autostart_h,
         ID_SET_AUTOSTART,
         font,
     );
@@ -2448,7 +2558,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         SS_NOPREFIX,
         18,
         61,
-        206,
+        180,
         22,
         0,
         font,
@@ -2460,9 +2570,9 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         "BUTTON",
         lang.btn_check_update(),
         BS_OWNERDRAW as u32 | WS_TABSTOP,
-        234,
+        204,
         58,
-        92,
+        112,
         26,
         ID_SET_CHECK_UPD,
         font,
@@ -2475,9 +2585,9 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
             "BUTTON",
             lang.btn_go_website(),
             BS_PUSHBUTTON as u32 | WS_TABSTOP,
-            334,
+            322,
             58,
-            92,
+            104,
             26,
             ID_SET_WEBSITE,
             font,
@@ -2490,9 +2600,9 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
             "BUTTON",
             lang.btn_download_update(),
             BS_PUSHBUTTON as u32 | WS_TABSTOP,
-            334,
+            322,
             58,
-            92,
+            104,
             26,
             ID_SET_DOWNLOAD,
             font,
@@ -2508,7 +2618,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         dark,
         "STATIC",
         if is_store { lang.store_update_note() } else { "" },
-        SS_NOPREFIX,
+        SS_NOPREFIX | SS_ENDELLIPSIS,
         18,
         92,
         408,
@@ -2571,11 +2681,11 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         dark,
         "EDIT",
         lang.about_author_body(),
-        WS_BORDER | ES_MULTILINE_STYLE | ES_READONLY_STYLE,
+        WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_AUTOVSCROLL | ES_READONLY_STYLE,
         18,
         218,
         408,
-        88,
+        98,
         ID_SET_ABOUT_AUTHOR,
         small_font,
     );
@@ -2600,7 +2710,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         lang.about_faq_title(),
         SS_NOPREFIX,
         18,
-        316,
+        324,
         408,
         20,
         ID_SET_ABOUT_FAQ_LBL,
@@ -2614,9 +2724,9 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         lang.about_faq_body(),
         WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_READONLY_STYLE | WS_TABSTOP,
         18,
-        338,
+        346,
         408,
-        102,
+        106,
         ID_SET_ABOUT_FAQ,
         small_font,
     );
@@ -2639,7 +2749,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         lang.btn_report_issue(),
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         18,
-        208,
+        218,
         78,
         22,
         ID_SET_REPORT_ISSUE,
@@ -2653,7 +2763,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         lang.btn_save(),
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         250,
-        206,
+        216,
         84,
         26,
         ID_SET_SAVE,
@@ -2667,7 +2777,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         lang.btn_cancel(),
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
         342,
-        206,
+        216,
         84,
         26,
         ID_SET_CANCEL,
@@ -2794,8 +2904,13 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
         RegisterClassW(&wc);
     }
 
-    let dlg_w = sc(dpi, 376);
-    let dlg_h = sc(dpi, 158);
+    let body = lang.update_prompt_body(env!("CARGO_PKG_VERSION"), latest_version);
+    let body_h_phys = wrap_height(dpi, 13, sc(dpi, 334), &body);
+    let scale = dpi as f32 / 96.0;
+    let body_h_l = ((body_h_phys as f32 / scale).ceil() as i32).max(44);
+    let btn_y_l = 18 + body_h_l + 16;
+    let client_h_l = btn_y_l + 28 + 16;
+    let (dlg_w, dlg_h) = dlg_outer_size(dpi, 370, client_h_l);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(lang.update_prompt_title());
 
@@ -2823,7 +2938,6 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
     let dark = cfg.dark_mode;
     let font = font_regular(sc(dpi, 13));
 
-    let body = lang.update_prompt_body(env!("CARGO_PKG_VERSION"), latest_version);
     create_ctrl(
         dlg,
         dpi,
@@ -2834,7 +2948,7 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
         18,
         18,
         334,
-        44,
+        body_h_l,
         0,
         font,
     );
@@ -2847,7 +2961,7 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
         lang.btn_download_update(),
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         142,
-        78,
+        btn_y_l,
         104,
         28,
         ID_UPD_DL,
@@ -2861,7 +2975,7 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
         lang.btn_close(),
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
         256,
-        78,
+        btn_y_l,
         96,
         28,
         ID_UPD_CLOSE,
@@ -3035,8 +3149,7 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         RegisterClassW(&wc);
     }
 
-    let dlg_w = sc(dpi, 356);
-    let dlg_h = sc(dpi, 256);
+    let (dlg_w, dlg_h) = dlg_outer_size(dpi, 348, 224);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(lang.fx_add_title());
 
@@ -3066,7 +3179,7 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
     let font = font_regular(sc(dpi, 13));
     let font_sm = font_regular(sc(dpi, 12));
 
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.fx_base_label(), SS_NOPREFIX, 16, 20, 42, 22, 0, font);
+    create_ctrl(dlg, dpi, dark, "STATIC", lang.fx_base_label(), SS_NOPREFIX, 16, 20, 48, 22, 0, font);
     let cb_base = create_ctrl(
         dlg,
         dpi,
@@ -3074,9 +3187,9 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         "COMBOBOX",
         "",
         CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
-        60,
+        66,
         16,
-        88,
+        84,
         240,
         ID_FX_ADD_BASE,
         font,
@@ -3088,14 +3201,14 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         "BUTTON",
         "⇄",
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
-        156,
+        158,
         16,
         32,
         26,
         ID_FX_ADD_SWAP,
         font,
     );
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.fx_quote_label(), SS_NOPREFIX, 196, 20, 42, 22, 0, font);
+    create_ctrl(dlg, dpi, dark, "STATIC", lang.fx_quote_label(), SS_NOPREFIX, 198, 20, 48, 22, 0, font);
     let cb_quote = create_ctrl(
         dlg,
         dpi,
@@ -3103,9 +3216,9 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         "COMBOBOX",
         "",
         CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
-        240,
+        248,
         16,
-        88,
+        84,
         240,
         ID_FX_ADD_QUOTE,
         font,
@@ -3179,9 +3292,9 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         "BUTTON",
         lang.btn_cancel(),
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
-        166,
+        158,
         180,
-        76,
+        84,
         28,
         ID_FX_ADD_CANCEL,
         font,
@@ -3195,7 +3308,7 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         250,
         180,
-        78,
+        82,
         28,
         ID_FX_ADD_OK,
         font,
@@ -3534,8 +3647,7 @@ pub fn open_fx_converter_dialog(
         RegisterClassW(&wc);
     }
 
-    let dlg_w = sc(dpi, 356);
-    let dlg_h = sc(dpi, 238);
+    let (dlg_w, dlg_h) = dlg_outer_size(dpi, 348, 202);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(lang.fx_converter_title());
 
@@ -3817,8 +3929,7 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         RegisterClassW(&wc);
     }
 
-    let dlg_w = sc(dpi, 420);
-    let dlg_h = sc(dpi, 340);
+    let (dlg_w, dlg_h) = dlg_outer_size(dpi, 420, 316);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(lang.error_detail_title());
 
@@ -4224,9 +4335,9 @@ pub fn show_themed_message(
     let btn_w_l = 64i32;
     let btn_h_l = 22i32;
     let text_avail_l = client_w_l - pad_l * 2 - icon_w_l - gap_l;
-    // body 換行高度（logisch）：先以實體量測再換回邏輯，至少一行高
+    // body 靜態文字（邏輯）：先以實體量測再換回邏輯，至少一行高
     let body_h_phys = wrap_height(dpi, 13, s(text_avail_l), body);
-    let body_h_l = ((body_h_phys as f32 / scale).round() as i32).max(19);
+    let body_h_l = ((body_h_phys as f32 / scale).ceil() as i32).max(19);
     let content_top_l = 16i32;
     let body_area_h_l = body_h_l.max(icon_w_l);
     let buttons_y_l = content_top_l + body_area_h_l + 14;
@@ -4477,9 +4588,9 @@ mod tests {
         assert!(!is_valid_stock_symbol_format("蘋果", Market::Us));
     }
 
-    /// 以 GDI DT_CALCRECT 實測字串在指定 DPI/字型/可用寬度下的換行尺寸。
+    /// 以 GDI DT_CALCRECT 實測字串在指定 DPI/字型大小/字重/可用寬度下的尺寸。
     /// 回傳 (single_line_width, wrapped_height)。
-    fn measure(dpi: u32, font_px: i32, avail_w: i32, text: &str) -> (i32, i32) {
+    fn measure_w(dpi: u32, font_px: i32, weight: u32, avail_w: i32, text: &str) -> (i32, i32) {
         use windows_sys::Win32::Graphics::Gdi::{
             CreateCompatibleDC, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
             DT_WORDBREAK, DeleteDC, DrawTextW, SelectObject,
@@ -4487,19 +4598,29 @@ mod tests {
         let s = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
         let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
         assert!(!hdc.is_null());
-        let font = crate::win32_util::create_ui_font(s(font_px), 400);
+        let font = crate::win32_util::create_ui_font(s(font_px), weight);
         let old = unsafe { SelectObject(hdc, font as _) };
         let w = to_wide(text);
         let mut r1 = RECT { left: 0, top: 0, right: avail_w, bottom: 0 };
         unsafe {
-            DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut r1,
-                DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER);
+            DrawTextW(
+                hdc,
+                w.as_ptr(),
+                (w.len() - 1) as i32,
+                &mut r1,
+                DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER,
+            );
         }
         let single_w = r1.right - r1.left;
         let mut r2 = RECT { left: 0, top: 0, right: avail_w, bottom: 0 };
         unsafe {
-            DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut r2,
-                DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK);
+            DrawTextW(
+                hdc,
+                w.as_ptr(),
+                (w.len() - 1) as i32,
+                &mut r2,
+                DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK,
+            );
         }
         let wrapped_h = r2.bottom - r2.top;
         unsafe {
@@ -4510,96 +4631,207 @@ mod tests {
         (single_w, wrapped_h)
     }
 
-    /// 量測 4 語系 × 多 DPI 的新字串尺寸，並對「固定尺寸控制項」做硬性斷言，
-    /// 任何語系/解析度跑版（換行高度超過控制項）都會讓測試失敗。
+    fn measure(dpi: u32, font_px: i32, avail_w: i32, text: &str) -> (i32, i32) {
+        measure_w(dpi, font_px, 400, avail_w, text)
+    }
+
+    /// 量測 4 語系 × 多 DPI 的全專案固定尺寸控制項與主視窗／詳情視窗邊界，
+    /// 任何語系/解析度跑版（單行超寬或換行高度超過控制項）都會讓測試失敗。
     #[test]
     fn new_strings_fit_across_dpi_and_langs() {
-        // 常見縮放：100/125/145/175/200/250/300%
+        // 常見縮放：100/125/150/175/200/250/300%
         let dpis = [96u32, 120, 144, 168, 192, 240, 288];
         let langs = [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja];
         let sc = |dpi: u32, px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
 
         for &dpi in &dpis {
+            let scale = dpi as f32 / 96.0;
             for &lang in &langs {
                 // 1) 錯誤詳情「可能原因」：固定靜態 384x72 邏輯、12px 字、換行
                 let causes_box_h = sc(dpi, 72);
                 let (_, h) = measure(dpi, 12, sc(dpi, 384), lang.possible_causes());
-                println!("[{:>3}%] {:?} possible_causes wrapped_h={} / box_h={}",
-                    dpi * 100 / 96, lang, h, causes_box_h);
-                assert!(h <= causes_box_h,
+                assert!(
+                    h <= causes_box_h,
                     "possible_causes 跑版 @{}dpi {:?}: 高 {} > 容高 {}",
-                    dpi, lang, h, causes_box_h);
+                    dpi, lang, h, causes_box_h
+                );
 
-                // 2) 無持股／尚無報價提示：單行，卡片可用寬 400 邏輯（含 ellipsis 保險）
-                let avail = sc(dpi, 400);
-                let (w1, _) = measure(dpi, 12, avail, lang.hint_no_position_summary());
-                let (w2, _) = measure(dpi, 12, avail, lang.hint_no_quote_yet());
-                println!("[{:>3}%] {:?} no_position w={}/{}  no_quote w={}/{}",
-                    dpi * 100 / 96, lang, w1, avail, w2, avail);
-                assert!(w1 <= avail, "hint_no_position_summary 跑版 @{}dpi {:?}", dpi, lang);
-                assert!(w2 <= avail, "hint_no_quote_yet 跑版 @{}dpi {:?}", dpi, lang);
+                // 2) 主視窗總收益列「無持股／尚無報價提示」：
+                //    - 標準預設 (480 -> 可用 400+) 以 12px 單行可完整容納
+                //    - 浮動預設 (320 -> 可用 284) 經 draw_text_fit 降級 10px (xs) 亦可完整容納不出現 '...'
+                let std_avail = sc(dpi, 400);
+                let (w1, _) = measure(dpi, 12, std_avail, lang.hint_no_position_summary());
+                let (w2, _) = measure(dpi, 12, std_avail, lang.hint_no_quote_yet());
+                assert!(w1 <= std_avail, "hint_no_position_summary 標準寬跑版 @{}dpi {:?}", dpi, lang);
+                assert!(w2 <= std_avail, "hint_no_quote_yet 標準寬跑版 @{}dpi {:?}", dpi, lang);
+
+                let float_avail = sc(dpi, 284);
+                let (fw1, _) = measure(dpi, 10, float_avail, lang.hint_no_position_summary());
+                let (fw2, _) = measure(dpi, 10, float_avail, lang.hint_no_quote_yet());
+                assert!(
+                    fw1 <= float_avail,
+                    "hint_no_position_summary 浮動預設 284 @10px 超寬 @{}dpi {:?}: {} > {}",
+                    dpi, lang, fw1, float_avail
+                );
+                assert!(
+                    fw2 <= float_avail,
+                    "hint_no_quote_yet 浮動預設 284 @10px 超寬 @{}dpi {:?}: {} > {}",
+                    dpi, lang, fw2, float_avail
+                );
+
+                // 3) 主視窗空清單提示（股票 & 匯率）：浮動最小寬 260（扣 pad+h_pad 後可用寬 224）折行後高度須 <= 80
+                let empty_avail = sc(dpi, 224);
+                let empty_max_h = sc(dpi, 80);
+                let (_, eh1) = measure(dpi, 13, empty_avail, lang.empty_watchlist());
+                let (_, eh2) = measure(dpi, 13, empty_avail, lang.empty_fx_watchlist());
+                assert!(eh1 <= empty_max_h, "empty_watchlist 折行溢高 @{}dpi {:?}: {} > {}", dpi, lang, eh1, empty_max_h);
+                assert!(eh2 <= empty_max_h, "empty_fx_watchlist 折行溢高 @{}dpi {:?}: {} > {}", dpi, lang, eh2, empty_max_h);
+
+                // 4) 主視窗頂部工具列膠囊按鈕（Pin=28, Float=36, Std=34, Set=32）
+                for (lbl, bw) in [
+                    (lang.btn_top_pin(), 28),
+                    (lang.mode_floating(), 36),
+                    (lang.mode_standard(), 34),
+                    (lang.btn_top_settings(), 32),
+                ] {
+                    let box_w = sc(dpi, bw - 2);
+                    let (tw, _) = measure(dpi, 12, box_w, lbl);
+                    assert!(tw <= box_w, "主視窗頂部按鈕 '{}' 超出寬 {} @{}dpi {:?}: tw={}", lbl, bw, dpi, lang, tw);
+                }
+
+                // 5) 設定視窗「關於」分頁：Check Updates (semibold 13, w=112) 與 Download/Website (regular 13, w=104)
+                let chk_upd_box = sc(dpi, 112 - 4);
+                let (cu_w, _) = measure_w(dpi, 13, 600, chk_upd_box, lang.btn_check_update());
+                assert!(
+                    cu_w <= chk_upd_box,
+                    "btn_check_update 超出 112px 按鈕 @{}dpi {:?}: {} > {}",
+                    dpi, lang, cu_w, chk_upd_box
+                );
+                for dl_lbl in [lang.btn_download_update(), lang.btn_go_website()] {
+                    let dl_box = sc(dpi, 104 - 4);
+                    let (dl_w, _) = measure(dpi, 13, dl_box, dl_lbl);
+                    assert!(dl_w <= dl_box, "關於分頁右側按鈕 '{}' 超出 104px @{}dpi {:?}", dl_lbl, dpi, lang);
+                }
+
+                // 6) 設定視窗「一般」分頁 Store 版開機自動啟動多行 Checkbox (w~384, h=42)
+                let store_chk_h = sc(dpi, 42);
+                let (_, sh) = measure(dpi, 13, sc(dpi, 384), lang.autostart_unsupported());
+                assert!(
+                    sh <= store_chk_h,
+                    "autostart_unsupported 雙行高度超出 42px @{}dpi {:?}: {} > {}",
+                    dpi, lang, sh, store_chk_h
+                );
+
+                // 7) 新增自選股對話框：線上搜尋按鈕 (w=108) 與雙行驗證狀態列 (406x34, 12px)
+                let search_btn_box = sc(dpi, 108 - 6);
+                let (sb_w, _) = measure(dpi, 13, search_btn_box, lang.btn_search());
+                assert!(
+                    sb_w <= search_btn_box,
+                    "btn_search 超出 108px 按鈕 @{}dpi {:?}: {} > {}",
+                    dpi, lang, sb_w, search_btn_box
+                );
+                let add_status_h = sc(dpi, 34);
+                for st_msg in [
+                    lang.invalid_symbol_format_msg(),
+                    lang.invalid_number_msg(),
+                    lang.symbol_not_found(),
+                ] {
+                    let (_, mh) = measure(dpi, 12, sc(dpi, 406), st_msg);
+                    assert!(
+                        mh <= add_status_h,
+                        "ID_ADD_STATUS 訊息溢高 @{}dpi {:?}: {} > {} ({})",
+                        dpi, lang, mh, add_status_h, st_msg
+                    );
+                }
+
+                // 8) 新版本更新提示彈窗：動態高度 body_h_l 須能完整容納換行實體高度（含日文 3 行）
+                let upd_body = lang.update_prompt_body("1.4.4", "1.4.5");
+                let upd_w = sc(dpi, 334);
+                let (_, upd_phys_h) = measure(dpi, 13, upd_w, &upd_body);
+                let body_h_l = ((upd_phys_h as f32 / scale).ceil() as i32).max(44);
+                assert!(
+                    upd_phys_h <= sc(dpi, body_h_l),
+                    "update_prompt_body 動態高度不足 @{}dpi {:?}: phys={} > box={}",
+                    dpi, lang, upd_phys_h, sc(dpi, body_h_l)
+                );
+
+                // 9) 新增貨幣對對話框：基準/目標標籤 (w=48) 與取消按鈕 (w=84)
+                for fx_lbl in [lang.fx_base_label(), lang.fx_quote_label()] {
+                    let (lw, _) = measure(dpi, 13, sc(dpi, 48), fx_lbl);
+                    assert!(lw <= sc(dpi, 48), "FX 標籤 '{}' 超出 48px @{}dpi {:?}", fx_lbl, dpi, lang);
+                }
+                let (cancel_w, _) = measure(dpi, 13, sc(dpi, 84 - 6), lang.btn_cancel());
+                assert!(cancel_w <= sc(dpi, 84 - 6), "FX 取消鈕超出 84px @{}dpi {:?}", dpi, lang);
+
+                // 10) 個股詳情視窗：窄視窗下無持股提示折行高度 <= 90，精簡持倉金額可放入最小欄值寬
+                let (_, nph) = measure(dpi, 11, sc(dpi, 225), lang.no_position_hint());
+                assert!(nph <= sc(dpi, 90), "detail no_position_hint 折行溢高 @{}dpi {:?}", dpi, lang);
+                let compact_sample = format!("+{}", crate::win32_util::format_compact_amount(138_250_000.0, lang));
+                let (cw, _) = measure_w(dpi, 10, 700, sc(dpi, 80), &compact_sample);
+                assert!(cw <= sc(dpi, 68), "detail 精簡大額損益 '{}' 過寬 @{}dpi {:?}: {}", compact_sample, dpi, lang, cw);
             }
         }
 
-        // 3) 鍵盤提示：狀態列右槽仅 104 邏輯寬，單行必截斷 → 刻意改放左側寬列。
-        //    左側可用寬約 (480 - 20 - 92) = 368 邏輯，驗證各語系/解析度可容納。
+        // 11) 鍵盤提示：標準預設左側可用寬約 368 邏輯，驗證各語系/解析度可容納
         for &dpi in &dpis {
             let left_avail = sc(dpi, 368);
             for &lang in &langs {
                 let (w, _) = measure(dpi, 12, left_avail, lang.hint_keyboard());
-                println!("[{:>3}%] {:?} hint_keyboard w={} / left_avail={}",
-                    dpi * 100 / 96, lang, w, left_avail);
-                assert!(w <= left_avail,
-                    "hint_keyboard 跑版 @{}dpi {:?}: {} > {}", dpi, lang, w, left_avail);
+                assert!(
+                    w <= left_avail,
+                    "hint_keyboard 跑版 @{}dpi {:?}: {} > {}",
+                    dpi, lang, w, left_avail
+                );
             }
         }
 
-        // 4) 編輯持股對話框兩行預覽（大金額折行）：固定 316x40 邏輯、13px 字，
-        //    驗證 4 語系 × 7 DPI 的兩行高度與單行寬度皆不超過預覽框。
+        // 12) 編輯持股對話框兩行預覽（含大金額與極端精簡回退）：固定 316x42 邏輯、13px 字
         for &dpi in &dpis {
             let preview_w = sc(dpi, 316);
-            let preview_h = sc(dpi, 40);
+            let preview_h = sc(dpi, 42);
             for &lang in &langs {
                 let line1 = format!("{}12,500,000", lang.label_cost_basis());
-                let line2 = format!("{}: +2,350,000 (+18.80%)", lang.label_pnl());
+                let line2 = format!(
+                    "{}: +{} (+99999.99%)",
+                    lang.label_pnl(),
+                    crate::win32_util::format_compact_amount(5_000_000_000_000.0, lang)
+                );
                 let two_line = format!("{line1}\r\n{line2}");
                 let (w1, _) = measure(dpi, 13, preview_w, &line1);
                 let (w2, _) = measure(dpi, 13, preview_w, &line2);
                 let (_, h) = measure(dpi, 13, preview_w, &two_line);
-                println!(
-                    "[{:>3}%] {:?} edit_pos_preview w1={}/{} w2={}/{} h={}/{}",
-                    dpi * 100 / 96,
-                    lang,
-                    w1,
-                    preview_w,
-                    w2,
-                    preview_w,
-                    h,
-                    preview_h
+                assert!(w1 <= preview_w, "edit_pos_preview line1 超寬 @{}dpi {:?}", dpi, lang);
+                assert!(w2 <= preview_w, "edit_pos_preview line2 超寬 @{}dpi {:?}", dpi, lang);
+                assert!(h <= preview_h, "edit_pos_preview 兩行高度超界 @{}dpi {:?}: {} > {}", dpi, lang, h, preview_h);
+            }
+        }
+
+        // 13) 全對話框 dlg_outer_size 外框與內部控制項安全邊距驗證（96–288 DPI）
+        //     (name, client_w_l, client_h_l, max_ctrl_right_l, max_ctrl_bottom_l)
+        let dlg_specs = [
+            ("EditPosition", 352, 184, 334, 166),
+            ("AddStock", 442, 346, 424, 331),
+            ("Settings(Normal)", 444, 260, 426, 244),
+            ("Settings(About)", 444, 516, 426, 500),
+            ("AddFx", 348, 224, 332, 208),
+            ("FxConverter", 348, 202, 334, 186),
+            ("ErrorDetail", 420, 316, 402, 300),
+        ];
+        for &dpi in &dpis {
+            for &(name, cw_l, ch_l, mr_l, mb_l) in &dlg_specs {
+                let (win_w, win_h) = dlg_outer_size(dpi, cw_l, ch_l);
+                let cw_px = sc(dpi, cw_l);
+                let ch_px = sc(dpi, ch_l);
+                assert!(win_w > cw_px && win_h > ch_px, "{name} 外框未含非客戶區 @{}dpi", dpi);
+                assert!(
+                    cw_px - sc(dpi, mr_l) >= sc(dpi, 12),
+                    "{name} 右側安全邊距不足 @{}dpi: client_w={} ctrl_r={}",
+                    dpi, cw_px, sc(dpi, mr_l)
                 );
                 assert!(
-                    w1 <= preview_w,
-                    "edit_pos_preview line1 寬度超界 @{}dpi {:?}: {} > {}",
-                    dpi,
-                    lang,
-                    w1,
-                    preview_w
-                );
-                assert!(
-                    w2 <= preview_w,
-                    "edit_pos_preview line2 寬度超界 @{}dpi {:?}: {} > {}",
-                    dpi,
-                    lang,
-                    w2,
-                    preview_w
-                );
-                assert!(
-                    h <= preview_h,
-                    "edit_pos_preview 兩行高度超界 @{}dpi {:?}: {} > {}",
-                    dpi,
-                    lang,
-                    h,
-                    preview_h
+                    ch_px - sc(dpi, mb_l) >= sc(dpi, 12),
+                    "{name} 底部安全邊距不足 @{}dpi: client_h={} ctrl_b={}",
+                    dpi, ch_px, sc(dpi, mb_l)
                 );
             }
         }
