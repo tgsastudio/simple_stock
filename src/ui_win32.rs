@@ -20,7 +20,8 @@ use crate::updater::{
     UpdateCheckResult, check_for_updates, is_microsoft_store_package, should_auto_check_update,
 };
 use crate::win32_util::{
-    apply_dark_title_bar, font_bold, font_regular, font_semibold, format_number, format_shares,
+    apply_dark_title_bar, draw_text_fit, font_bold, font_regular, font_semibold,
+    format_compact_amount, format_number, format_shares, measure_text_width_gdi,
     monitor_work_area, open_url_in_browser, rgb, set_prevent_sleep, to_wide, virtual_screen_bounds,
 };
 use crate::worker::{QuoteWorker, WM_APP_WORKER_EVENT, WorkerCommand, WorkerEvent, WorkerStatus};
@@ -279,6 +280,8 @@ struct FontSet {
     body: HFONT,
     small: HFONT,
     small_bold: HFONT,
+    xs: HFONT,
+    xs_bold: HFONT,
     badge: HFONT,
     dpi: u32,
 }
@@ -294,6 +297,8 @@ impl FontSet {
             body: font_regular(s(13)),
             small: font_regular(s(12)),
             small_bold: font_bold(s(12)),
+            xs: font_regular(s(10)),
+            xs_bold: font_bold(s(10)),
             badge: font_bold(s(10)),
             dpi,
         }
@@ -309,6 +314,8 @@ impl FontSet {
                 &mut self.body,
                 &mut self.small,
                 &mut self.small_bold,
+                &mut self.xs,
+                &mut self.xs_bold,
                 &mut self.badge,
             ] {
                 if !(*h).is_null() {
@@ -1055,13 +1062,27 @@ impl AppState {
                         right: sum_r.right - self.sc(8),
                         bottom: sum_r.bottom,
                     };
-                    draw_text(
+                    let avail_w = (txt_r.right - txt_r.left).max(0);
+                    let fits_normal =
+                        measure_text_width_gdi(mem_dc, &summary_txt, self.fonts.small) <= avail_w
+                            || measure_text_width_gdi(mem_dc, &summary_txt, self.fonts.xs)
+                                <= avail_w;
+                    let draw_txt = if fits_normal {
+                        summary_txt
+                    } else {
+                        format!(
+                            "{}  |  {cur_code} {sign}{} ({sign}{pct:.2}%)",
+                            lang.label_total_pnl(),
+                            format_compact_amount(p, lang)
+                        )
+                    };
+                    draw_text_fit(
                         mem_dc,
-                        &summary_txt,
+                        &draw_txt,
                         &txt_r,
-                        self.fonts.small,
                         sum_col,
-                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                        &[self.fonts.small, self.fonts.xs],
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT,
                     );
                     y += sum_h + self.sc(6);
                 } else if self
@@ -1675,23 +1696,53 @@ impl AppState {
                                 let row3_bot = card_r.bottom - self.sc(4);
                                 let is_loss_alert =
                                     self.config.loss_alert_pct > 0.0 && pct <= -self.config.loss_alert_pct;
-                                let pnl_txt = if is_loss_alert {
-                                    format!(
-                                        "⚠ {} {p_sign}{} ({p_sign}{pct:.2}%)",
-                                        lang.label_pnl(),
-                                        format_number(profit, dec)
-                                    )
-                                } else {
-                                    format!(
-                                        "{} {p_sign}{} ({p_sign}{pct:.2}%)",
-                                        lang.label_pnl(),
-                                        format_number(profit, dec)
-                                    )
+                                let format_pnl = |amt: String| {
+                                    if is_loss_alert {
+                                        format!(
+                                            "⚠ {} {p_sign}{amt} ({p_sign}{pct:.2}%)",
+                                            lang.label_pnl(),
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} {p_sign}{amt} ({p_sign}{pct:.2}%)",
+                                            lang.label_pnl(),
+                                        )
+                                    }
                                 };
+                                let full_pnl_txt = format_pnl(format_number(profit, dec));
                                 let pnl_max_left = right_left - self.sc(42);
+                                let pnl_avail_w = (right_pad - pnl_max_left).max(0);
+                                let pill_pad = if is_loss_alert { self.sc(12) } else { 0 };
+                                let pnl_text_avail = (pnl_avail_w - pill_pad).max(0);
+                                let fits_full = measure_text_width_gdi(
+                                    mem_dc,
+                                    &full_pnl_txt,
+                                    self.fonts.small_bold,
+                                ) <= pnl_text_avail
+                                    || measure_text_width_gdi(
+                                        mem_dc,
+                                        &full_pnl_txt,
+                                        self.fonts.xs_bold,
+                                    ) <= pnl_text_avail;
+                                let pnl_txt = if fits_full {
+                                    full_pnl_txt
+                                } else {
+                                    format_pnl(format_compact_amount(profit, lang))
+                                };
+                                let pnl_font = if measure_text_width_gdi(
+                                    mem_dc,
+                                    &pnl_txt,
+                                    self.fonts.small_bold,
+                                ) <= pnl_text_avail
+                                {
+                                    self.fonts.small_bold
+                                } else {
+                                    self.fonts.xs_bold
+                                };
+                                let pnl_tw = measure_text_width_gdi(mem_dc, &pnl_txt, pnl_font);
                                 let alert_pill_r = if is_loss_alert {
-                                    let tw = measure_text_width(mem_dc, &pnl_txt, self.fonts.small_bold);
-                                    let pill_left = (right_pad - tw - self.sc(12)).max(pnl_max_left);
+                                    let pill_left =
+                                        (right_pad - pnl_tw - self.sc(12)).max(pnl_max_left);
                                     Some(RECT {
                                         left: pill_left,
                                         top: row3_top + self.sc(1),
@@ -1703,7 +1754,14 @@ impl AppState {
                                 };
                                 let hold_right = alert_pill_r
                                     .map(|pr| (pr.left - self.sc(6)).max(lx))
-                                    .unwrap_or(right_left);
+                                    .unwrap_or_else(|| {
+                                        let pnl_left = right_pad - pnl_tw;
+                                        if pnl_left < right_left {
+                                            (pnl_left - self.sc(6)).max(lx)
+                                        } else {
+                                            right_left
+                                        }
+                                    });
                                 let hold_r = RECT {
                                     left: lx,
                                     top: row3_top,
@@ -1716,14 +1774,19 @@ impl AppState {
                                     format_shares(item.shares),
                                     item.avg_cost
                                 );
-                                draw_text(
+                                draw_text_fit(
                                     mem_dc,
                                     &hold_txt,
                                     &hold_r,
-                                    self.fonts.small_bold,
                                     text_muted,
-                                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                                    &[self.fonts.small_bold, self.fonts.xs_bold],
+                                    DT_SINGLELINE | DT_VCENTER | DT_LEFT,
                                 );
+                                let pnl_fonts: &[HFONT] = if pnl_font == self.fonts.small_bold {
+                                    &[self.fonts.small_bold, self.fonts.xs_bold]
+                                } else {
+                                    &[self.fonts.xs_bold]
+                                };
                                 if let Some(pill_r) = alert_pill_r {
                                     let loss_is_green = self.config.color_scheme.is_red_up(item.market);
                                     let (alert_bg, alert_bd, alert_fg) = match (dark, loss_is_green) {
@@ -1749,13 +1812,13 @@ impl AppState {
                                         ),
                                     };
                                     draw_round_box(mem_dc, &pill_r, alert_bg, alert_bd, self.sc(4));
-                                    draw_text(
+                                    draw_text_fit(
                                         mem_dc,
                                         &pnl_txt,
                                         &pill_r,
-                                        self.fonts.small_bold,
                                         alert_fg,
-                                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS,
+                                        pnl_fonts,
+                                        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                                     );
                                 } else {
                                     let pnl_r = RECT {
@@ -1764,12 +1827,12 @@ impl AppState {
                                         right: right_pad,
                                         bottom: row3_bot,
                                     };
-                                    draw_text(
+                                    draw_text_fit(
                                         mem_dc,
                                         &pnl_txt,
                                         &pnl_r,
-                                        self.fonts.small_bold,
                                         pnl_col,
+                                        pnl_fonts,
                                         DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
                                     );
                                 }
@@ -1843,13 +1906,30 @@ impl AppState {
                                 let market_val = item.shares * q.price;
                                 if cost_basis.is_finite() && market_val.is_finite() {
                                     let dec = if item.market == Market::Tw { 0 } else { 2 };
-                                    lines.push(format!(
+                                    let combined = format!(
                                         "{}{}  {}{}",
                                         lang.label_cost_basis(),
                                         format_number(cost_basis, dec),
                                         lang.label_market_value(),
                                         format_number(market_val, dec)
-                                    ));
+                                    );
+                                    let tip_inner_w = (width - pad * 2 - self.sc(28)).max(0);
+                                    if measure_text_width_gdi(mem_dc, &combined, self.fonts.small)
+                                        <= tip_inner_w
+                                    {
+                                        lines.push(combined);
+                                    } else {
+                                        lines.push(format!(
+                                            "{}{}",
+                                            lang.label_cost_basis(),
+                                            format_number(cost_basis, dec)
+                                        ));
+                                        lines.push(format!(
+                                            "{}{}",
+                                            lang.label_market_value(),
+                                            format_number(market_val, dec)
+                                        ));
+                                    }
                                 }
                             }
                             lines.push(lang.source_updated(q.source, &q.updated_at));
@@ -2049,29 +2129,6 @@ unsafe fn draw_text(hdc: HDC, text: &str, rect: &RECT, font: HFONT, color: u32, 
         let w = to_wide(text);
         DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut r, flags | DT_NOPREFIX);
         SelectObject(hdc, old_f);
-    }
-}
-
-unsafe fn measure_text_width(hdc: HDC, text: &str, font: HFONT) -> i32 {
-    const DT_CALCRECT: u32 = 0x0000_0400;
-    unsafe {
-        let old_f = SelectObject(hdc, font as _);
-        let mut r = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        let w = to_wide(text);
-        DrawTextW(
-            hdc,
-            w.as_ptr(),
-            (w.len() - 1) as i32,
-            &mut r,
-            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        SelectObject(hdc, old_f);
-        (r.right - r.left).max(0)
     }
 }
 

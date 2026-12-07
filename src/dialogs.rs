@@ -16,8 +16,9 @@ use crate::updater::{
 };
 use crate::win32_util::{
     apply_dark_title_bar, copy_to_clipboard, font_bold, font_regular, font_semibold, format_number,
-    format_shares, is_autostart_supported, is_windows_autostart_enabled, monitor_work_area,
-    open_url_in_browser, rgb, set_windows_autostart, to_wide, virtual_screen_bounds,
+    format_shares, is_autostart_supported, is_windows_autostart_enabled, measure_text_width_gdi,
+    monitor_work_area, open_url_in_browser, rgb, set_windows_autostart, to_wide,
+    virtual_screen_bounds,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -30,9 +31,9 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetStockObject, HBRUSH, HDC, HFONT, InvalidateRect, NULL_BRUSH, OPAQUE,
-    PAINTSTRUCT, PS_SOLID, Polygon, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    EndPaint, FillRect, GetDC, GetStockObject, HBRUSH, HDC, HFONT, InvalidateRect, NULL_BRUSH,
+    OPAQUE, PAINTSTRUCT, PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
@@ -431,6 +432,7 @@ struct EditPosState {
     lang: Lang,
     dark: bool,
     theme: DlgTheme,
+    font: HFONT,
     result: Option<(f64, f64)>,
     done: AtomicBool,
     /// 初始持股數量與成本字串（用於判斷是否有未儲存的變更）
@@ -524,21 +526,42 @@ fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState) {
     let basis = shares * cost;
     if shares > 0.0 && cost > 0.0 && basis.is_finite() {
         let dec = if st.item.market == Market::Tw { 0 } else { 2 };
-        let mut text = format!(
-            "{}{}",
-            st.lang.label_cost_basis(),
-            format_number(basis, dec)
-        );
-        if let Some(p) = st.current_price.filter(|p| p.is_finite()) {
+        let cost_part = format!("{}{}", st.lang.label_cost_basis(), format_number(basis, dec));
+        let text = if let Some(p) = st.current_price.filter(|p| p.is_finite()) {
             let profit = shares * p - basis;
             let pct = (profit / basis) * 100.0;
             let sign = if profit > 0.0 { "+" } else { "" };
-            text.push_str(&format!(
-                "  |  {}: {sign}{} ({sign}{pct:.2}%)",
+            let pnl_part = format!(
+                "{}: {sign}{} ({sign}{pct:.2}%)",
                 st.lang.label_pnl(),
                 format_number(profit, dec)
-            ));
-        }
+            );
+            let single_line = format!("{cost_part}  |  {pnl_part}");
+            let fits_single = unsafe {
+                let ctrl = GetDlgItem(hwnd, ID_EP_PREVIEW);
+                let mut rc: RECT = std::mem::zeroed();
+                if !ctrl.is_null() && GetClientRect(ctrl, &mut rc) != 0 {
+                    let avail_w = (rc.right - rc.left).max(0);
+                    let hdc = GetDC(ctrl);
+                    if !hdc.is_null() {
+                        let w = measure_text_width_gdi(hdc, &single_line, st.font);
+                        ReleaseDC(ctrl, hdc);
+                        w <= avail_w
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            };
+            if fits_single {
+                single_line
+            } else {
+                format!("{cost_part}\r\n{pnl_part}")
+            }
+        } else {
+            cost_part
+        };
         set_ctrl_text(hwnd, ID_EP_PREVIEW, &text);
     } else {
         set_ctrl_text(hwnd, ID_EP_PREVIEW, "");
@@ -570,7 +593,7 @@ pub fn open_edit_position_dialog(
     }
 
     let dlg_w = sc(dpi, 360);
-    let dlg_h = sc(dpi, 200);
+    let dlg_h = sc(dpi, 216);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(&format!(
         "{} - {} {}",
@@ -646,7 +669,7 @@ pub fn open_edit_position_dialog(
         font,
     );
 
-    create_ctrl(dlg, dpi, dark, "STATIC", "", SS_NOPREFIX, 18, 86, 316, 24, ID_EP_PREVIEW, font);
+    create_ctrl(dlg, dpi, dark, "STATIC", "", SS_NOPREFIX, 18, 86, 316, 40, ID_EP_PREVIEW, font);
 
     create_ctrl(
         dlg,
@@ -656,7 +679,7 @@ pub fn open_edit_position_dialog(
         lang.btn_save(),
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
         66,
-        122,
+        138,
         82,
         26,
         ID_EP_SAVE,
@@ -670,7 +693,7 @@ pub fn open_edit_position_dialog(
         lang.btn_clear_pos(),
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
         156,
-        122,
+        138,
         82,
         26,
         ID_EP_CLEAR,
@@ -684,7 +707,7 @@ pub fn open_edit_position_dialog(
         lang.btn_cancel(),
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
         246,
-        122,
+        138,
         82,
         26,
         ID_EP_CANCEL,
@@ -697,6 +720,7 @@ pub fn open_edit_position_dialog(
         lang,
         dark: cfg.dark_mode,
         theme: DlgTheme::new(cfg.dark_mode),
+        font,
         result: None,
         done: AtomicBool::new(false),
         shares_init: shares_init.clone(),
@@ -4527,6 +4551,56 @@ mod tests {
                     dpi * 100 / 96, lang, w, left_avail);
                 assert!(w <= left_avail,
                     "hint_keyboard 跑版 @{}dpi {:?}: {} > {}", dpi, lang, w, left_avail);
+            }
+        }
+
+        // 4) 編輯持股對話框兩行預覽（大金額折行）：固定 316x40 邏輯、13px 字，
+        //    驗證 4 語系 × 7 DPI 的兩行高度與單行寬度皆不超過預覽框。
+        for &dpi in &dpis {
+            let preview_w = sc(dpi, 316);
+            let preview_h = sc(dpi, 40);
+            for &lang in &langs {
+                let line1 = format!("{}12,500,000", lang.label_cost_basis());
+                let line2 = format!("{}: +2,350,000 (+18.80%)", lang.label_pnl());
+                let two_line = format!("{line1}\r\n{line2}");
+                let (w1, _) = measure(dpi, 13, preview_w, &line1);
+                let (w2, _) = measure(dpi, 13, preview_w, &line2);
+                let (_, h) = measure(dpi, 13, preview_w, &two_line);
+                println!(
+                    "[{:>3}%] {:?} edit_pos_preview w1={}/{} w2={}/{} h={}/{}",
+                    dpi * 100 / 96,
+                    lang,
+                    w1,
+                    preview_w,
+                    w2,
+                    preview_w,
+                    h,
+                    preview_h
+                );
+                assert!(
+                    w1 <= preview_w,
+                    "edit_pos_preview line1 寬度超界 @{}dpi {:?}: {} > {}",
+                    dpi,
+                    lang,
+                    w1,
+                    preview_w
+                );
+                assert!(
+                    w2 <= preview_w,
+                    "edit_pos_preview line2 寬度超界 @{}dpi {:?}: {} > {}",
+                    dpi,
+                    lang,
+                    w2,
+                    preview_w
+                );
+                assert!(
+                    h <= preview_h,
+                    "edit_pos_preview 兩行高度超界 @{}dpi {:?}: {} > {}",
+                    dpi,
+                    lang,
+                    h,
+                    preview_h
+                );
             }
         }
     }

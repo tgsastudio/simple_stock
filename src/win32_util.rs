@@ -1,12 +1,14 @@
 //! Win32 工具函式與數值格式化輔助模組
 //! 提供 UTF-16 字串轉換、GDI 色彩轉換、螢幕邊界查詢、Windows 11 深色標題列、瀏覽器開啟與千分位格式化。
 
+use crate::i18n::Lang;
 use std::ptr;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-    FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HFONT, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
+    DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DrawTextW, FF_DONTCARE, FW_BOLD,
+    FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, SelectObject, SetTextColor,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SW_SHOWNORMAL};
@@ -427,6 +429,166 @@ pub fn format_shares(shares: f64) -> String {
     }
 }
 
+fn compact_cjk_units(lang: Lang) -> (&'static str, &'static str) {
+    match lang {
+        Lang::ZhTw => ("萬", "億"),
+        Lang::ZhCn => ("万", "亿"),
+        Lang::Ja => ("万", "億"),
+        Lang::En => ("", ""),
+    }
+}
+
+/// 依語系將成交量精簡格式化（小於 10,000 顯示完整千分位整數；以上轉為 萬/億 或 K/M/B）
+pub fn format_compact_volume(vol: u64, lang: Lang) -> String {
+    if vol < 10_000 {
+        return format_number(vol as f64, 0);
+    }
+    match lang {
+        Lang::ZhTw | Lang::ZhCn | Lang::Ja => {
+            let (u_wan, u_yi) = compact_cjk_units(lang);
+            if vol >= 100_000_000 {
+                let v = vol as f64 / 100_000_000.0;
+                format!("{}{u_yi}", format_number(v, 2))
+            } else {
+                let w = vol as f64 / 10_000.0;
+                if w >= 1000.0 {
+                    format!("{}{u_wan}", format_number(w, 0))
+                } else {
+                    format!("{}{u_wan}", format_number(w, 2))
+                }
+            }
+        }
+        Lang::En => {
+            if vol >= 1_000_000_000 {
+                format!("{}B", format_number(vol as f64 / 1e9, 2))
+            } else if vol >= 1_000_000 {
+                format!("{}M", format_number(vol as f64 / 1e6, 2))
+            } else {
+                format!("{}K", format_number(vol as f64 / 1e3, 2))
+            }
+        }
+    }
+}
+
+/// 依語系將金額（損益／市值／成本）精簡格式化（小於 10,000 顯示千分位整數；以上轉為 萬/億 或 K/M/B）
+pub fn format_compact_amount(val: f64, lang: Lang) -> String {
+    if !val.is_finite() {
+        return "--".to_string();
+    }
+    let val = if val == 0.0 { 0.0 } else { val };
+    let neg = val < 0.0;
+    let abs = val.abs();
+    let sign = if neg { "-" } else { "" };
+
+    if abs < 10_000.0 {
+        return format_number(val, 0);
+    }
+    match lang {
+        Lang::ZhTw | Lang::ZhCn | Lang::Ja => {
+            let (u_wan, u_yi) = compact_cjk_units(lang);
+            if abs >= 100_000_000.0 {
+                format!("{sign}{}{u_yi}", format_number(abs / 1e8, 2))
+            } else {
+                let w = abs / 1e4;
+                if w >= 1000.0 {
+                    format!("{sign}{}{u_wan}", format_number(w, 1))
+                } else {
+                    format!("{sign}{}{u_wan}", format_number(w, 2))
+                }
+            }
+        }
+        Lang::En => {
+            if abs >= 1_000_000_000.0 {
+                format!("{sign}{}B", format_number(abs / 1e9, 2))
+            } else if abs >= 1_000_000.0 {
+                format!("{sign}{}M", format_number(abs / 1e6, 2))
+            } else {
+                let k = abs / 1e3;
+                if k >= 100.0 {
+                    format!("{sign}{}K", format_number(k, 1))
+                } else {
+                    format!("{sign}{}K", format_number(k, 2))
+                }
+            }
+        }
+    }
+}
+
+/// 以 GDI `DrawTextW(DT_CALCRECT)` 量測單行文字在指定字型下的像素寬度
+pub fn measure_text_width_gdi(dc: HDC, text: &str, font: HFONT) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let wide = to_wide(text);
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        let old_f: HGDIOBJ = SelectObject(dc, font as _);
+        DrawTextW(
+            dc,
+            wide.as_ptr(),
+            (wide.len().saturating_sub(1)) as i32,
+            &mut rc,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(dc, old_f);
+    }
+    (rc.right - rc.left).max(0)
+}
+
+fn draw_text_with_font(dc: HDC, text: &str, rc: &RECT, color: u32, font: HFONT, flags: u32) {
+    let wide = to_wide(text);
+    let mut r = *rc;
+    unsafe {
+        let old_f: HGDIOBJ = SelectObject(dc, font as _);
+        SetTextColor(dc, color);
+        DrawTextW(
+            dc,
+            wide.as_ptr(),
+            (wide.len().saturating_sub(1)) as i32,
+            &mut r,
+            flags,
+        );
+        SelectObject(dc, old_f);
+    }
+}
+
+/// 依序嘗試字型清單繪製文字，挑出第一個能完整容納於 `rc` 寬度的字型；
+/// 若皆無法容納則使用最後一個字型並加上 `DT_END_ELLIPSIS`，回傳是否發生截斷 (`true` = 已截斷)。
+pub fn draw_text_fit(
+    dc: HDC,
+    text: &str,
+    rc: &RECT,
+    color: u32,
+    fonts: &[HFONT],
+    flags: u32,
+) -> bool {
+    if fonts.is_empty() {
+        return false;
+    }
+    let avail_w = (rc.right - rc.left).max(0);
+    for &f in fonts {
+        if measure_text_width_gdi(dc, text, f) <= avail_w {
+            draw_text_with_font(dc, text, rc, color, f, flags | DT_NOPREFIX);
+            return false;
+        }
+    }
+    let fallback = *fonts.last().unwrap();
+    draw_text_with_font(
+        dc,
+        text,
+        rc,
+        color,
+        fallback,
+        flags | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +627,80 @@ mod tests {
         assert_eq!(format_number(-0.4, 0), "0");
         assert_eq!(format_number(-1234.5, 2), "-1,234.50");
         assert_eq!(format_number(1234.5, 2), "1,234.50");
+    }
+
+    #[test]
+    fn test_format_compact_volume_all_langs() {
+        // Below 10,000 -> exact integer with commas across all languages
+        for lang in [Lang::ZhTw, Lang::ZhCn, Lang::Ja, Lang::En] {
+            assert_eq!(format_compact_volume(0, lang), "0");
+            assert_eq!(format_compact_volume(9_999, lang), "9,999");
+        }
+
+        // ZhTw
+        assert_eq!(format_compact_volume(10_000, Lang::ZhTw), "1.00萬");
+        assert_eq!(format_compact_volume(123_500, Lang::ZhTw), "12.35萬");
+        assert_eq!(format_compact_volume(12_345_678, Lang::ZhTw), "1,235萬");
+        assert_eq!(format_compact_volume(629_561_600, Lang::ZhTw), "6.30億");
+        assert_eq!(format_compact_volume(1_500_000_000, Lang::ZhTw), "15.00億");
+
+        // ZhCn
+        assert_eq!(format_compact_volume(10_000, Lang::ZhCn), "1.00万");
+        assert_eq!(format_compact_volume(12_345_678, Lang::ZhCn), "1,235万");
+        assert_eq!(format_compact_volume(629_561_600, Lang::ZhCn), "6.30亿");
+        assert_eq!(format_compact_volume(1_500_000_000, Lang::ZhCn), "15.00亿");
+
+        // Ja
+        assert_eq!(format_compact_volume(10_000, Lang::Ja), "1.00万");
+        assert_eq!(format_compact_volume(12_345_678, Lang::Ja), "1,235万");
+        assert_eq!(format_compact_volume(629_561_600, Lang::Ja), "6.30億");
+        assert_eq!(format_compact_volume(1_500_000_000, Lang::Ja), "15.00億");
+
+        // En
+        assert_eq!(format_compact_volume(10_000, Lang::En), "10.00K");
+        assert_eq!(format_compact_volume(12_345_678, Lang::En), "12.35M");
+        assert_eq!(format_compact_volume(629_561_600, Lang::En), "629.56M");
+        assert_eq!(format_compact_volume(1_500_000_000, Lang::En), "1.50B");
+    }
+
+    #[test]
+    fn test_format_compact_amount_all_langs() {
+        for lang in [Lang::ZhTw, Lang::ZhCn, Lang::Ja, Lang::En] {
+            assert_eq!(format_compact_amount(f64::NAN, lang), "--");
+            assert_eq!(format_compact_amount(f64::INFINITY, lang), "--");
+            assert_eq!(format_compact_amount(f64::NEG_INFINITY, lang), "--");
+            assert_eq!(format_compact_amount(0.0, lang), "0");
+            assert_eq!(format_compact_amount(-0.0, lang), "0");
+            assert_eq!(format_compact_amount(9_999.0, lang), "9,999");
+            assert_eq!(format_compact_amount(-9_999.0, lang), "-9,999");
+        }
+
+        // ZhTw
+        assert_eq!(format_compact_amount(10_000.0, Lang::ZhTw), "1.00萬");
+        assert_eq!(format_compact_amount(-10_000.0, Lang::ZhTw), "-1.00萬");
+        assert_eq!(format_compact_amount(12_345_678.0, Lang::ZhTw), "1,234.6萬");
+        assert_eq!(format_compact_amount(-12_345_678.0, Lang::ZhTw), "-1,234.6萬");
+        assert_eq!(format_compact_amount(629_561_600.0, Lang::ZhTw), "6.30億");
+        assert_eq!(format_compact_amount(-1_500_000_000.0, Lang::ZhTw), "-15.00億");
+
+        // ZhCn
+        assert_eq!(format_compact_amount(10_000.0, Lang::ZhCn), "1.00万");
+        assert_eq!(format_compact_amount(-12_345_678.0, Lang::ZhCn), "-1,234.6万");
+        assert_eq!(format_compact_amount(629_561_600.0, Lang::ZhCn), "6.30亿");
+        assert_eq!(format_compact_amount(1_500_000_000.0, Lang::ZhCn), "15.00亿");
+
+        // Ja
+        assert_eq!(format_compact_amount(10_000.0, Lang::Ja), "1.00万");
+        assert_eq!(format_compact_amount(12_345_678.0, Lang::Ja), "1,234.6万");
+        assert_eq!(format_compact_amount(-629_561_600.0, Lang::Ja), "-6.30億");
+        assert_eq!(format_compact_amount(1_500_000_000.0, Lang::Ja), "15.00億");
+
+        // En
+        assert_eq!(format_compact_amount(10_000.0, Lang::En), "10.00K");
+        assert_eq!(format_compact_amount(-10_000.0, Lang::En), "-10.00K");
+        assert_eq!(format_compact_amount(150_000.0, Lang::En), "150.0K");
+        assert_eq!(format_compact_amount(12_345_678.0, Lang::En), "12.35M");
+        assert_eq!(format_compact_amount(-629_561_600.0, Lang::En), "-629.56M");
+        assert_eq!(format_compact_amount(1_500_000_000.0, Lang::En), "1.50B");
     }
 }

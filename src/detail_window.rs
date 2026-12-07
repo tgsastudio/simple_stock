@@ -9,7 +9,8 @@ use crate::i18n::{Lang, resolve_lang};
 use crate::market_hours::{UsPhase, current_market_status, us_eastern_offset};
 use crate::quote::{IntradayChartData, QuoteData, build_agent, fetch_intraday_chart, sanitize_symbol};
 use crate::win32_util::{
-    apply_dark_title_bar, font_bold, font_regular, font_semibold, format_number, format_shares,
+    apply_dark_title_bar, draw_text_fit, font_bold, font_regular, font_semibold,
+    format_compact_volume, format_number, format_shares, measure_text_width_gdi,
     monitor_work_area, open_url_in_browser, rgb, to_wide,
 };
 use chrono::{DateTime, FixedOffset, Utc};
@@ -23,7 +24,7 @@ use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
     DT_SINGLELINE, DT_VCENTER, Ellipse, EndPaint, FillRect, HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect,
     InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, Polyline, RestoreDC,
     RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
@@ -150,6 +151,11 @@ enum DetailHitTarget {
 struct DetailHitRect {
     rect: RECT,
     target: DetailHitTarget,
+}
+
+struct KvTooltipRect {
+    rect: RECT,
+    text: String,
 }
 
 struct DetailFonts {
@@ -335,6 +341,8 @@ struct DetailState {
     backbuf: BackBuffer,
     hits: Vec<DetailHitRect>,
     hover_target: Option<DetailHitTarget>,
+    kv_tooltips: Vec<KvTooltipRect>,
+    hover_kv_tooltip: Option<(RECT, String)>,
     plot_rect: RECT,
     hover_point_idx: Option<usize>,
     tracking_mouse: bool,
@@ -521,6 +529,15 @@ impl DetailState {
         None
     }
 
+    fn hit_test_kv_tooltip(&self, x: i32, y: i32) -> Option<(RECT, String)> {
+        for t in self.kv_tooltips.iter().rev() {
+            if x >= t.rect.left && x <= t.rect.right && y >= t.rect.top && y <= t.rect.bottom {
+                return Some((t.rect, t.text.clone()));
+            }
+        }
+        None
+    }
+
     fn map_mouse_to_point(&self, x: i32, y: i32) -> Option<usize> {
         let chart = self.chart.as_ref()?;
         let n = chart.points.len();
@@ -549,6 +566,7 @@ impl DetailState {
         };
 
         self.hits.clear();
+        self.kv_tooltips.clear();
         let dark = self.config.dark_mode;
         let lang = self.lang();
         let dpi = self.dpi();
@@ -739,8 +757,6 @@ impl DetailState {
         } else {
             down_col
         };
-        let price_rc = RECT { left: pad, top: row2_y, right: pad + sc(130), bottom: row2_y + sc(26) };
-        draw_text_rect(dc, &price_str, &price_rc, p_col, self.fonts.price, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         let sign = if chg >= 0.0 { "+" } else { "" };
         let chg_str = if cur_price.is_some() {
@@ -748,8 +764,6 @@ impl DetailState {
         } else {
             "--".to_string()
         };
-        let chg_rc = RECT { left: pad + sc(132), top: row2_y + sc(2), right: pad + sc(310), bottom: row2_y + sc(24) };
-        draw_text_rect(dc, &chg_str, &chg_rc, p_col, self.fonts.change, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         let (st_label, st_bg, st_fg) = self.market_status_badge();
         let st_w = sc(76);
@@ -760,6 +774,54 @@ impl DetailState {
             bottom: row2_y + sc(23),
         };
         draw_pill(dc, &st_rc, sc(10), st_bg, st_bg, st_label, st_fg, self.fonts.badge);
+
+        let avail_right = (st_rc.left - sc(10)).max(pad + sc(40));
+        let avail_w = (avail_right - pad).max(sc(40));
+        let gap_pc = sc(10);
+        let price_w_lg = measure_text_width_gdi(dc, &price_str, self.fonts.price);
+        let chg_w_lg = measure_text_width_gdi(dc, &chg_str, self.fonts.change);
+        let (p_font, c_font, raw_p_w) = if price_w_lg + gap_pc + chg_w_lg <= avail_w {
+            (self.fonts.price, self.fonts.change, price_w_lg)
+        } else {
+            (
+                self.fonts.title,
+                self.fonts.small_bold,
+                measure_text_width_gdi(dc, &price_str, self.fonts.title),
+            )
+        };
+        let actual_price_w = raw_p_w.min((avail_w - sc(40)).max(sc(30))).min(avail_w);
+        let price_rc = RECT {
+            left: pad,
+            top: row2_y,
+            right: pad + actual_price_w,
+            bottom: row2_y + sc(26),
+        };
+        draw_text_fit(
+            dc,
+            &price_str,
+            &price_rc,
+            p_col,
+            &[p_font, self.fonts.title, self.fonts.body_bold],
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let chg_left = (price_rc.right + gap_pc).min(avail_right);
+        let chg_rc = RECT {
+            left: chg_left,
+            top: row2_y + sc(2),
+            right: avail_right,
+            bottom: row2_y + sc(24),
+        };
+        if chg_rc.right > chg_rc.left {
+            draw_text_fit(
+                dc,
+                &chg_str,
+                &chg_rc,
+                p_col,
+                &[c_font, self.fonts.small_bold, self.fonts.badge],
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
 
         // ─── 2. 中央當日走勢折線圖 + 成交量副圖 ───
         let footer_h = sc(24);
@@ -793,9 +855,16 @@ impl DetailState {
                     sgn,
                     d_pct,
                     lang.crosshair_vol(),
-                    format_number(pt.volume as f64, 0)
+                    format_compact_volume(pt.volume, lang)
                 );
-                draw_text_rect(dc, &msg, &readout_rc, col, self.fonts.small_bold, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                draw_text_fit(
+                    dc,
+                    &msg,
+                    &readout_rc,
+                    col,
+                    &[self.fonts.small_bold, self.fonts.badge],
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
             }
         } else if let Some(err) = &self.error_text {
             let err_col = if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) };
@@ -804,8 +873,19 @@ impl DetailState {
             draw_text_rect(dc, lang.chart_loading(), &readout_rc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
 
-        // 繪圖區域計算
-        let axis_w = sc(64);
+        // 繪圖區域計算（依 Y 軸數值實際寬度動態預留）
+        let mut axis_w = sc(64);
+        if let Some(c) = &self.chart
+            && !c.points.is_empty()
+        {
+            let (min_p, max_p, _) = chart_price_bounds(c, prev_close.unwrap_or(c.prev_close));
+            let w_max = measure_text_width_gdi(dc, &format_number(max_p, dec), self.fonts.small_bold);
+            let w_min = measure_text_width_gdi(dc, &format_number(min_p, dec), self.fonts.small_bold);
+            let w_vol = measure_text_width_gdi(dc, lang.chart_volume(), self.fonts.small);
+            let max_lbl_w = w_max.max(w_min).max(w_vol);
+            let max_axis_cap = ((chart_rc.right - chart_rc.left) / 3).max(sc(64));
+            axis_w = (max_lbl_w + sc(12)).clamp(sc(52), max_axis_cap);
+        }
         let plot_l = chart_rc.left + sc(12);
         let plot_r = (chart_rc.right - axis_w - sc(8)).max(plot_l + sc(100));
         let plot_t = chart_rc.top + sc(32);
@@ -874,6 +954,46 @@ impl DetailState {
         let foot_r_rc = RECT { left: w - pad - sc(120), top: foot_top, right: w - pad - sc(2), bottom: foot_bot };
         draw_text_rect(dc, lang.esc_to_close(), &foot_r_rc, text_dim, self.fonts.small, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
+        // ─── 5. 滑鼠懸停完整數值 Tooltip（繪於所有卡片與圖表之上） ───
+        if let Some((ref anchor, ref tip_text)) = self.hover_kv_tooltip {
+            let tip_pad_x = sc(10);
+            let raw_tip_w = measure_text_width_gdi(dc, tip_text, self.fonts.small) + tip_pad_x * 2;
+            let max_tip_w = (w - pad * 2).max(sc(60));
+            let box_w = raw_tip_w.min(max_tip_w).max(sc(40));
+            let box_h = sc(24);
+            let anchor_cx = (anchor.left + anchor.right) / 2;
+            let box_x = (anchor_cx - box_w / 2).clamp(pad, (w - pad - box_w).max(pad));
+            let gap_tip = sc(4);
+            let box_y = if anchor.top - gap_tip - box_h >= pad {
+                anchor.top - gap_tip - box_h
+            } else {
+                (anchor.bottom + gap_tip).min((h - pad - box_h).max(pad))
+            };
+            let tip_rc = RECT {
+                left: box_x,
+                top: box_y,
+                right: box_x + box_w,
+                bottom: box_y + box_h,
+            };
+            let tip_bg = if dark { rgb(30, 37, 50) } else { rgb(252, 253, 255) };
+            let tip_bd = if dark { rgb(71, 85, 105) } else { rgb(148, 163, 184) };
+            draw_round_card(dc, &tip_rc, sc(6), tip_bg, tip_bd);
+            let tip_text_rc = RECT {
+                left: tip_rc.left + tip_pad_x,
+                top: tip_rc.top,
+                right: tip_rc.right - tip_pad_x,
+                bottom: tip_rc.bottom,
+            };
+            draw_text_rect(
+                dc,
+                tip_text,
+                &tip_text_rc,
+                text_primary,
+                self.fonts.small,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
         // 輸出雙緩衝至視窗
         if !self.backbuf.dc.is_null() {
             unsafe {
@@ -918,30 +1038,14 @@ impl DetailState {
         let line_h = (line_b - plot_t).max(1);
         let plot_w = (plot_r - plot_l).max(1);
 
-        let has_prev_close = prev_close.is_finite() && prev_close > 0.0;
-        let mut min_p = f64::INFINITY;
-        let mut max_p = f64::NEG_INFINITY;
-        if has_prev_close {
-            min_p = prev_close;
-            max_p = prev_close;
-        }
-        let mut max_vol: u64 = 1;
-        for pt in &chart.points {
-            if pt.price.is_finite() {
-                if pt.price < min_p { min_p = pt.price; }
-                if pt.price > max_p { max_p = pt.price; }
-            }
-            if pt.volume > max_vol { max_vol = pt.volume; }
-        }
-        if !min_p.is_finite() || !max_p.is_finite() {
-            min_p = 0.0;
-            max_p = 1.0;
-        }
-        let ref_price = if has_prev_close { prev_close } else { (min_p + max_p) * 0.5 };
-        let span = (max_p - min_p).max(ref_price * 0.005).max(0.01);
-        let pad_p = span * 0.12;
-        min_p -= pad_p;
-        max_p += pad_p;
+        let (min_p, max_p, has_prev_close) = chart_price_bounds(chart, prev_close);
+        let max_vol = chart
+            .points
+            .iter()
+            .map(|pt| pt.volume)
+            .max()
+            .unwrap_or(1)
+            .max(1);
         let range = (max_p - min_p).max(0.0001);
 
         let price_to_y = |p: f64| -> i32 {
@@ -964,7 +1068,14 @@ impl DetailState {
                     right: plot_r + axis_w,
                     bottom: gy + sc(8),
                 };
-                draw_text_rect(dc, &format_number(val, dec), &ax_rc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                draw_text_fit(
+                    dc,
+                    &format_number(val, dec),
+                    &ax_rc,
+                    text_muted,
+                    &[self.fonts.small, self.fonts.badge],
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
             }
 
             // K/折線與成交量分隔線
@@ -1191,7 +1302,7 @@ impl DetailState {
     }
 
     fn paint_market_card(
-        &self,
+        &mut self,
         dc: HDC,
         card: &RECT,
         cur_price: Option<f64>,
@@ -1224,14 +1335,8 @@ impl DetailState {
         };
         draw_text_rect(dc, card_title, &title_rc, text_primary, self.fonts.card_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         if !is_open {
-            let mut calc_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            let mut wtitle = to_wide(card_title);
-            unsafe {
-                let old_f = SelectObject(dc, self.fonts.card_title as _);
-                DrawTextW(dc, wtitle.as_mut_ptr(), -1, &mut calc_rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-                SelectObject(dc, old_f);
-            }
-            let tag_x = title_rc.left + (calc_rc.right - calc_rc.left) + sc(8);
+            let title_w = measure_text_width_gdi(dc, card_title, self.fonts.card_title);
+            let tag_x = title_rc.left + title_w + sc(8);
             if tag_x < title_rc.right {
                 let tag_rc = RECT {
                     left: tag_x,
@@ -1296,34 +1401,56 @@ impl DetailState {
         };
         let _ = cur_price;
 
+        let vol_disp = vol_v.map_or("--".to_string(), |v| format_compact_volume(v, lang));
+        let vol_tip = vol_v
+            .filter(|&v| v >= 10_000)
+            .map(|v| format_kv_tooltip(lang.volume(), &format_number(v as f64, 0)));
+
         let rows = [
             (
-                lang.lbl_open_price(),
-                open_v.map_or("--".to_string(), |v| format_number(v, dec)),
-                open_col,
-                lang.lbl_prev_close_price(),
-                prev_close.map_or("--".to_string(), |v| format_number(v, dec)),
-                text_primary,
+                KvCell::new(
+                    lang.lbl_open_price(),
+                    open_v.map_or("--".to_string(), |v| format_number(v, dec)),
+                    open_col,
+                ),
+                KvCell::new(
+                    lang.lbl_prev_close_price(),
+                    prev_close.map_or("--".to_string(), |v| format_number(v, dec)),
+                    text_primary,
+                ),
             ),
             (
-                lang.lbl_high_price(),
-                high_v.map_or("--".to_string(), |v| format_number(v, dec)),
-                hi_col,
-                lang.lbl_low_price(),
-                low_v.map_or("--".to_string(), |v| format_number(v, dec)),
-                lo_col,
+                KvCell::new(
+                    lang.lbl_high_price(),
+                    high_v.map_or("--".to_string(), |v| format_number(v, dec)),
+                    hi_col,
+                ),
+                KvCell::new(
+                    lang.lbl_low_price(),
+                    low_v.map_or("--".to_string(), |v| format_number(v, dec)),
+                    lo_col,
+                ),
             ),
             (
-                lang.volume(),
-                vol_v.map_or("--".to_string(), |v| format_number(v as f64, 0)),
-                text_primary,
-                lang.lbl_amplitude(),
-                amp_str,
-                text_primary,
+                KvCell {
+                    label: lang.volume(),
+                    value: vol_disp,
+                    color: text_primary,
+                    tooltip: vol_tip,
+                },
+                KvCell::new(lang.lbl_amplitude(), amp_str, text_primary),
             ),
         ];
 
-        draw_kv_rows(dc, card, div_y + sc(10), &rows, &self.fonts, text_muted);
+        draw_kv_rows(
+            dc,
+            card,
+            div_y + sc(10),
+            &rows,
+            &self.fonts,
+            text_muted,
+            &mut self.kv_tooltips,
+        );
     }
 
     fn paint_position_card(
@@ -1419,62 +1546,187 @@ impl DetailState {
 
         let rows = [
             (
-                lang.lbl_shares(),
-                format_shares(self.item.shares),
-                text_primary,
-                lang.lbl_avg_cost(),
-                format_number(self.item.avg_cost, dec),
-                text_primary,
+                KvCell::new(lang.lbl_shares(), format_shares(self.item.shares), text_primary),
+                KvCell::new(lang.lbl_avg_cost(), format_number(self.item.avg_cost, dec), text_primary),
             ),
             (
-                lang.lbl_total_cost(),
-                format_number(cost_basis, dec),
-                text_primary,
-                lang.lbl_market_value(),
-                mkt_val_str,
-                text_primary,
+                KvCell::new(lang.lbl_total_cost(), format_number(cost_basis, dec), text_primary),
+                KvCell::new(lang.lbl_market_value(), mkt_val_str, text_primary),
             ),
             (
-                lang.lbl_unrealized_pnl(),
-                pnl_str,
-                pnl_col,
-                lang.lbl_return_pct(),
-                pct_str,
-                pnl_col,
+                KvCell::new(lang.lbl_unrealized_pnl(), pnl_str, pnl_col),
+                KvCell::new(lang.lbl_return_pct(), pct_str, pnl_col),
             ),
         ];
 
-        draw_kv_rows(dc, card, div_y + sc(10), &rows, &self.fonts, text_muted);
+        draw_kv_rows(
+            dc,
+            card,
+            div_y + sc(10),
+            &rows,
+            &self.fonts,
+            text_muted,
+            &mut self.kv_tooltips,
+        );
     }
+}
+
+struct KvCell<'a> {
+    label: &'a str,
+    value: String,
+    color: u32,
+    tooltip: Option<String>,
+}
+
+impl<'a> KvCell<'a> {
+    fn new(label: &'a str, value: String, color: u32) -> Self {
+        Self {
+            label,
+            value,
+            color,
+            tooltip: None,
+        }
+    }
+}
+
+fn format_kv_tooltip(label: &str, full_val: &str) -> String {
+    let trimmed = label.trim_end();
+    if trimmed.ends_with(':') || trimmed.ends_with('：') {
+        format!("{label}{full_val}")
+    } else {
+        format!("{trimmed}: {full_val}")
+    }
+}
+
+fn chart_price_bounds(chart: &IntradayChartData, prev_close: f64) -> (f64, f64, bool) {
+    let has_prev_close = prev_close.is_finite() && prev_close > 0.0;
+    let mut min_p = f64::INFINITY;
+    let mut max_p = f64::NEG_INFINITY;
+    if has_prev_close {
+        min_p = prev_close;
+        max_p = prev_close;
+    }
+    for pt in &chart.points {
+        if pt.price.is_finite() {
+            if pt.price < min_p {
+                min_p = pt.price;
+            }
+            if pt.price > max_p {
+                max_p = pt.price;
+            }
+        }
+    }
+    if !min_p.is_finite() || !max_p.is_finite() {
+        min_p = 0.0;
+        max_p = 1.0;
+    }
+    let ref_price = if has_prev_close {
+        prev_close
+    } else {
+        (min_p + max_p) * 0.5
+    };
+    let span = (max_p - min_p).max(ref_price * 0.005).max(0.01);
+    let pad_p = span * 0.12;
+    (min_p - pad_p, max_p + pad_p, has_prev_close)
 }
 
 fn draw_kv_rows(
     dc: HDC,
     card: &RECT,
     start_y: i32,
-    rows: &[(&str, String, u32, &str, String, u32); 3],
+    rows: &[(KvCell<'_>, KvCell<'_>); 3],
     fonts: &DetailFonts,
     label_col: u32,
+    tooltips: &mut Vec<KvTooltipRect>,
 ) {
     let sc = |px: i32| ((px as f32) * (fonts.dpi as f32) / 96.0).round() as i32;
-    let inner_w = card.right - card.left - sc(28);
-    let col_w = inner_w / 2;
+    let x_start = card.left + sc(14);
+    let x_end = card.right - sc(14);
+    let col_gap = sc(8);
+    let avail_total = (x_end - x_start - col_gap).max(sc(80));
+    let half = avail_total / 2;
+    let min_col = sc(60).min(avail_total / 3).max(sc(30));
+    let lbl_gap = sc(6);
     let row_h = ((card.bottom - sc(8) - start_y) / 3).max(sc(22));
-    for (i, (l1, v1, c1, l2, v2, c2)) in rows.iter().enumerate() {
+    let val_fonts = [fonts.body_bold, fonts.small_bold, fonts.badge];
+
+    for (i, (c1, c2)) in rows.iter().enumerate() {
         let ry = start_y + (i as i32) * row_h;
-        let x1 = card.left + sc(14);
-        let x2 = x1 + col_w + sc(4);
-        let lbl_w = sc(72);
 
-        let r_l1 = RECT { left: x1, top: ry, right: x1 + lbl_w, bottom: ry + row_h };
-        let r_v1 = RECT { left: x1 + lbl_w, top: ry, right: x1 + col_w - sc(6), bottom: ry + row_h };
-        draw_text_rect(dc, l1, &r_l1, label_col, fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        draw_text_rect(dc, v1, &r_v1, *c1, fonts.body_bold, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let l1_w = measure_text_width_gdi(dc, c1.label, fonts.small) + lbl_gap;
+        let l2_w = measure_text_width_gdi(dc, c2.label, fonts.small) + lbl_gap;
+        let v1_w = measure_text_width_gdi(dc, &c1.value, fonts.body_bold);
+        let v2_w = measure_text_width_gdi(dc, &c2.value, fonts.body_bold);
 
-        let r_l2 = RECT { left: x2, top: ry, right: x2 + lbl_w, bottom: ry + row_h };
-        let r_v2 = RECT { left: x2 + lbl_w, top: ry, right: card.right - sc(12), bottom: ry + row_h };
-        draw_text_rect(dc, l2, &r_l2, label_col, fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        draw_text_rect(dc, v2, &r_v2, *c2, fonts.body_bold, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let left_needed = l1_w + v1_w;
+        let right_needed = l2_w + v2_w;
+
+        let raw_col1_w = if left_needed > half && right_needed < half {
+            let spare_right = half - right_needed;
+            (half + (left_needed - half).min(spare_right))
+                .min(avail_total - right_needed.max(min_col))
+        } else if right_needed > half && left_needed < half {
+            let spare_left = half - left_needed;
+            (half - (right_needed - half).min(spare_left)).max(left_needed.max(min_col))
+        } else {
+            half
+        };
+        let col1_w = raw_col1_w.clamp(min_col, (avail_total - min_col).max(min_col));
+        let col2_w = avail_total - col1_w;
+
+        let x2 = x_start + col1_w + col_gap;
+        for (cell_x, cell_w, raw_lbl_w, cell) in [
+            (x_start, col1_w, l1_w, c1),
+            (x2, col2_w, l2_w, c2),
+        ] {
+            let actual_lbl_w = raw_lbl_w.min((cell_w - sc(24)).max(sc(20)));
+            let r_lbl = RECT {
+                left: cell_x,
+                top: ry,
+                right: cell_x + actual_lbl_w,
+                bottom: ry + row_h,
+            };
+            let r_val = RECT {
+                left: cell_x + actual_lbl_w,
+                top: ry,
+                right: cell_x + cell_w,
+                bottom: ry + row_h,
+            };
+            draw_text_rect(
+                dc,
+                cell.label,
+                &r_lbl,
+                label_col,
+                fonts.small,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let truncated = draw_text_fit(
+                dc,
+                &cell.value,
+                &r_val,
+                cell.color,
+                &val_fonts,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            let tip_opt = cell.tooltip.clone().or_else(|| {
+                if truncated {
+                    Some(format_kv_tooltip(cell.label, &cell.value))
+                } else {
+                    None
+                }
+            });
+            if let Some(tip) = tip_opt {
+                tooltips.push(KvTooltipRect {
+                    rect: RECT {
+                        left: cell_x,
+                        top: ry,
+                        right: cell_x + cell_w,
+                        bottom: ry + row_h,
+                    },
+                    text: tip,
+                });
+            }
+        }
     }
 }
 
@@ -1708,6 +1960,11 @@ unsafe extern "system" fn detail_wndproc(
                 } else {
                     None
                 };
+                let new_kv = if new_ctrl.is_none() {
+                    st.hit_test_kv_tooltip(x, y)
+                } else {
+                    None
+                };
                 let ctrl_changed =
                     core::mem::discriminant(&new_ctrl) != core::mem::discriminant(&st.hover_target)
                         || match (new_ctrl, st.hover_target) {
@@ -1717,9 +1974,21 @@ unsafe extern "system" fn detail_wndproc(
                             ) => a != b,
                             _ => false,
                         };
-                if ctrl_changed || new_pt != st.hover_point_idx {
+                let kv_changed = match (&new_kv, &st.hover_kv_tooltip) {
+                    (None, None) => false,
+                    (Some((r1, s1)), Some((r2, s2))) => {
+                        r1.left != r2.left
+                            || r1.top != r2.top
+                            || r1.right != r2.right
+                            || r1.bottom != r2.bottom
+                            || s1 != s2
+                    }
+                    _ => true,
+                };
+                if ctrl_changed || new_pt != st.hover_point_idx || kv_changed {
                     st.hover_target = new_ctrl;
                     st.hover_point_idx = new_pt;
+                    st.hover_kv_tooltip = new_kv;
                     st.repaint();
                 }
             }
@@ -1728,9 +1997,13 @@ unsafe extern "system" fn detail_wndproc(
         WM_MOUSELEAVE => {
             let mut st = state_rc.borrow_mut();
             st.tracking_mouse = false;
-            if st.hover_target.is_some() || st.hover_point_idx.is_some() {
+            if st.hover_target.is_some()
+                || st.hover_point_idx.is_some()
+                || st.hover_kv_tooltip.is_some()
+            {
                 st.hover_target = None;
                 st.hover_point_idx = None;
+                st.hover_kv_tooltip = None;
                 st.repaint();
             }
             0
@@ -2009,6 +2282,8 @@ pub fn open_stock_detail_window(
             backbuf: BackBuffer::empty(),
             hits: Vec::new(),
             hover_target: None,
+            kv_tooltips: Vec::new(),
+            hover_kv_tooltip: None,
             plot_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             hover_point_idx: None,
             tracking_mouse: false,
