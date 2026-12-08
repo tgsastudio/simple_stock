@@ -132,9 +132,10 @@ cargo test new_strings_fit_across_dpi_and_langs -- --nocapture
 2. **本機建置與安裝檔驗證**：
    - 執行 `cargo build --release --offline`
    - 執行 `& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" /Q "installer\simple_stock.iss"` 確認 `dist\StockTW-Setup-x64-vX.Y.Z.exe` 編譯成功
-   - **安裝包保留規則（必做）**：每次於 `dist\` 產出安裝包後，自動刪除較舊的安裝包，僅保留最新的 **4 個版本**（`StockTW-Setup-x64-v*.exe` 留最新 4 份，`.msix` 若有產出亦依版本僅留最新 4 版）：
+   - **安裝包保留規則（必做）**：每次於 `dist\` 產出或下載安裝包後，自動刪除較舊的檔案，`.exe` 與 `.msix` **各自僅保留最新的 4 個檔案**（`StockTW-Setup-x64-v*.exe` 留最新 4 檔，`StockTW-*.msix` 留最新 4 檔）：
      ```powershell
      Get-ChildItem "dist\StockTW-Setup-x64-v*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 4 | Remove-Item -Force
+     Get-ChildItem "dist\StockTW-*.msix" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 4 | Remove-Item -Force
      ```
    - 視需要補跑一次 E2E 驗證並同步 `.exe` 至本機安裝路徑
 3. **Commit、Tag 與推送觸發 CI**：
