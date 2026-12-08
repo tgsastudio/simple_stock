@@ -96,6 +96,16 @@ fn parse_f64_opt(v: Option<&Value>) -> Option<f64> {
     val.filter(|v| v.is_finite())
 }
 
+fn parse_cnyes_lots_to_shares(v: Option<&Value>) -> Option<u64> {
+    let lots = parse_f64_opt(v).filter(|&n| n >= 0.0)?;
+    let shares = (lots * 1000.0).round();
+    if shares.is_finite() && shares >= 0.0 && shares <= u64::MAX as f64 {
+        Some(shares as u64)
+    } else {
+        None
+    }
+}
+
 fn parse_first_book_price(v: Option<&Value>) -> Option<f64> {
     let s = v?.as_str()?;
     for part in s.split('_') {
@@ -339,7 +349,8 @@ fn fetch_cnyes_tw_batch(
             let open = parse_f64_opt(entry.get("19")).filter(|&v| v > 0.0);
             let high = parse_f64_opt(entry.get("12")).filter(|&v| v > 0.0);
             let low = parse_f64_opt(entry.get("13")).filter(|&v| v > 0.0);
-            let volume = entry.get("800001").and_then(|v| v.as_u64());
+            let volume = parse_cnyes_lots_to_shares(entry.get("800001"))
+                .or_else(|| parse_cnyes_lots_to_shares(entry.get("200013")));
 
             let change = price - prev_close;
             let change_percent = if prev_close > 0.0 {
@@ -559,7 +570,164 @@ fn parse_intraday_points(body: &Value, reg_period: Option<TradingPeriod>, includ
     all_points
 }
 
-/// Fetch intraday 1-minute chart data for a TW or US stock via Yahoo Finance v8 chart API.
+/// Fetch real-time 1-minute intraday chart data for a TW stock from Cnyes.
+fn fetch_cnyes_intraday_chart(
+    agent: &ureq::Agent,
+    code: &str,
+    item: &StockItem,
+) -> Result<IntradayChartData, String> {
+    let ts = Utc::now().timestamp_millis();
+    let url = format!(
+        "https://ws.api.cnyes.com/ws/api/v1/charting/history?symbol=TWS:{code}:STOCK&resolution=1&quote=1&_={ts}"
+    );
+    let resp = agent
+        .get(&url)
+        .set("Cache-Control", "no-cache")
+        .call()
+        .map_err(|e| format!("Cnyes ({code}) 連線失敗: {e}"))?;
+    let body: Value = resp
+        .into_json()
+        .map_err(|e| format!("Cnyes ({code}) JSON 解析失敗: {e}"))?;
+    parse_cnyes_intraday_from_body(item, &body)
+}
+
+fn parse_cnyes_intraday_from_body(
+    item: &StockItem,
+    body: &Value,
+) -> Result<IntradayChartData, String> {
+    let data = body
+        .get("data")
+        .ok_or_else(|| "Cnyes 缺少 data 欄位".to_string())?;
+    if data.get("s").and_then(|v| v.as_str()) != Some("ok") {
+        return Err("Cnyes 回傳狀態非 ok".to_string());
+    }
+    let quote = data
+        .get("quote")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "Cnyes 缺少即時報價物件".to_string())?;
+
+    let price = parse_f64_opt(quote.get("6"))
+        .filter(|&v| v > 0.0)
+        .ok_or_else(|| "Cnyes 無有效現價".to_string())?;
+    let prev_close = parse_f64_opt(quote.get("21"))
+        .filter(|&v| v > 0.0)
+        .unwrap_or(price);
+    let change = price - prev_close;
+    let change_percent = if prev_close > 0.0 {
+        (change / prev_close) * 100.0
+    } else {
+        0.0
+    };
+
+    let display_name = if !item.name.is_empty() && item.name != item.symbol {
+        item.name.clone()
+    } else {
+        quote
+            .get("200009")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&item.symbol)
+            .to_string()
+    };
+
+    let high = parse_f64_opt(quote.get("12")).filter(|&v| v > 0.0);
+    let low = parse_f64_opt(quote.get("13")).filter(|&v| v > 0.0);
+    let volume = parse_cnyes_lots_to_shares(quote.get("800001"))
+        .or_else(|| parse_cnyes_lots_to_shares(quote.get("200013")));
+
+    let trading_period = data
+        .get("session")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|pair| pair.as_array())
+        .and_then(|pair| {
+            let start = pair.first()?.as_i64()?;
+            let raw_end = pair.get(1)?.as_i64()?;
+            if start <= 0 || raw_end <= start {
+                return None;
+            }
+            // Cnyes 結束時間含 5 分鐘盤後定價緩衝（13:35），對齊台股正常收盤 13:30（4.5 小時）
+            let reg_end = raw_end.min(start + 4 * 3600 + 30 * 60);
+            Some(TradingPeriod {
+                pre_start: start,
+                pre_end: start,
+                reg_start: start,
+                reg_end,
+                post_start: reg_end,
+                post_end: reg_end,
+            })
+        });
+
+    let timestamps = data
+        .get("t")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Cnyes 無分時時間戳資料".to_string())?;
+    let closes = data
+        .get("c")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Cnyes 無分時收盤價資料".to_string())?;
+    let opens = data.get("o").and_then(|v| v.as_array());
+    let volumes = data.get("v").and_then(|v| v.as_array());
+
+    let n = timestamps.len().min(closes.len());
+    let mut points = Vec::with_capacity(n);
+    let mut earliest_open: Option<(i64, f64)> = None;
+    for i in 0..n {
+        let ts = match timestamps[i].as_i64() {
+            Some(t) if t > 0 => t,
+            _ => continue,
+        };
+        let p = match parse_f64_opt(closes.get(i)).filter(|&v| v > 0.0) {
+            Some(v) => v,
+            None => continue,
+        };
+        let vol = volumes
+            .and_then(|vs| parse_cnyes_lots_to_shares(vs.get(i)))
+            .unwrap_or(0);
+        if let Some(o_val) = opens.and_then(|os| parse_f64_opt(os.get(i))).filter(|&v| v > 0.0)
+            && earliest_open.is_none_or(|(min_ts, _)| ts < min_ts)
+        {
+            earliest_open = Some((ts, o_val));
+        }
+        points.push(IntradayPoint {
+            ts,
+            price: p,
+            volume: vol,
+        });
+    }
+
+    if points.is_empty() {
+        return Err("Cnyes 無當日分時資料".to_string());
+    }
+
+    // Cnyes 回傳順序為由新到舊，統一按時間戳由舊到新排序
+    points.sort_by_key(|p| p.ts);
+
+    let open = earliest_open
+        .map(|(_, o)| o)
+        .or_else(|| points.first().map(|p| p.price));
+
+    Ok(IntradayChartData {
+        symbol: item.symbol.to_uppercase(),
+        display_name,
+        market: item.market,
+        price,
+        prev_close,
+        change,
+        change_percent,
+        open,
+        high,
+        low,
+        volume,
+        trading_period,
+        points,
+        updated_at: now_hms(),
+        source: "Cnyes",
+    })
+}
+
+/// Fetch intraday 1-minute chart data for a TW or US stock.
+/// TW stocks prefer Cnyes real-time 1m intraday API (zero 20-min delay) and fall back to Yahoo Finance.
 pub fn fetch_intraday_chart(
     agent: &ureq::Agent,
     item: &StockItem,
@@ -568,6 +736,11 @@ pub fn fetch_intraday_chart(
     let code = sanitize_symbol(&item.symbol);
     if code.is_empty() {
         return Err("無效的股票代碼".to_string());
+    }
+    if item.market == Market::Tw
+        && let Ok(cnyes_chart) = fetch_cnyes_intraday_chart(agent, &code, item)
+    {
+        return Ok(cnyes_chart);
     }
     let (quote, _body) = match item.market {
         Market::Tw => {
@@ -1125,6 +1298,58 @@ mod tests {
             }]}
         });
         assert!(parse_yahoo_quote_from_body("NVDA", &item, false, &body_bad_price).is_err());
+    }
+
+    #[test]
+    fn test_parse_cnyes_intraday_descending_units_and_session_clamp() {
+        let item = StockItem {
+            symbol: "00406A".into(),
+            name: "00406A".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        let body = serde_json::json!({
+            "data": {
+                "s": "ok",
+                "t": [1796691720, 1796691660, 1796691600],
+                "o": [6.49, 6.45, 6.37],
+                "c": [6.50, 6.48, 6.42],
+                "v": [10.0, 25.0, 50.0],
+                "session": [[1796691600, 1796708100]],
+                "quote": {
+                    "6": 6.50,
+                    "12": 6.54,
+                    "13": 6.31,
+                    "21": 6.47,
+                    "800001": 200.0,
+                    "200009": "主動中信台灣收益"
+                }
+            }
+        });
+        let chart = parse_cnyes_intraday_from_body(&item, &body).expect("Cnyes parse failed");
+        assert_eq!(chart.source, "Cnyes");
+        assert_eq!(chart.display_name, "主動中信台灣收益");
+        assert!((chart.price - 6.50).abs() < 1e-9);
+        assert!((chart.prev_close - 6.47).abs() < 1e-9);
+        assert_eq!(chart.open, Some(6.37));
+        assert_eq!(chart.high, Some(6.54));
+        assert_eq!(chart.low, Some(6.31));
+        assert_eq!(chart.volume, Some(200_000));
+        assert_eq!(chart.points.len(), 3);
+        assert_eq!(chart.points[0].ts, 1796691600);
+        assert_eq!(chart.points[0].volume, 50_000);
+        assert_eq!(chart.points[2].ts, 1796691720);
+        assert_eq!(chart.points[2].volume, 10_000);
+        let tp = chart.trading_period.expect("session missing");
+        assert_eq!(tp.reg_start, 1796691600);
+        assert_eq!(tp.reg_end, 1796691600 + 4 * 3600 + 30 * 60);
+
+        // Empty points must return Err so caller falls back to Yahoo
+        let empty_body = serde_json::json!({
+            "data": { "s": "ok", "t": [], "c": [], "quote": { "6": 6.50, "21": 6.47 } }
+        });
+        assert!(parse_cnyes_intraday_from_body(&item, &empty_body).is_err());
     }
 
     #[test]
