@@ -1092,34 +1092,9 @@ impl DetailState {
             };
             draw_text_rect(dc, lang.chart_volume(), &vol_lbl_rc, text_dim, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-            // 昨收虛線（僅在昨收有效且 > 0 時繪製）
-            let mut ppen = ptr::null_mut();
-            if has_prev_close {
-                let prev_y = price_to_y(prev_close);
-                ppen = CreatePen(PS_DOT, 1, amber_col);
-                SelectObject(dc, ppen as _);
-                MoveToEx(dc, plot_l, prev_y, ptr::null_mut());
-                LineTo(dc, plot_r, prev_y);
-
-                let prev_lbl = format!("{} {}", lang.chart_prev_close(), format_number(prev_close, dec));
-                let prev_lbl_y = if prev_y - sc(18) >= plot_t { prev_y - sc(18) } else { prev_y + sc(2) };
-                let prev_w = (measure_text_width_gdi(dc, &prev_lbl, self.fonts.small) + sc(8))
-                    .min((plot_r - plot_l - sc(8)).max(sc(40)));
-                let prev_rc = RECT {
-                    left: plot_l + sc(4),
-                    top: prev_lbl_y,
-                    right: plot_l + sc(4) + prev_w,
-                    bottom: prev_lbl_y + sc(16),
-                };
-                draw_text_rect(dc, &prev_lbl, &prev_rc, amber_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            }
-
             SelectObject(dc, old_pen);
             DeleteObject(gpen as _);
             DeleteObject(dpen as _);
-            if !ppen.is_null() {
-                DeleteObject(ppen as _);
-            }
         }
 
         // 建立折線點座標與填色多邊形
@@ -1189,6 +1164,28 @@ impl DetailState {
                 DeleteObject(pen as _);
             }
             RestoreDC(dc, saved_below);
+
+            // 昨收虛線與標籤繪製於走勢填色與折線之上，避免被上層圖層遮擋
+            if has_prev_close {
+                let ppen = CreatePen(PS_DOT, 1, amber_col);
+                let opn = SelectObject(dc, ppen as _);
+                MoveToEx(dc, plot_l, prev_y, ptr::null_mut());
+                LineTo(dc, plot_r, prev_y);
+                SelectObject(dc, opn);
+                DeleteObject(ppen as _);
+
+                let prev_lbl = format!("{} {}", lang.chart_prev_close(), format_number(prev_close, dec));
+                let prev_lbl_y = if prev_y - sc(18) >= plot_t { prev_y - sc(18) } else { prev_y + sc(2) };
+                let prev_w = (measure_text_width_gdi(dc, &prev_lbl, self.fonts.small) + sc(8))
+                    .min((plot_r - plot_l - sc(8)).max(sc(40)));
+                let prev_rc = RECT {
+                    left: plot_l + sc(4),
+                    top: prev_lbl_y,
+                    right: plot_l + sc(4) + prev_w,
+                    bottom: prev_lbl_y + sc(16),
+                };
+                draw_text_rect(dc, &prev_lbl, &prev_rc, amber_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
 
             // 成交量柱狀圖
             let vol_h = (vol_b - vol_t).max(4);
