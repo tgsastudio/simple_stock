@@ -445,7 +445,8 @@ fn parse_yahoo_quote_from_body(
     };
 
     let prev_close = parse_f64_opt(meta.get("chartPreviousClose"))
-        .or_else(|| parse_f64_opt(meta.get("previousClose")))
+        .filter(|&v| v > 0.0)
+        .or_else(|| parse_f64_opt(meta.get("previousClose")).filter(|&v| v > 0.0))
         .unwrap_or(price);
     let change = price - prev_close;
     let change_percent = if prev_close > 0.0 {
@@ -805,8 +806,10 @@ fn latest_extended_price(body: &Value, reg_time: i64) -> Option<f64> {
         .as_array()?;
     let n = timestamps.len().min(closes.len());
     for i in (0..n).rev() {
+        let Some(ts) = timestamps[i].as_i64().filter(|&t| t > 0) else {
+            continue;
+        };
         if let Some(p) = closes[i].as_f64().filter(|&v| v.is_finite() && v > 0.0) {
-            let ts = timestamps[i].as_i64().unwrap_or(0);
             if ts > reg_time {
                 return Some(p);
             }
@@ -1321,6 +1324,23 @@ mod tests {
         let q_reg = parse_yahoo_quote_from_body("VOO", &item, false, &body).unwrap();
         assert!((q_reg.price - 665.88).abs() < 1e-9);
         assert!((q_reg.prev_close - 662.89).abs() < 1e-9);
+
+        // 末筆時間戳為 null 或 <= 0 時應略過而非提前中斷，且 chartPreviousClose=0 應退回 previousClose
+        let body_edge = serde_json::json!({
+            "chart": { "result": [{
+                "meta": {
+                    "regularMarketPrice": 665.88,
+                    "regularMarketTime": 1796763600,
+                    "chartPreviousClose": 0.0,
+                    "previousClose": 662.89
+                },
+                "timestamp": [1796763600, 1796777745, null, 0],
+                "indicators": { "quote": [{ "close": [665.88, 663.83, 660.00, 659.00] }] }
+            }]}
+        });
+        let q_edge = parse_yahoo_quote_from_body("VOO", &item, true, &body_edge).unwrap();
+        assert!((q_edge.price - 663.83).abs() < 1e-9);
+        assert!((q_edge.prev_close - 662.89).abs() < 1e-9);
     }
 
     #[test]

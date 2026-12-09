@@ -1181,15 +1181,34 @@ impl DetailState {
 
                 let prev_lbl = format!("{} {}", lang.chart_prev_close(), format_number(prev_close, dec));
                 let prev_lbl_y = if prev_y - sc(18) >= plot_t { prev_y - sc(18) } else { prev_y + sc(2) };
-                let prev_w = (measure_text_width_gdi(dc, &prev_lbl, self.fonts.small) + sc(8))
-                    .min((plot_r - plot_l - sc(8)).max(sc(40)));
-                let prev_rc = RECT {
+                let pad_x = sc(3);
+                let text_w = measure_text_width_gdi(dc, &prev_lbl, self.fonts.small);
+                let bg_w = (text_w + pad_x * 2).min((plot_r - plot_l - sc(8)).max(sc(40)));
+                let bg_rc = RECT {
                     left: plot_l + sc(4),
                     top: prev_lbl_y,
-                    right: plot_l + sc(4) + prev_w,
+                    right: plot_l + sc(4) + bg_w,
                     bottom: prev_lbl_y + sc(16),
                 };
-                draw_text_rect(dc, &prev_lbl, &prev_rc, amber_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                let prev_bg = if dark { rgb(16, 20, 27) } else { rgb(255, 255, 255) };
+                let bg_br = CreateSolidBrush(prev_bg);
+                let bg_pen = CreatePen(PS_SOLID, 1, prev_bg);
+                let obr = SelectObject(dc, bg_br as _);
+                let opn = SelectObject(dc, bg_pen as _);
+                let r = sc(3) * 2;
+                RoundRect(dc, bg_rc.left, bg_rc.top, bg_rc.right, bg_rc.bottom, r, r);
+                SelectObject(dc, obr);
+                SelectObject(dc, opn);
+                DeleteObject(bg_br as _);
+                DeleteObject(bg_pen as _);
+
+                let text_rc = RECT {
+                    left: bg_rc.left + pad_x,
+                    top: bg_rc.top,
+                    right: (bg_rc.right - pad_x).max(bg_rc.left + pad_x),
+                    bottom: bg_rc.bottom,
+                };
+                draw_text_rect(dc, &prev_lbl, &text_rc, amber_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
 
             // 成交量柱狀圖
