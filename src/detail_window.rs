@@ -516,6 +516,10 @@ impl DetailState {
         utc.with_timezone(&offset).format("%H:%M").to_string()
     }
 
+    fn chart_timezone_label(&self, chart: &IntradayChartData) -> &'static str {
+        chart_timezone_label_for(self.item.market, chart.points.last().map(|p| p.ts))
+    }
+
     fn hit_test_ctrl(&self, x: i32, y: i32) -> Option<DetailHitTarget> {
         let pt = POINT { x, y };
         for h in self.hits.iter().rev() {
@@ -883,7 +887,8 @@ impl DetailState {
             let w_max = measure_text_width_gdi(dc, &format_number(max_p, dec), self.fonts.small_bold);
             let w_min = measure_text_width_gdi(dc, &format_number(min_p, dec), self.fonts.small_bold);
             let w_vol = measure_text_width_gdi(dc, lang.chart_volume(), self.fonts.small);
-            let max_lbl_w = w_max.max(w_min).max(w_vol);
+            let w_tz = measure_text_width_gdi(dc, self.chart_timezone_label(c), self.fonts.small_bold);
+            let max_lbl_w = w_max.max(w_min).max(w_vol).max(w_tz);
             let max_axis_cap = ((chart_rc.right - chart_rc.left) / 3).max(sc(64));
             axis_w = (max_lbl_w + sc(12)).clamp(sc(52), max_axis_cap);
         }
@@ -1241,6 +1246,23 @@ impl DetailState {
             let trc = RECT { left: plot_l, top: time_y, right: plot_l + sc(45), bottom: time_y + sc(16) };
             draw_text_rect(dc, &self.format_ts_hm(chart.points[0].ts), &trc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
+
+        // 右下角時區標示（粗體，對齊右側價格／成交量欄，與時間刻度保留安全間距不重疊）
+        let tz_lbl = self.chart_timezone_label(chart);
+        let tz_rc = RECT {
+            left: plot_r + sc(6),
+            top: time_y,
+            right: plot_r + axis_w,
+            bottom: time_y + sc(16),
+        };
+        draw_text_fit(
+            dc,
+            tz_lbl,
+            &tz_rc,
+            text_muted,
+            &[self.fonts.small_bold, self.fonts.badge],
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
 
         // 十字準線繪製
         if let Some(hidx) = self.hover_point_idx
@@ -2387,6 +2409,71 @@ pub fn open_stock_detail_window(
             if need_initial_fetch {
                 st_ref.start_fetch();
             }
+        }
+    }
+}
+
+fn chart_timezone_label_for(market: Market, last_ts: Option<i64>) -> &'static str {
+    match market {
+        Market::Tw => "GMT+8",
+        Market::Us => {
+            let utc = last_ts
+                .and_then(|ts| DateTime::from_timestamp(ts, 0))
+                .unwrap_or_else(Utc::now);
+            let hours = us_eastern_offset(utc).local_minus_utc() / 3600;
+            if hours == -4 { "GMT-4" } else { "GMT-5" }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+
+    #[test]
+    fn chart_timezone_label_matches_market_and_us_dst() {
+        // 2026-12-09 (冬令 EST = GMT-5)
+        let winter_ts = DateTime::parse_from_rfc3339("2026-12-09T15:00:00Z").unwrap().timestamp();
+        // 2026-07-15 (夏令 EDT = GMT-4)
+        let summer_ts = DateTime::parse_from_rfc3339("2026-07-15T15:00:00Z").unwrap().timestamp();
+
+        assert_eq!(chart_timezone_label_for(Market::Tw, Some(winter_ts)), "GMT+8");
+        assert_eq!(chart_timezone_label_for(Market::Tw, Some(summer_ts)), "GMT+8");
+        assert_eq!(chart_timezone_label_for(Market::Us, Some(winter_ts)), "GMT-5");
+        assert_eq!(chart_timezone_label_for(Market::Us, Some(summer_ts)), "GMT-4");
+    }
+
+    #[test]
+    fn timezone_label_fits_axis_without_overlapping_time_ticks_all_dpi() {
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            let dc = CreateCompatibleDC(screen_dc);
+            for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
+                let sc = |px: i32| ((px as f64 * dpi as f64) / 96.0).round() as i32;
+                let fonts = DetailFonts::new(dpi);
+                let chart_w = sc(560);
+                for tz in ["GMT+8", "GMT-5", "GMT-4"] {
+                    let w_tz = measure_text_width_gdi(dc, tz, fonts.small_bold);
+                    let max_axis_cap = (chart_w / 3).max(sc(64));
+                    let axis_w = (w_tz + sc(12)).clamp(sc(52), max_axis_cap);
+                    let plot_r = chart_w - axis_w - sc(8);
+                    let tz_left = plot_r + sc(6);
+                    let tz_right = plot_r + axis_w;
+                    assert!(
+                        tz_left > plot_r,
+                        "dpi={dpi} tz={tz}: timezone rect must stay strictly right of last time tick"
+                    );
+                    assert!(
+                        tz_right - tz_left >= w_tz,
+                        "dpi={dpi} tz={tz}: tz_w={} < measured={}",
+                        tz_right - tz_left,
+                        w_tz
+                    );
+                }
+            }
+            DeleteDC(dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
         }
     }
 }

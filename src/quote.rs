@@ -436,33 +436,22 @@ fn parse_yahoo_quote_from_body(
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
 
-    let fullday_price = if include_extended {
-        parse_f64_opt(meta.get("fulldayPrice")).filter(|&v| v > 0.0)
-    } else {
-        None
-    };
-
-    let price = if let Some(fdp) = fullday_price {
-        fdp
-    } else if include_extended {
+    // 延長時段僅採用盤前／盤中／盤後 1m 走勢最後價，不採用 Yahoo 24h 夜盤 fulldayPrice，
+    // 確保主報價、漲跌幅與分時走勢圖（04:00–20:00 ET）口徑一致。
+    let price = if include_extended {
         latest_extended_price(body, reg_time).unwrap_or(reg_price)
     } else {
         reg_price
     };
 
-    let (prev_close, change, change_percent) = if let (Some(_), Some(chg), Some(pct)) = (
-        fullday_price,
-        parse_f64_opt(meta.get("fulldayChange")),
-        parse_f64_opt(meta.get("fulldayChangePercent")),
-    ) {
-        (price - chg, chg, pct)
+    let prev_close = parse_f64_opt(meta.get("chartPreviousClose"))
+        .or_else(|| parse_f64_opt(meta.get("previousClose")))
+        .unwrap_or(price);
+    let change = price - prev_close;
+    let change_percent = if prev_close > 0.0 {
+        (change / prev_close) * 100.0
     } else {
-        let pc = parse_f64_opt(meta.get("chartPreviousClose"))
-            .or_else(|| parse_f64_opt(meta.get("previousClose")))
-            .unwrap_or(price);
-        let chg = price - pc;
-        let pct = if pc > 0.0 { (chg / pc) * 100.0 } else { 0.0 };
-        (pc, chg, pct)
+        0.0
     };
 
     let display_name = if !item.name.is_empty() && item.name != item.symbol {
@@ -1298,6 +1287,40 @@ mod tests {
             }]}
         });
         assert!(parse_yahoo_quote_from_body("NVDA", &item, false, &body_bad_price).is_err());
+    }
+
+    #[test]
+    fn test_yahoo_extended_ignores_overnight_fullday_price() {
+        let item = StockItem {
+            symbol: "VOO".into(),
+            name: "Vanguard S&P 500 ETF".into(),
+            market: Market::Us,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        let body = serde_json::json!({
+            "chart": { "result": [{
+                "meta": {
+                    "regularMarketPrice": 665.88,
+                    "regularMarketTime": 1796763600,
+                    "chartPreviousClose": 662.89,
+                    "fulldayPrice": 662.30,
+                    "fulldayChange": -0.59,
+                    "fulldayChangePercent": -0.089
+                },
+                "timestamp": [1796763600, 1796777745],
+                "indicators": { "quote": [{ "close": [665.88, 663.83] }] }
+            }]}
+        });
+
+        let q_ext = parse_yahoo_quote_from_body("VOO", &item, true, &body).unwrap();
+        assert!((q_ext.price - 663.83).abs() < 1e-9);
+        assert!((q_ext.prev_close - 662.89).abs() < 1e-9);
+        assert!(q_ext.change > 0.0);
+
+        let q_reg = parse_yahoo_quote_from_body("VOO", &item, false, &body).unwrap();
+        assert!((q_reg.price - 665.88).abs() < 1e-9);
+        assert!((q_reg.prev_close - 662.89).abs() < 1e-9);
     }
 
     #[test]
