@@ -374,7 +374,10 @@ pub fn copy_to_clipboard(text: &str) -> bool {
         }
         ptr::copy_nonoverlapping(wide.as_ptr(), locked, wide.len());
         GlobalUnlock(hglobal);
-        let ok = SetClipboardData(CF_UNICODETEXT, hglobal) != ptr::null_mut();
+        let ok = !SetClipboardData(CF_UNICODETEXT, hglobal).is_null();
+        if !ok {
+            GlobalFree(hglobal);
+        }
         CloseClipboard();
         ok
     }

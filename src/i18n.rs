@@ -93,14 +93,6 @@ impl Lang {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn filter_all(self) -> &'static str {
-        match self {
-            Lang::ZhTw | Lang::ZhCn => "全部",
-            Lang::En => "All",
-            Lang::Ja => "全て",
-        }
-    }
     pub fn filter_tw(self) -> &'static str {
         match self {
             Lang::ZhTw | Lang::ZhCn => "台股",
@@ -315,7 +307,7 @@ impl Lang {
         l10n!(self, "深色主題", "深色主题", "Dark Theme", "ダークテーマ")
     }
     pub fn label_loss_alert(self) -> &'static str {
-        l10n!(self, "虧損警示門檻", "亏损警示阈值", "Loss Alert (%)", "損失警告閾値")
+        l10n!(self, "虧損警示門檻", "亏损警示阈值", "Loss Alert", "損失警告閾値")
     }
     pub fn loss_alert_hint(self) -> &'static str {
         l10n!(self, "%  (0 = 關閉)", "%  (0 = 关闭)", "%  (0 = Off)", "%  (0 = オフ)")
@@ -777,6 +769,10 @@ impl Lang {
         l10n!(self, "尚無即時匯率資料，請稍候或按刷新", "暂无实时汇率数据，请稍候或按刷新", "Live rate unavailable yet", "為替レート未取得です")
     }
 
+    pub fn fx_invalid_amount(self) -> &'static str {
+        l10n!(self, "無效金額（請輸入 0 或正數）", "无效金额（请输入 0 或正数）", "Invalid amount (0 or positive number)", "無効な金額です（0以上の数値）")
+    }
+
     pub fn ctx_fx_open_web(self) -> &'static str {
         l10n!(self, "開啟網頁走勢", "打开网页走势", "Open Web Chart", "Webチャートを開く")
     }
@@ -1130,7 +1126,7 @@ impl QuoteError {
     pub fn summary(&self, lang: Lang) -> String {
         let pfx = self.prefix();
         let tgt = self.target.as_deref().unwrap_or("--");
-        match self.kind {
+        let out = match self.kind {
             QuoteErrorKind::TwConnectionFailed => l10n!(
                 lang,
                 "台股報價連線失敗，請檢查網路連線".to_string(),
@@ -1209,6 +1205,17 @@ impl QuoteError {
                 "Failed to parse search results".to_string(),
                 "検索結果の解析に失敗しました".to_string()
             ),
+        };
+        if lang == Lang::En && pfx.is_empty() {
+            let mut chars = out.chars();
+            match chars.next() {
+                Some(first) if first.is_ascii_lowercase() => {
+                    format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                }
+                _ => out,
+            }
+        } else {
+            out
         }
     }
 

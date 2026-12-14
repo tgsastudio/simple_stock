@@ -21,7 +21,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::{Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -56,6 +56,8 @@ const WM_APP_DETAIL_SYNC: u32 = WM_APP + 43;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
 const VK_ESCAPE: usize = 0x1B;
+const VK_E: usize = 0x45;
+const VK_F5: usize = 0x74;
 const TIMER_REFRESH_ID: usize = 1;
 const ICON_SMALL: WPARAM = 0;
 const ICON_BIG: WPARAM = 1;
@@ -369,7 +371,8 @@ struct DetailState {
     loading: bool,
     last_error: Option<QuoteError>,
     refresh_choice: RefreshChoice,
-    fetch_rx: Option<Receiver<Result<IntradayChartData, QuoteError>>>,
+    fetch_rx: Option<Receiver<(u64, Result<IntradayChartData, QuoteError>)>>,
+    fetch_gen: u64,
     alive: std::sync::Arc<AtomicBool>,
     last_market_open: bool,
     fonts: DetailFonts,
@@ -498,9 +501,18 @@ impl DetailState {
     }
 
     fn start_fetch(&mut self) {
-        if self.loading && self.fetch_rx.is_some() {
-            return;
+        self.start_fetch_with_force(false);
+    }
+
+    fn start_fetch_with_force(&mut self, force: bool) {
+        if !force {
+            let _ = self.poll_fetch_rx();
+            if self.loading && self.fetch_rx.is_some() {
+                return;
+            }
         }
+        self.fetch_gen = self.fetch_gen.wrapping_add(1);
+        let req_gen = self.fetch_gen;
         self.loading = true;
         self.last_error = None;
         let (tx, rx) = mpsc::channel();
@@ -515,13 +527,61 @@ impl DetailState {
         thread::spawn(move || {
             let res = fetch_intraday_chart(&agent, &item, include_ext);
             if alive.load(Ordering::Acquire) {
-                let _ = tx.send(res);
+                let _ = tx.send((req_gen, res));
                 unsafe {
                     PostMessageW(hwnd_num as HWND, WM_APP_DETAIL_DATA, 0, 0);
                 }
             }
         });
         self.repaint();
+    }
+
+    /// 輪詢並處理背景抓取通道中已送達或已中斷的結果；回傳 `(should_repaint, title_needs_sync)`。
+    fn poll_fetch_rx(&mut self) -> (bool, bool) {
+        let mut should_repaint = false;
+        let mut title_needs_sync = false;
+        let mut clear_rx = false;
+
+        if let Some(rx) = &self.fetch_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok((req_gen, res)) => {
+                        if req_gen != self.fetch_gen {
+                            continue;
+                        }
+                        self.loading = false;
+                        clear_rx = true;
+                        should_repaint = true;
+                        match res {
+                            Ok(data) => {
+                                self.chart = Some(data);
+                                self.last_error = None;
+                                self.last_market_open = self.is_market_open_for_timer();
+                                title_needs_sync = true;
+                            }
+                            Err(e) => {
+                                self.last_error = Some(e);
+                            }
+                        }
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        if self.loading {
+                            should_repaint = true;
+                        }
+                        self.loading = false;
+                        clear_rx = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if clear_rx {
+            self.fetch_rx = None;
+        }
+        (should_repaint, title_needs_sync)
     }
 
     fn reset_timer(&self) {
@@ -601,6 +661,7 @@ impl DetailState {
             axis.end_ts,
             self.sc(12),
         )
+        .filter(|&idx| chart.points.get(idx).is_some_and(|pt| pt.price.is_finite()))
     }
 
     fn paint(&mut self, hdc: HDC, w: i32, h: i32) {
@@ -795,18 +856,20 @@ impl DetailState {
             (None, None, 0.0, 0.0)
         };
         let dec = self.price_decimals();
-        let price_str = cur_price.map_or("--".to_string(), |p| format_number(p, dec));
-        let p_col = if cur_price.is_none() {
+        let valid_cur = cur_price.filter(|p| p.is_finite());
+        let price_str = valid_cur.map_or("--".to_string(), |p| format_number(p, dec));
+        let p_col = if valid_cur.is_none() {
             text_muted
-        } else if chg >= 0.0 {
+        } else if !chg.is_finite() || chg >= 0.0 {
             up_col
         } else {
             down_col
         };
 
-        let sign = if chg >= 0.0 { "+" } else { "" };
-        let chg_str = if cur_price.is_some() {
-            format!("{sign}{} ({sign}{:.2}%)", format_number(chg, dec), pct)
+        let chg_str = if valid_cur.is_some() && chg.is_finite() {
+            let sign = if chg >= 0.0 { "+" } else { "" };
+            let pct_str = format_pct_value(pct, chg >= 0.0);
+            format!("{sign}{} ({pct_str})", format_number(chg, dec))
         } else {
             "--".to_string()
         };
@@ -884,34 +947,45 @@ impl DetailState {
             right: chart_rc.right - sc(12),
             bottom: chart_rc.top + sc(26),
         };
-        if let (Some(c), Some(idx)) = (&self.chart, self.hover_point_idx) {
-            if let Some(pt) = c.points.get(idx) {
+        if let (Some(c), Some(idx)) = (&self.chart, self.hover_point_idx)
+            && let Some(pt) = c.points.get(idx)
+            && pt.price.is_finite()
+        {
+            let has_pc = c.prev_close.is_finite() && c.prev_close > 0.0;
+            let valid_open = c.open.filter(|o| o.is_finite() && *o > 0.0);
+            let (chg_disp, pct_disp, col) = if has_pc {
                 let d_chg = pt.price - c.prev_close;
-                let d_pct = if c.prev_close > 0.0 { (d_chg / c.prev_close) * 100.0 } else { 0.0 };
+                let d_pct = (d_chg / c.prev_close) * 100.0;
                 let sgn = if d_chg >= 0.0 { "+" } else { "" };
                 let col = if d_chg >= 0.0 { up_col } else { down_col };
-                let msg = format!(
-                    "{}   {} {}   {} {}{} ({}{:.2}%)   {} {}",
-                    self.format_ts_hm(pt.ts),
-                    lang.crosshair_price(),
-                    format_number(pt.price, dec),
-                    lang.crosshair_change(),
-                    sgn,
-                    format_number(d_chg, dec),
-                    sgn,
-                    d_pct,
-                    lang.crosshair_vol(),
-                    format_compact_volume(pt.volume, lang)
-                );
-                draw_text_fit(
-                    dc,
-                    &msg,
-                    &readout_rc,
+                (
+                    format!("{sgn}{}", format_number(d_chg, dec)),
+                    format_pct_value(d_pct, d_chg >= 0.0),
                     col,
-                    &[self.fonts.small_bold, self.fonts.badge],
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                );
-            }
+                )
+            } else {
+                let col = valid_open.map_or(up_col, |op| if pt.price >= op { up_col } else { down_col });
+                ("--".to_string(), "--".to_string(), col)
+            };
+            let msg = format!(
+                "{}   {} {}   {} {} ({})   {} {}",
+                self.format_ts_hm(pt.ts),
+                lang.crosshair_price(),
+                format_number(pt.price, dec),
+                lang.crosshair_change(),
+                chg_disp,
+                pct_disp,
+                lang.crosshair_vol(),
+                format_compact_volume(pt.volume, lang)
+            );
+            draw_text_fit(
+                dc,
+                &msg,
+                &readout_rc,
+                col,
+                &[self.fonts.small_bold, self.fonts.badge],
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
         } else if let Some(err) = &self.last_error {
             let err_col = if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) };
             let summary = err.summary(lang);
@@ -969,6 +1043,10 @@ impl DetailState {
             }
         } else if self.loading {
             draw_text_rect(dc, lang.chart_loading(), &self.plot_rect, text_muted, self.fonts.body, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else if let Some(err) = &self.last_error {
+            let err_col = if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) };
+            let summary = err.summary(lang);
+            draw_wrapped_centered_text(dc, &summary, &self.plot_rect, err_col, self.fonts.body);
         }
 
         // ─── 3. 底部雙欄詳情卡片 ───
@@ -1088,9 +1166,24 @@ impl DetailState {
         let axis = resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
 
         let (min_p, max_p, has_prev_close) = chart_price_bounds(chart, prev_close);
+        let ref_close = if has_prev_close {
+            Some(prev_close)
+        } else {
+            chart
+                .open
+                .filter(|o| o.is_finite() && *o > 0.0)
+                .or_else(|| {
+                    self.initial_quote
+                        .as_ref()
+                        .and_then(|q| q.open)
+                        .filter(|o| o.is_finite() && *o > 0.0)
+                })
+        };
+        let is_price_up = |p: f64| -> bool { ref_close.map_or(true, |r| p >= r) };
         let max_vol = chart
             .points
             .iter()
+            .filter(|pt| pt.price.is_finite())
             .map(|pt| pt.volume)
             .max()
             .unwrap_or(1)
@@ -1197,13 +1290,19 @@ impl DetailState {
             DeleteObject(dpen as _);
         }
 
-        // 建立折線點座標與填色多邊形（依完整開市時間軸映射，盤中自然向右增長）
-        let n = chart.points.len();
-        let mut pts: Vec<POINT> = Vec::with_capacity(n);
-        for p in &chart.points {
-            let x = ts_to_plot_x(p.ts, axis.start_ts, axis.end_ts, plot_l, plot_w);
-            pts.push(POINT { x, y: price_to_y(p.price) });
-        }
+        // 建立折線點座標與填色多邊形（依完整開市時間軸映射，盤中自然向右增長，先過濾非有限數點位）
+        let valid_pts: Vec<(usize, POINT, &crate::quote::IntradayPoint)> = chart
+            .points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.price.is_finite())
+            .map(|(orig_idx, p)| {
+                let x = ts_to_plot_x(p.ts, axis.start_ts, axis.end_ts, plot_l, plot_w);
+                (orig_idx, POINT { x, y: price_to_y(p.price) }, p)
+            })
+            .collect();
+        let n = valid_pts.len();
+        let pts: Vec<POINT> = valid_pts.iter().map(|(_, pt, _)| *pt).collect();
 
         let prev_y = if has_prev_close { price_to_y(prev_close) } else { line_b };
         let mut poly_pts: Vec<POINT> = Vec::with_capacity(n + 2);
@@ -1304,9 +1403,9 @@ impl DetailState {
 
             // 盤中即時最新端點圓點（含淡光暈，強化向右推進感；開盤單點時也確保可見）
             if (self.is_market_open_for_timer() || n == 1)
-                && let (Some(lp), Some(lpt)) = (pts.last(), chart.points.last())
+                && let Some((_, lp, lpt)) = valid_pts.last()
             {
-                let is_up = lpt.price >= prev_close;
+                let is_up = is_price_up(lpt.price);
                 let dot_col = if is_up { up_col } else { down_col };
                 let halo_col = blend_rgb(dot_col, pal.card_bg, 0.28);
                 let r_halo = sc(6);
@@ -1335,12 +1434,12 @@ impl DetailState {
             let bar_w = ((plot_w as f32 / expected_bars) * 0.72).round().max(1.0) as i32;
             let up_br = CreateSolidBrush(up_col);
             let down_br = CreateSolidBrush(down_col);
-            for (i, p) in chart.points.iter().enumerate() {
+            for (_, pt, p) in &valid_pts {
                 if p.volume == 0 {
                     continue;
                 }
                 let vh = ((p.volume as f64 / max_vol as f64) * vol_h as f64).round().max(1.0) as i32;
-                let cx = pts[i].x;
+                let cx = pt.x;
                 let left = (cx - bar_w / 2).max(plot_l);
                 let right = (cx + (bar_w - bar_w / 2).max(1)).min(plot_r).max(left + 1);
                 let rc = RECT {
@@ -1349,7 +1448,7 @@ impl DetailState {
                     right,
                     bottom: vol_b,
                 };
-                FillRect(dc, &rc, if p.price >= prev_close { up_br } else { down_br });
+                FillRect(dc, &rc, if is_price_up(p.price) { up_br } else { down_br });
             }
             DeleteObject(up_br as _);
             DeleteObject(down_br as _);
@@ -1419,8 +1518,8 @@ impl DetailState {
 
         // 十字準線繪製
         if let Some(hidx) = self.hover_point_idx
-            && let (Some(hp), Some(pt)) = (pts.get(hidx), chart.points.get(hidx)) {
-                let is_up = pt.price >= prev_close;
+            && let Some((_, hp, pt)) = valid_pts.iter().find(|(orig_idx, _, _)| *orig_idx == hidx) {
+                let is_up = is_price_up(pt.price);
                 let dot_col = if is_up { up_col } else { down_col };
                 let cross_col = if dark { rgb(148, 163, 184) } else { rgb(100, 116, 139) };
                 unsafe {
@@ -1555,23 +1654,24 @@ impl DetailState {
             (None, None, None, None)
         };
 
-        let amp_str = match (high_v, low_v, prev_close) {
-            (Some(hi), Some(lo), Some(pc)) if pc > 0.0 => {
-                format!("{:.2}%", ((hi - lo) / pc) * 100.0)
+        let valid_pc = prev_close.filter(|pc| pc.is_finite() && *pc > 0.0);
+        let amp_str = match (high_v, low_v, valid_pc) {
+            (Some(hi), Some(lo), Some(pc)) if hi.is_finite() && lo.is_finite() => {
+                format_pct_value(((hi - lo) / pc) * 100.0, false)
             }
             _ => "--".to_string(),
         };
-        let open_col = match (open_v, prev_close) {
+        let open_col = match (open_v.filter(|v| v.is_finite()), valid_pc) {
             (Some(o), Some(pc)) if o > pc => up_col,
             (Some(o), Some(pc)) if o < pc => down_col,
             _ => text_primary,
         };
-        let hi_col = match (high_v, prev_close) {
+        let hi_col = match (high_v.filter(|v| v.is_finite()), valid_pc) {
             (Some(hi), Some(pc)) if hi > pc => up_col,
             (Some(hi), Some(pc)) if hi < pc => down_col,
             _ => text_primary,
         };
-        let lo_col = match (low_v, prev_close) {
+        let lo_col = match (low_v.filter(|v| v.is_finite()), valid_pc) {
             (Some(lo), Some(pc)) if lo > pc => up_col,
             (Some(lo), Some(pc)) if lo < pc => down_col,
             _ => text_primary,
@@ -1759,7 +1859,7 @@ impl DetailState {
                         mkt_c,
                         format!("{sgn}{}", format_number(pnl, dec)),
                         pnl_c,
-                        format!("{sgn}{pct:.2}%"),
+                        format_pct_value(pct, pnl >= 0.0),
                         col,
                     )
                 }
@@ -1837,6 +1937,55 @@ fn format_kv_tooltip(label: &str, full_val: &str) -> String {
     }
 }
 
+fn format_pct_value(val: f64, show_plus: bool) -> String {
+    if !val.is_finite() {
+        return "--".to_string();
+    }
+    let norm = if val.abs() < 0.005 { 0.0 } else { val };
+    if show_plus && norm >= 0.0 {
+        format!("+{norm:.2}%")
+    } else {
+        format!("{norm:.2}%")
+    }
+}
+
+fn draw_wrapped_centered_text(dc: HDC, text: &str, rc: &RECT, color: u32, font: HFONT) {
+    let wide = to_wide(text);
+    let mut calc_rc = RECT {
+        left: 0,
+        top: 0,
+        right: (rc.right - rc.left).max(1),
+        bottom: 0,
+    };
+    let th = unsafe {
+        let old_f = SelectObject(dc, font as _);
+        DrawTextW(
+            dc,
+            wide.as_ptr(),
+            (wide.len().saturating_sub(1)) as i32,
+            &mut calc_rc,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        SelectObject(dc, old_f);
+        (calc_rc.bottom - calc_rc.top).max(0)
+    };
+    let top = (rc.top + (rc.bottom - rc.top - th) / 2).max(rc.top);
+    let draw_rc = RECT {
+        left: rc.left,
+        top,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    draw_text_rect(
+        dc,
+        text,
+        &draw_rc,
+        color,
+        font,
+        DT_WORDBREAK | DT_CENTER | DT_VCENTER,
+    );
+}
+
 fn chart_price_bounds(chart: &IntradayChartData, prev_close: f64) -> (f64, f64, bool) {
     let has_prev_close = prev_close.is_finite() && prev_close > 0.0;
     let mut min_p = f64::INFINITY;
@@ -1866,7 +2015,12 @@ fn chart_price_bounds(chart: &IntradayChartData, prev_close: f64) -> (f64, f64, 
     };
     let span = (max_p - min_p).max(ref_price * 0.005).max(0.01);
     let pad_p = span * 0.12;
-    (min_p - pad_p, max_p + pad_p, has_prev_close)
+    let lo = if min_p >= 0.0 {
+        (min_p - pad_p).max(0.0)
+    } else {
+        min_p - pad_p
+    };
+    (lo, max_p + pad_p, has_prev_close)
 }
 
 fn draw_kv_rows(
@@ -2052,6 +2206,33 @@ fn close_detail_window(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>) {
     }
 }
 
+fn trigger_edit_position(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>) {
+    let (item, cur_p, config, alive) = {
+        let st = state_rc.borrow();
+        let cur_p = st
+            .chart
+            .as_ref()
+            .map(|c| c.price)
+            .or_else(|| st.initial_quote.as_ref().map(|q| q.price));
+        (st.item.clone(), cur_p, st.config.clone(), st.alive.clone())
+    };
+    if let Some((shares, cost)) = open_edit_position_dialog(hwnd, &item, cur_p, &config)
+        && alive.load(Ordering::Acquire)
+        && unsafe { IsWindow(hwnd) != 0 }
+    {
+        let (key, owner_hwnd) = {
+            let st = state_rc.borrow();
+            (st.item.key(), st.owner_hwnd)
+        };
+        enqueue_pos_save(key, shares, cost);
+        unsafe {
+            if IsWindow(owner_hwnd) != 0 {
+                PostMessageW(owner_hwnd, WM_APP_DETAIL_POS_SAVED, 0, 0);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn detail_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -2139,8 +2320,9 @@ unsafe extern "system" fn detail_wndproc(
         }
         WM_TIMER => {
             if wparam == TIMER_REFRESH_ID {
-                let (changed, started_fetch) = {
+                let (rx_repaint, rx_title, changed, started_fetch) = {
                     let mut st = state_rc.borrow_mut();
+                    let (rx_repaint, rx_title) = st.poll_fetch_rx();
                     let is_open = st.is_market_open_for_timer();
                     let changed = is_open != st.last_market_open;
                     if changed {
@@ -2150,40 +2332,19 @@ unsafe extern "system" fn detail_wndproc(
                     if should_fetch {
                         st.start_fetch();
                     }
-                    (changed, should_fetch)
+                    (rx_repaint, rx_title, changed, should_fetch)
                 };
-                if changed {
+                if changed || rx_title {
                     sync_window_title(&state_rc);
-                    if !started_fetch {
-                        state_rc.borrow().repaint();
-                    }
+                }
+                if (changed || rx_repaint) && !started_fetch {
+                    state_rc.borrow().repaint();
                 }
             }
             0
         }
         WM_APP_DETAIL_DATA => {
-            let mut title_needs_sync = false;
-            let mut should_repaint = false;
-            {
-                let mut st = state_rc.borrow_mut();
-                if let Some(rx) = st.fetch_rx.take() {
-                    st.loading = false;
-                    while let Ok(res) = rx.try_recv() {
-                        match res {
-                            Ok(data) => {
-                                st.chart = Some(data);
-                                st.last_error = None;
-                                st.last_market_open = st.is_market_open_for_timer();
-                                title_needs_sync = true;
-                            }
-                            Err(e) => {
-                                st.last_error = Some(e);
-                            }
-                        }
-                    }
-                    should_repaint = true;
-                }
-            }
+            let (should_repaint, title_needs_sync) = state_rc.borrow_mut().poll_fetch_rx();
             if title_needs_sync {
                 sync_window_title(&state_rc);
             }
@@ -2229,7 +2390,7 @@ unsafe extern "system" fn detail_wndproc(
                             let mut st = state_rc.borrow_mut();
                             st.reset_timer();
                             if ext_changed {
-                                st.start_fetch();
+                                st.start_fetch_with_force(true);
                             }
                             st.repaint();
                         }
@@ -2337,7 +2498,7 @@ unsafe extern "system" fn detail_wndproc(
                     }
                 }
                 Some(DetailHitTarget::RefreshNow) => {
-                    state_rc.borrow_mut().start_fetch();
+                    state_rc.borrow_mut().start_fetch_with_force(true);
                 }
                 Some(DetailHitTarget::OpenWeb) => {
                     let url_opt = {
@@ -2357,38 +2518,27 @@ unsafe extern "system" fn detail_wndproc(
                     }
                 }
                 Some(DetailHitTarget::EditPosition) => {
-                    let (item, cur_p, config, alive) = {
-                        let st = state_rc.borrow();
-                        let cur_p = st
-                            .chart
-                            .as_ref()
-                            .map(|c| c.price)
-                            .or_else(|| st.initial_quote.as_ref().map(|q| q.price));
-                        (st.item.clone(), cur_p, st.config.clone(), st.alive.clone())
-                    };
-                    if let Some((shares, cost)) =
-                        open_edit_position_dialog(hwnd, &item, cur_p, &config)
-                        && alive.load(Ordering::Acquire) && unsafe { IsWindow(hwnd) != 0 } {
-                            let (key, owner_hwnd) = {
-                                let st = state_rc.borrow();
-                                (st.item.key(), st.owner_hwnd)
-                            };
-                            enqueue_pos_save(key, shares, cost);
-                            unsafe {
-                                if IsWindow(owner_hwnd) != 0 {
-                                    PostMessageW(owner_hwnd, WM_APP_DETAIL_POS_SAVED, 0, 0);
-                                }
-                            }
-                        }
+                    trigger_edit_position(hwnd, &state_rc);
                 }
                 None => {}
             }
             0
         }
         WM_KEYDOWN => {
-            if wparam == VK_ESCAPE {
-                close_detail_window(hwnd, &state_rc);
-                return 0;
+            match wparam {
+                VK_ESCAPE => {
+                    close_detail_window(hwnd, &state_rc);
+                    return 0;
+                }
+                VK_F5 => {
+                    state_rc.borrow_mut().start_fetch_with_force(true);
+                    return 0;
+                }
+                VK_E => {
+                    trigger_edit_position(hwnd, &state_rc);
+                    return 0;
+                }
+                _ => {}
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -2589,6 +2739,7 @@ pub fn open_stock_detail_window(
             last_error: None,
             refresh_choice: RefreshChoice::Sec30,
             fetch_rx: None,
+            fetch_gen: 0,
             alive: std::sync::Arc::new(AtomicBool::new(true)),
             last_market_open: false,
             fonts: DetailFonts::new(actual_dpi),
@@ -3324,5 +3475,37 @@ mod tests {
             false,
             us_now_open
         ));
+    }
+
+    #[test]
+    fn format_pct_value_guards_non_finite_and_tiny_negatives() {
+        assert_eq!(format_pct_value(f64::NAN, true), "--");
+        assert_eq!(format_pct_value(f64::INFINITY, false), "--");
+        assert_eq!(format_pct_value(f64::NEG_INFINITY, true), "--");
+        assert_eq!(format_pct_value(-0.001, false), "0.00%");
+        assert_eq!(format_pct_value(-0.0049, false), "0.00%");
+        assert_eq!(format_pct_value(-0.001, true), "+0.00%");
+        assert_eq!(format_pct_value(0.0, true), "+0.00%");
+        assert_eq!(format_pct_value(1.234, false), "1.23%");
+        assert_eq!(format_pct_value(1.234, true), "+1.23%");
+        assert_eq!(format_pct_value(-1.234, true), "-1.23%");
+    }
+
+    #[test]
+    fn chart_price_bounds_clamps_non_negative_and_handles_invalid_inputs() {
+        let pts = vec![
+            crate::quote::IntradayPoint { ts: 100, price: 0.01, volume: 10 },
+            crate::quote::IntradayPoint { ts: 200, price: f64::NAN, volume: 10 },
+            crate::quote::IntradayPoint { ts: 300, price: 0.50, volume: 10 },
+        ];
+        let chart = dummy_chart(Market::Us, pts, None);
+        let (lo, hi, has_pc) = chart_price_bounds(&chart, 0.02);
+        assert!(has_pc);
+        assert!(lo >= 0.0, "expected non-negative lower bound, got {lo}");
+        assert!(hi > 0.50);
+
+        let (lo_bad_pc, _, has_bad_pc) = chart_price_bounds(&chart, f64::NAN);
+        assert!(!has_bad_pc);
+        assert!(lo_bad_pc >= 0.0);
     }
 }

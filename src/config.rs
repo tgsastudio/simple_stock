@@ -442,27 +442,46 @@ impl AppConfig {
             if trimmed_name.len() != item.name.len() {
                 item.name = trimmed_name.to_string();
             }
+            if !item.shares.is_finite() || item.shares < 0.0 {
+                item.shares = 0.0;
+            }
+            if !item.avg_cost.is_finite() || item.avg_cost < 0.0 {
+                item.avg_cost = 0.0;
+            }
+        }
+        for rect_opt in [
+            &mut self.window_standard,
+            &mut self.window_floating,
+            &mut self.window_sidebar,
+        ] {
+            if let Some(r) = rect_opt
+                && (!r.x.is_finite()
+                    || !r.y.is_finite()
+                    || !r.width.is_finite()
+                    || !r.height.is_finite())
+            {
+                *rect_opt = None;
+            }
         }
         self.sanitize_fx_watchlist();
     }
 
     fn read_file_with_retry(path: &Path) -> Result<Vec<u8>, std::io::Error> {
-        for attempt in 0..=3 {
+        for _ in 0..3 {
             match fs::read(path) {
                 Ok(bytes) => return Ok(bytes),
                 Err(e)
-                    if attempt < 3
-                        && (matches!(
-                            e.kind(),
-                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Interrupted
-                        ) || matches!(e.raw_os_error(), Some(5 | 32 | 33))) =>
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Interrupted
+                    ) || matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
                 {
                     std::thread::sleep(std::time::Duration::from_millis(30));
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
+        fs::read(path)
     }
 
     fn load_from_path(dat_path: &Path) -> Self {
@@ -483,9 +502,14 @@ impl AppConfig {
                     eprintln!("[Stock TW] Failed to read config {:?}: {e}", dat_path);
                 }
             }
-            // 解密、讀取或解析失敗：先備份原檔，避免後續 save() 直接覆蓋使用者資料
+            // 解密或解析失敗：先備份原檔，避免後續 save() 直接覆蓋使用者資料；
+            // 若是 I/O 讀取失敗（例如檔案暫時被鎖定），則跳過備份並標記為 ReadFailed。
             let mut cfg = Self::default();
-            let bak_opt = Self::backup_corrupted_file(dat_path);
+            let bak_opt = if read_failed {
+                None
+            } else {
+                Self::backup_corrupted_file(dat_path)
+            };
             let backup_succeeded = bak_opt.is_some();
             if read_failed {
                 cfg.load_issue = Some(ConfigLoadIssue::ReadFailed);
@@ -505,8 +529,7 @@ impl AppConfig {
                         "[Stock TW] Config read failed for {:?}; refusing to overwrite existing file to protect user data.",
                         dat_path
                     );
-                }
-                if !backup_succeeded {
+                } else if !backup_succeeded {
                     eprintln!(
                         "[Stock TW] Failed to back up unreadable config {:?}; refusing to overwrite existing file.",
                         dat_path
@@ -543,8 +566,10 @@ impl AppConfig {
         if self.skip_save_on_unbacked && path.exists() {
             return Err(SaveError::RefuseOverwriteUnbacked);
         }
-        let bytes =
-            serde_json::to_vec(self).map_err(|e| SaveError::SerializeFailed(e.to_string()))?;
+        let mut sanitized = self.clone();
+        sanitized.sanitize();
+        let bytes = serde_json::to_vec(&sanitized)
+            .map_err(|e| SaveError::SerializeFailed(e.to_string()))?;
         storage::write_encrypted(path, &bytes)
     }
 
@@ -759,9 +784,50 @@ mod tests {
 
         cfg.opacity = 1.8;
         cfg.loss_alert_pct = -3.0;
+        cfg.watchlist = vec![
+            StockItem {
+                symbol: "2330".into(),
+                name: "台積電".into(),
+                market: Market::Tw,
+                shares: f64::NAN,
+                avg_cost: -50.0,
+            },
+            StockItem {
+                symbol: "NVDA".into(),
+                name: "NVIDIA".into(),
+                market: Market::Us,
+                shares: -10.0,
+                avg_cost: f64::INFINITY,
+            },
+        ];
+        cfg.window_standard = Some(WindowRect {
+            x: f32::NAN,
+            y: 10.0,
+            width: 480.0,
+            height: 560.0,
+        });
+        cfg.window_floating = Some(WindowRect {
+            x: 100.0,
+            y: f32::INFINITY,
+            width: 320.0,
+            height: 380.0,
+        });
+        cfg.window_sidebar = Some(WindowRect {
+            x: 0.0,
+            y: 0.0,
+            width: f32::NEG_INFINITY,
+            height: 500.0,
+        });
         cfg.sanitize();
         assert!((cfg.opacity - 1.0).abs() < f32::EPSILON);
         assert_eq!(cfg.loss_alert_pct, 0.0);
+        assert_eq!(cfg.watchlist[0].shares, 0.0);
+        assert_eq!(cfg.watchlist[0].avg_cost, 0.0);
+        assert_eq!(cfg.watchlist[1].shares, 0.0);
+        assert_eq!(cfg.watchlist[1].avg_cost, 0.0);
+        assert_eq!(cfg.window_standard, None);
+        assert_eq!(cfg.window_floating, None);
+        assert_eq!(cfg.window_sidebar, None);
     }
 
     #[test]

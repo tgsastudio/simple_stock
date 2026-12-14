@@ -16,12 +16,48 @@ mod updater;
 mod win32_util;
 mod worker;
 
-/// 建立本機具名 Mutex，供單一執行個體檢查與 Inno Setup 安裝程式透過 Restart Manager 偵測升級。
-/// 若已有執行中的實例，會喚醒原本的主視窗並回傳 `None` 結束本次重複啟動。
-fn acquire_single_instance() -> Option<*mut core::ffi::c_void> {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn wake_existing_window() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+
+    let cls = win32_util::to_wide("StockTW_MainWindow_v2");
+    for attempt in 0..5 {
+        let existing = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
+        if !existing.is_null() {
+            unsafe {
+                if IsIconic(existing) != 0 {
+                    ShowWindow(existing, SW_RESTORE);
+                } else {
+                    ShowWindow(existing, SW_SHOW);
+                }
+                SetForegroundWindow(existing);
+            }
+            return;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// 建立本機具名 Mutex，供單一執行個體檢查與 Inno Setup 安裝程式透過 Restart Manager 偵測升級。
+/// 若已有執行中的實例，會喚醒原本的主視窗並回傳 `None` 結束本次重複啟動。
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
     };
 
     #[link(name = "kernel32")]
@@ -30,27 +66,25 @@ fn acquire_single_instance() -> Option<*mut core::ffi::c_void> {
             lp_mutex_attributes: *mut core::ffi::c_void,
             b_initial_owner: i32,
             lp_name: *const u16,
-        ) -> *mut core::ffi::c_void;
+        ) -> HANDLE;
     }
 
     let name = win32_util::to_wide("Local\\simple_stock_app_mutex");
     unsafe {
         let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
-        if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let cls = win32_util::to_wide("StockTW_MainWindow_v2");
-            let existing = FindWindowW(cls.as_ptr(), std::ptr::null());
-            if !existing.is_null() {
-                if IsIconic(existing) != 0 {
-                    ShowWindow(existing, SW_RESTORE);
-                } else {
-                    ShowWindow(existing, SW_SHOW);
-                }
-                SetForegroundWindow(existing);
+        let err = GetLastError();
+        if handle.is_null() {
+            if err == ERROR_ACCESS_DENIED {
+                wake_existing_window();
             }
-            CloseHandle(handle);
             return None;
         }
-        Some(handle)
+        let guard = SingleInstanceGuard(handle);
+        if err == ERROR_ALREADY_EXISTS {
+            wake_existing_window();
+            return None;
+        }
+        Some(guard)
     }
 }
 

@@ -90,12 +90,15 @@ fn parse_github_release_json(body: &Value, current_version: &str) -> UpdateCheck
     let tag = body
         .get("tag_name")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or(current_version);
-    let latest_clean = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    let latest_clean = tag.trim_start_matches(['v', 'V']).to_string();
 
     let mut download_url = body
         .get("html_url")
         .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with(GITHUB_REPO_URL_PREFIX))
         .unwrap_or(GITHUB_RELEASES_WEB_URL)
         .to_string();
 
@@ -105,15 +108,13 @@ fn parse_github_release_json(body: &Value, current_version: &str) -> UpdateCheck
                 asset.get("name").and_then(|v| v.as_str()),
                 asset.get("browser_download_url").and_then(|v| v.as_str()),
             )
-                && name.to_ascii_lowercase().ends_with(".exe") {
-                    download_url = url.to_string();
-                    break;
-                }
+                && name.to_ascii_lowercase().ends_with(".exe")
+                && url.starts_with(GITHUB_REPO_URL_PREFIX)
+            {
+                download_url = url.to_string();
+                break;
+            }
         }
-    }
-
-    if !download_url.starts_with(GITHUB_REPO_URL_PREFIX) {
-        download_url = GITHUB_RELEASES_WEB_URL.to_string();
     }
 
     let has_update = parse_semver(&latest_clean) > parse_semver(current_version);
@@ -254,15 +255,19 @@ mod tests {
 
     #[test]
     fn test_untrusted_download_url_falls_back_to_releases_page() {
-        let evil_asset = serde_json::json!({
+        // Unverified .exe asset URL must not overwrite a valid prefix-checked html_url
+        let evil_asset_valid_html = serde_json::json!({
             "tag_name": "v1.5.0",
             "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0",
             "assets": [
                 { "name": "StockTW-Setup.exe", "browser_download_url": "https://evil.example.com/Setup.exe" }
             ]
         });
-        let res1 = parse_github_release_json(&evil_asset, "1.4.3");
-        assert_eq!(res1.download_url, GITHUB_RELEASES_WEB_URL);
+        let res1 = parse_github_release_json(&evil_asset_valid_html, "1.4.3");
+        assert_eq!(
+            res1.download_url,
+            "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0"
+        );
 
         let evil_html = serde_json::json!({
             "tag_name": "v1.5.0",
@@ -270,5 +275,14 @@ mod tests {
         });
         let res2 = parse_github_release_json(&evil_html, "1.4.3");
         assert_eq!(res2.download_url, GITHUB_RELEASES_WEB_URL);
+
+        // Blank/whitespace tag_name falls back to current_version
+        let blank_tag = serde_json::json!({
+            "tag_name": "   ",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0"
+        });
+        let res3 = parse_github_release_json(&blank_tag, "1.4.3");
+        assert_eq!(res3.latest_version, "1.4.3");
+        assert!(!res3.has_update);
     }
 }

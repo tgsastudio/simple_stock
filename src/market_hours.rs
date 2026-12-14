@@ -29,9 +29,12 @@ pub struct TradingPeriod {
 }
 
 impl TradingPeriod {
-    /// 判斷此交易時段快取是否已過期（`reg_end` 早於目前時間超過 1 天）
+    /// 判斷此交易時段快取是否已過期或格式異常（`reg_start`/`reg_end` 無效、區間反轉或 `reg_end` 早於目前時間超過 1 天）
     pub fn is_stale(self, now_ts: i64) -> bool {
-        self.reg_end <= 0 || now_ts > self.reg_end.saturating_add(86_400)
+        self.reg_start <= 0
+            || self.reg_end <= 0
+            || self.reg_end < self.reg_start
+            || now_ts > self.reg_end.saturating_add(86_400)
     }
 
     /// 判斷目前時間是否處於台股正規交易時段
@@ -134,11 +137,38 @@ pub fn calendar_us_phase_at(now_utc: chrono::DateTime<Utc>, include_us_extended:
     }
 }
 
+fn is_period_trusted(tp: TradingPeriod, fetched_at_ts: Option<i64>, now_ts: i64) -> bool {
+    if tp.reg_start <= 0 || tp.reg_end < tp.reg_start {
+        return false;
+    }
+    if let Some(ft) = fetched_at_ts
+        && now_ts.saturating_sub(ft) <= 12 * 3600
+    {
+        return true;
+    }
+    now_ts <= tp.reg_end.saturating_add(4 * 3600)
+}
+
 /// 解析台股目前是否開盤：優先使用未過期的 Yahoo `TradingPeriod`，否則退回日曆判斷
 pub fn resolve_tw_open(period: Option<TradingPeriod>, now_utc: chrono::DateTime<Utc>) -> bool {
     let now_ts = now_utc.timestamp();
     match period {
         Some(tp) if !tp.is_stale(now_ts) => tp.is_tw_open(now_ts),
+        _ => current_market_status_at(now_utc, false).tw_open,
+    }
+}
+
+/// 解析台股目前是否開盤（含最近一次成功向 Yahoo 探測時間）：
+/// 若 Yahoo `TradingPeriod` 於 12 小時內剛取得且結構有效，即使遇週一或連假使 `reg_end` 超過 24 小時仍信任之；
+/// 若探測時間已久，僅在 `reg_end + 4 小時` 內信任，否則退回日曆判斷（避免昨日時段卡住今日開盤）。
+pub fn resolve_tw_open_with_freshness(
+    period: Option<TradingPeriod>,
+    fetched_at_ts: Option<i64>,
+    now_utc: chrono::DateTime<Utc>,
+) -> bool {
+    let now_ts = now_utc.timestamp();
+    match period {
+        Some(tp) if is_period_trusted(tp, fetched_at_ts, now_ts) => tp.is_tw_open(now_ts),
         _ => current_market_status_at(now_utc, false).tw_open,
     }
 }
@@ -152,6 +182,24 @@ pub fn resolve_us_phase(
     let now_ts = now_utc.timestamp();
     match period {
         Some(tp) if !tp.is_stale(now_ts) => tp.us_phase(now_ts, include_us_extended),
+        _ => calendar_us_phase_at(now_utc, include_us_extended),
+    }
+}
+
+/// 解析美股目前交易階段（含最近一次成功向 Yahoo 探測時間）：
+/// 若 Yahoo `TradingPeriod` 於 12 小時內剛取得且結構有效，即使遇週一或連假使 `reg_end` 超過 24 小時仍信任之；
+/// 若探測時間已久，僅在 `reg_end + 4 小時` 內信任，否則退回日曆判斷。
+pub fn resolve_us_phase_with_freshness(
+    period: Option<TradingPeriod>,
+    fetched_at_ts: Option<i64>,
+    now_utc: chrono::DateTime<Utc>,
+    include_us_extended: bool,
+) -> UsPhase {
+    let now_ts = now_utc.timestamp();
+    match period {
+        Some(tp) if is_period_trusted(tp, fetched_at_ts, now_ts) => {
+            tp.us_phase(now_ts, include_us_extended)
+        }
         _ => calendar_us_phase_at(now_utc, include_us_extended),
     }
 }
@@ -278,5 +326,94 @@ mod tests {
         assert!(stale_tp.is_stale(tw_open_time.timestamp()));
         assert!(resolve_tw_open(Some(stale_tp), tw_open_time));
         assert_eq!(resolve_us_phase(Some(stale_tp), us_reg_time, true), UsPhase::Regular);
+    }
+
+    #[test]
+    fn freshness_handles_monday_holiday_stale_probe_and_malformed_period() {
+        // 1. 週一休市（連假）：Yahoo 剛於週一上午探測回傳週五的 TradingPeriod（reg_end 已超過 24 小時）
+        // 週五 2026-04-03 09:00~13:30 UTC+8 (01:00~05:30 UTC)
+        let fri_tp = TradingPeriod {
+            reg_start: utc(2026, 4, 3, 1, 0).timestamp(),
+            reg_end: utc(2026, 4, 3, 5, 30).timestamp(),
+            ..TradingPeriod::default()
+        };
+        // 週一 2026-04-06 10:00 UTC+8 (02:00 UTC)
+        let mon_holiday_tw = utc(2026, 4, 6, 2, 0);
+        let fresh_fetch = Some(mon_holiday_tw.timestamp() - 300); // 5 分鐘前剛探測
+        // 即使 fri_tp.is_stale() 為 true，因剛向 Yahoo 取得，仍應信任並判定為休市
+        assert!(fri_tp.is_stale(mon_holiday_tw.timestamp()));
+        assert!(!resolve_tw_open_with_freshness(
+            Some(fri_tp),
+            fresh_fetch,
+            mon_holiday_tw
+        ));
+
+        // 美股週一休市情境：週五 2026-04-03 13:30~20:00 UTC，週一 14:00 UTC 剛探測
+        let fri_us_tp = TradingPeriod {
+            reg_start: utc(2026, 4, 3, 13, 30).timestamp(),
+            reg_end: utc(2026, 4, 3, 20, 0).timestamp(),
+            ..TradingPeriod::default()
+        };
+        let mon_holiday_us = utc(2026, 4, 6, 14, 0);
+        assert_eq!(
+            resolve_us_phase_with_freshness(
+                Some(fri_us_tp),
+                Some(mon_holiday_us.timestamp() - 600),
+                mon_holiday_us,
+                true,
+            ),
+            UsPhase::Closed
+        );
+
+        // 2. 週二開盤但探測時間已過期（超過 12 小時且超過昨日 reg_end + 4h）：應退回日曆判斷為開盤
+        // 週二 2026-04-07 10:00 UTC+8 (02:00 UTC)
+        let tue_open_tw = utc(2026, 4, 7, 2, 0);
+        let stale_fetch = Some(tue_open_tw.timestamp() - 13 * 3600);
+        assert!(resolve_tw_open_with_freshness(
+            Some(fri_tp),
+            stale_fetch,
+            tue_open_tw
+        ));
+
+        let tue_open_us = utc(2026, 4, 7, 14, 0);
+        assert_eq!(
+            resolve_us_phase_with_freshness(
+                Some(fri_us_tp),
+                Some(tue_open_us.timestamp() - 13 * 3600),
+                tue_open_us,
+                true,
+            ),
+            UsPhase::Regular
+        );
+
+        // 3. 格式異常（reg_start == 0 或 reg_end < reg_start）：視為 stale 並退回日曆判斷
+        let malformed_zero = TradingPeriod {
+            reg_start: 0,
+            reg_end: tue_open_tw.timestamp() + 3600,
+            ..TradingPeriod::default()
+        };
+        assert!(malformed_zero.is_stale(tue_open_tw.timestamp()));
+        assert!(resolve_tw_open(Some(malformed_zero), tue_open_tw));
+        assert!(resolve_tw_open_with_freshness(
+            Some(malformed_zero),
+            Some(tue_open_tw.timestamp()),
+            tue_open_tw
+        ));
+
+        let malformed_inverted = TradingPeriod {
+            reg_start: tue_open_us.timestamp() + 3600,
+            reg_end: tue_open_us.timestamp(),
+            ..TradingPeriod::default()
+        };
+        assert!(malformed_inverted.is_stale(tue_open_us.timestamp()));
+        assert_eq!(
+            resolve_us_phase_with_freshness(
+                Some(malformed_inverted),
+                Some(tue_open_us.timestamp()),
+                tue_open_us,
+                true,
+            ),
+            UsPhase::Regular
+        );
     }
 }

@@ -40,26 +40,28 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    EnableWindow, IsWindowEnabled, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
     CB_SETCURSEL, CBS_DROPDOWNLIST, CallWindowProcW, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
     GetDlgCtrlID, GetDlgItem, GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, LB_ADDSTRING,
-    LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RemovePropW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENABLE,
-    WM_ERASEBKGND, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, IsWindow,
+    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY, LoadCursorW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RemovePropW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
+    WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_DLG_ASYNC: u32 = WM_APP + 10;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const DM_GETDEFID: u32 = 0x0400;
+const DC_HASDEFID: usize = 0x534B;
 const IDCANCEL: i32 = 2;
 const IDOK: i32 = 1;
 const IDNO: i32 = 7;
@@ -176,9 +178,21 @@ impl DlgTheme {
 
     fn destroy(&mut self) {
         unsafe {
-            DeleteObject(self.bg_brush as _);
-            DeleteObject(self.edit_brush as _);
+            if !self.bg_brush.is_null() {
+                DeleteObject(self.bg_brush as _);
+                self.bg_brush = ptr::null_mut();
+            }
+            if !self.edit_brush.is_null() {
+                DeleteObject(self.edit_brush as _);
+                self.edit_brush = ptr::null_mut();
+            }
         }
+    }
+}
+
+impl Drop for DlgTheme {
+    fn drop(&mut self) {
+        self.destroy();
     }
 }
 
@@ -565,23 +579,10 @@ fn center_pos(parent: HWND, dlg_w: i32, dlg_h: i32) -> (i32, i32) {
     }
 }
 
-fn parse_finite_nonneg(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None; // 讓呼叫者顯示警告，禁止靜默 fallback 為 0
-    }
-    let v = trimmed.replace(',', "").parse::<f64>().ok()?;
-    if v.is_finite() && v >= 0.0 {
-        Some(v)
-    } else {
-        None
-    }
-}
-
-/// 檢查直接加入自選股時的股票代碼格式（不含空白、中文或無效字元）
+/// 檢查直接加入自選股時的股票代碼格式（不含空白、中文或無效字元，且須含至少一個英數字元）
 fn is_valid_stock_symbol_format(sym: &str, market: Market) -> bool {
     let s = sym.trim();
-    if s.is_empty() || s.len() > 20 {
+    if s.is_empty() || s.len() > 20 || !s.chars().any(|c| c.is_ascii_alphanumeric()) {
         return false;
     }
     match market {
@@ -638,7 +639,8 @@ fn validate_decimal_field(hwnd: HWND, ctrl_id: i32, lang: Lang, dark: bool, titl
 
 fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
     unsafe {
-        if !parent.is_null() {
+        let parent_was_enabled = !parent.is_null() && IsWindowEnabled(parent) != 0;
+        if parent_was_enabled {
             EnableWindow(parent, 0);
         }
         ShowWindow(dlg, SW_SHOW);
@@ -646,7 +648,7 @@ fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
 
         let mut msg: MSG = std::mem::zeroed();
         let mut quit_code: Option<i32> = None;
-        while !done_flag.load(Ordering::Acquire) {
+        while !done_flag.load(Ordering::Acquire) && IsWindow(dlg) != 0 {
             let gm = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
             if gm <= 0 {
                 if gm == 0 {
@@ -660,15 +662,29 @@ fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
             }
         }
 
-        if !parent.is_null() {
+        if parent_was_enabled && IsWindow(parent) != 0 {
             EnableWindow(parent, 1);
             SetForegroundWindow(parent);
         }
-        DestroyWindow(dlg);
+        if IsWindow(dlg) != 0 {
+            DestroyWindow(dlg);
+        }
         if let Some(code) = quit_code {
             PostQuitMessage(code);
         }
     }
+}
+
+/// 交易式存檔失敗提示（保持既有對話框與使用者輸入不關閉）
+pub fn show_save_failed_alert(hwnd: HWND, dark: bool, lang: Lang, err: &str) {
+    show_themed_message(
+        hwnd,
+        "Stock TW",
+        &lang.save_failed_msg(err),
+        MsgKind::Warn,
+        dark,
+        lang,
+    );
 }
 
 /// 有未儲存變更時，於關閉前跳出主題確認框；回傳 `true` 表示使用者確認捨棄（是）
@@ -688,7 +704,7 @@ const ID_EP_SAVE: i32 = 104;
 const ID_EP_CLEAR: i32 = 105;
 const ID_EP_CANCEL: i32 = 106;
 
-struct EditPosState {
+struct EditPosState<'a> {
     item: StockItem,
     current_price: Option<f64>,
     lang: Lang,
@@ -696,14 +712,15 @@ struct EditPosState {
     dpi: u32,
     theme: DlgTheme,
     font: HFONT,
-    result: Option<(f64, f64)>,
+    result: Cell<Option<(f64, f64)>>,
     done: AtomicBool,
     /// 初始持股數量與成本字串（用於判斷是否有未儲存的變更）
     shares_init: String,
     cost_init: String,
+    save_fn: RefCell<Box<dyn FnMut(f64, f64) -> Result<(), (Lang, String)> + 'a>>,
 }
 
-impl EditPosState {
+impl EditPosState<'_> {
     /// 目前輸入是否與初始值不同（trim 後比對）→ 有未儲存的變更
     fn is_dirty(&self, hwnd: HWND) -> bool {
         get_ctrl_text(hwnd, ID_EP_SHARES).trim() != self.shares_init.trim()
@@ -717,17 +734,18 @@ unsafe extern "system" fn edit_pos_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditPosState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const EditPosState<'_> };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let st = unsafe { &mut *ptr };
+    let st = unsafe { &*ptr };
 
     if let Some(res) = st.theme.handle_color_msg(hwnd, msg, wparam) {
         return res;
     }
 
     match msg {
+        DM_GETDEFID => ((DC_HASDEFID << 16) | (ID_EP_SAVE as usize)) as LRESULT,
         WM_DRAWITEM => {
             if lparam != 0 {
                 let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
@@ -755,7 +773,7 @@ unsafe extern "system" fn edit_pos_wndproc(
             let code = ((wparam >> 16) & 0xFFFF) as u16;
             if (id == ID_EP_SHARES || id == ID_EP_COST) && code == EN_CHANGE {
                 update_edit_pos_preview(hwnd, st);
-            } else if id == ID_EP_SAVE {
+            } else if id == ID_EP_SAVE || id == IDOK {
                 let Some(shares) =
                     validate_decimal_field(hwnd, ID_EP_SHARES, st.lang, st.dark, st.lang.edit_pos_title())
                 else {
@@ -781,10 +799,26 @@ unsafe extern "system" fn edit_pos_wndproc(
                     }
                     return 0;
                 }
-                st.result = Some((shares, cost));
+                let save_res = {
+                    let mut cb = st.save_fn.borrow_mut();
+                    cb(shares, cost)
+                };
+                if let Err((lang, err)) = save_res {
+                    show_save_failed_alert(hwnd, st.dark, lang, &err);
+                    return 0;
+                }
+                st.result.set(Some((shares, cost)));
                 st.done.store(true, Ordering::Release);
             } else if id == ID_EP_CLEAR {
-                st.result = Some((0.0, 0.0));
+                let save_res = {
+                    let mut cb = st.save_fn.borrow_mut();
+                    cb(0.0, 0.0)
+                };
+                if let Err((lang, err)) = save_res {
+                    show_save_failed_alert(hwnd, st.dark, lang, &err);
+                    return 0;
+                }
+                st.result.set(Some((0.0, 0.0)));
                 st.done.store(true, Ordering::Release);
             } else if id == ID_EP_CANCEL || id == IDCANCEL {
                 // 關閉前若有未儲存的變更，先確認是否捨棄
@@ -811,6 +845,7 @@ unsafe extern "system" fn edit_pos_wndproc(
             0
         }
         WM_DESTROY => {
+            st.done.store(true, Ordering::Release);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -820,9 +855,9 @@ unsafe extern "system" fn edit_pos_wndproc(
     }
 }
 
-fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState) {
-    let shares = parse_finite_nonneg(&get_ctrl_text(hwnd, ID_EP_SHARES)).unwrap_or(0.0);
-    let cost = parse_finite_nonneg(&get_ctrl_text(hwnd, ID_EP_COST)).unwrap_or(0.0);
+fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState<'_>) {
+    let shares = parse_optional_nonneg_decimal(&get_ctrl_text(hwnd, ID_EP_SHARES)).unwrap_or(0.0);
+    let cost = parse_optional_nonneg_decimal(&get_ctrl_text(hwnd, ID_EP_COST)).unwrap_or(0.0);
     let basis = shares * cost;
     if shares > 0.0 && cost > 0.0 && basis.is_finite() {
         let dec = if st.item.market == Market::Tw { 0 } else { 2 };
@@ -913,13 +948,27 @@ fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState) {
     }
 }
 
-/// 開啟「編輯持股」對話框，回傳 `Some((shares, avg_cost))` 或 `None`
+/// 開啟「編輯持股」對話框（不直接執行檔案交易存檔，供個股詳情視窗回傳結果後排程存檔）
 pub fn open_edit_position_dialog(
     parent: HWND,
     item: &StockItem,
     current_price: Option<f64>,
     cfg: &AppConfig,
 ) -> Option<(f64, f64)> {
+    open_edit_position_dialog_with_save(parent, item, current_price, cfg, |_, _| Ok(()))
+}
+
+/// 開啟「編輯持股」對話框並於送出時透過 `save_fn` 交易式寫入；失敗時彈出警示並保留使用者輸入
+pub fn open_edit_position_dialog_with_save<F>(
+    parent: HWND,
+    item: &StockItem,
+    current_price: Option<f64>,
+    cfg: &AppConfig,
+    save_fn: F,
+) -> Option<(f64, f64)>
+where
+    F: FnMut(f64, f64) -> Result<(), (Lang, String)>,
+{
     let lang = resolve_lang(cfg.language);
     let dpi = dpi_of(parent);
     let cls_name = to_wide("StockTW_EditPosDlg_v2");
@@ -1064,15 +1113,16 @@ pub fn open_edit_position_dialog(
         dpi,
         theme: DlgTheme::new(cfg.dark_mode),
         font,
-        result: None,
+        result: Cell::new(None),
         done: AtomicBool::new(false),
         shares_init: shares_init.clone(),
         cost_init: cost_init.clone(),
+        save_fn: RefCell::new(Box::new(save_fn)),
     });
     update_edit_pos_preview(dlg, &state);
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut *state as *mut EditPosState) as isize);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const EditPosState<'_>) as isize);
         SetFocus(ed_shares);
     }
 
@@ -1081,7 +1131,7 @@ pub fn open_edit_position_dialog(
     unsafe {
         DeleteObject(font as _);
     }
-    state.result
+    state.result.get()
 }
 
 // ============================================================================
@@ -1098,7 +1148,7 @@ const ID_ADD_LIST: i32 = 208;
 const ID_ADD_STATUS: i32 = 209;
 const ID_ADD_CLOSE: i32 = 210;
 
-struct AddStockState {
+struct AddStockState<'a> {
     lang: Lang,
     dark: bool,
     dpi: u32,
@@ -1112,16 +1162,23 @@ struct AddStockState {
     status_is_error: Cell<bool>,
     done: AtomicBool,
     alive: Arc<AtomicBool>,
+    save_fn: RefCell<Box<dyn FnMut(&StockItem) -> Result<(), (Lang, String)> + 'a>>,
 }
 
 fn add_stock_has_unsaved_position(hwnd: HWND) -> bool {
     [ID_ADD_SHARES, ID_ADD_COST].iter().any(|&id| {
-        let clean = get_ctrl_text(hwnd, id).trim().replace(',', "");
-        !clean.is_empty() && clean != "0"
+        let raw = get_ctrl_text(hwnd, id);
+        if raw.trim().is_empty() {
+            return false;
+        }
+        match parse_optional_nonneg_decimal(&raw) {
+            Ok(v) => v != 0.0,
+            Err(()) => true,
+        }
     })
 }
 
-fn read_add_position(hwnd: HWND, st: &AddStockState) -> Option<(f64, f64)> {
+fn read_add_position(hwnd: HWND, st: &AddStockState<'_>) -> Option<(f64, f64)> {
     let Some(shares) =
         validate_decimal_field(hwnd, ID_ADD_SHARES, st.lang, st.dark, st.lang.add_title())
     else {
@@ -1150,12 +1207,22 @@ fn read_add_position(hwnd: HWND, st: &AddStockState) -> Option<(f64, f64)> {
     Some((shares, avg_cost))
 }
 
-fn try_push_stock(hwnd: HWND, st: &AddStockState, item: StockItem) {
+fn try_push_stock(hwnd: HWND, st: &AddStockState<'_>, item: StockItem) {
     let key = item.key();
     if st.existing_keys.iter().any(|k| k == &key) {
         st.status_is_error.set(true);
         set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.add_err_duplicate());
         show_themed_message(hwnd, st.lang.add_title(), st.lang.add_err_duplicate(), MsgKind::Warn, st.dark, st.lang);
+        return;
+    }
+    let save_res = {
+        let mut cb = st.save_fn.borrow_mut();
+        cb(&item)
+    };
+    if let Err((lang, err)) = save_res {
+        st.status_is_error.set(false);
+        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.search_results_header());
+        show_save_failed_alert(hwnd, st.dark, lang, &err);
         return;
     }
     st.status_is_error.set(false);
@@ -1169,7 +1236,7 @@ unsafe extern "system" fn add_stock_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AddStockState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AddStockState<'_> };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -1198,6 +1265,7 @@ unsafe extern "system" fn add_stock_wndproc(
     }
 
     match msg {
+        DM_GETDEFID => ((DC_HASDEFID << 16) | (ID_ADD_DIRECT as usize)) as LRESULT,
         WM_DRAWITEM => {
             if lparam != 0 {
                 let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
@@ -1241,6 +1309,9 @@ unsafe extern "system" fn add_stock_wndproc(
                     set_ctrl_enabled(hwnd, ID_ADD_SEARCH, true);
                     set_ctrl_enabled(hwnd, ID_ADD_LIST, true);
                     set_ctrl_enabled(hwnd, ID_ADD_SYM, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_MARKET, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_SHARES, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_COST, true);
                     match verify_res {
                         Ok(real_name) => {
                             item.name = real_name;
@@ -1284,6 +1355,7 @@ unsafe extern "system" fn add_stock_wndproc(
             if let Some(res) = recv_res {
                 set_ctrl_enabled(hwnd, ID_ADD_SEARCH, true);
                 set_ctrl_enabled(hwnd, ID_ADD_DIRECT, true);
+                set_ctrl_enabled(hwnd, ID_ADD_LIST, true);
                 let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
                 unsafe {
                     SendMessageW(lb, LB_RESETCONTENT, 0, 0);
@@ -1393,6 +1465,7 @@ unsafe extern "system" fn add_stock_wndproc(
                 set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.searching());
                 set_ctrl_enabled(hwnd, ID_ADD_SEARCH, false);
                 set_ctrl_enabled(hwnd, ID_ADD_DIRECT, false);
+                set_ctrl_enabled(hwnd, ID_ADD_LIST, false);
                 let (tx, rx) = mpsc::channel();
                 *st.search_rx.borrow_mut() = Some(rx);
                 let hwnd_num = hwnd as usize;
@@ -1406,7 +1479,7 @@ unsafe extern "system" fn add_stock_wndproc(
                         }
                     }
                 });
-            } else if id == ID_ADD_DIRECT {
+            } else if id == ID_ADD_DIRECT || id == IDOK {
                 if st.search_rx.borrow().is_some() || st.verify_rx.borrow().is_some() {
                     return 0;
                 }
@@ -1468,6 +1541,9 @@ unsafe extern "system" fn add_stock_wndproc(
                     set_ctrl_enabled(hwnd, ID_ADD_SEARCH, false);
                     set_ctrl_enabled(hwnd, ID_ADD_LIST, false);
                     set_ctrl_enabled(hwnd, ID_ADD_SYM, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_MARKET, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_SHARES, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_COST, false);
                     let (tx, rx) = mpsc::channel();
                     *st.verify_rx.borrow_mut() = Some(rx);
                     let hwnd_num = hwnd as usize;
@@ -1536,6 +1612,7 @@ unsafe extern "system" fn add_stock_wndproc(
         }
         WM_DESTROY => {
             st.alive.store(false, Ordering::Release);
+            st.done.store(true, Ordering::Release);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -1545,8 +1622,11 @@ unsafe extern "system" fn add_stock_wndproc(
     }
 }
 
-/// 開啟「新增自選股」對話框
-pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
+/// 開啟「新增自選股」對話框（透過 `save_fn` 交易式寫入；失敗時彈出警示並保留使用者輸入）
+pub fn open_add_stock_dialog<F>(parent: HWND, cfg: &AppConfig, save_fn: F) -> Vec<StockItem>
+where
+    F: FnMut(&StockItem) -> Result<(), (Lang, String)>,
+{
     let lang = resolve_lang(cfg.language);
     let dpi = dpi_of(parent);
     let cls_name = to_wide("StockTW_AddStockDlg_v2");
@@ -1743,10 +1823,11 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         status_is_error: Cell::new(false),
         done: AtomicBool::new(false),
         alive: Arc::new(AtomicBool::new(true)),
+        save_fn: RefCell::new(Box::new(save_fn)),
     });
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const AddStockState) as isize);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const AddStockState<'_>) as isize);
         SetFocus(ed_sym);
     }
 
@@ -1792,7 +1873,7 @@ const ID_SET_REPORT_ISSUE: i32 = 329;
 
 const OPACITY_STEPS: [f32; 8] = [1.0, 0.92, 0.85, 0.75, 0.65, 0.50, 0.35, 0.25];
 
-struct SettingsState {
+struct SettingsState<'a> {
     cfg: RefCell<AppConfig>,
     /// 開啟對話框時的初始設定快照（用於判斷是否有未儲存的變更）
     init: AppConfig,
@@ -1815,9 +1896,10 @@ struct SettingsState {
     alive: Arc<AtomicBool>,
     update_rx: RefCell<Option<Receiver<Result<UpdateCheckResult, UpdateError>>>>,
     download_url: RefCell<Option<String>>,
+    save_fn: RefCell<Box<dyn FnMut(&AppConfig) -> Result<(), (Lang, String)> + 'a>>,
 }
 
-fn switch_settings_tab(dlg: HWND, st: &SettingsState, tab: usize) {
+fn switch_settings_tab(dlg: HWND, st: &SettingsState<'_>, tab: usize) {
     if tab >= 4 {
         return;
     }
@@ -1908,7 +1990,7 @@ fn switch_settings_tab(dlg: HWND, st: &SettingsState, tab: usize) {
     }
 }
 
-fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
+fn draw_settings_tab(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
     let is_active = tab_idx == st.active_tab.get();
     let is_disabled = (dis.itemState & ODS_DISABLED) != 0;
     let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
@@ -2040,7 +2122,7 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
     }
 }
 
-fn draw_blue_primary_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str) {
+fn draw_blue_primary_button(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, label: &str) {
     draw_themed_dlg_button(
         dis,
         label,
@@ -2051,7 +2133,7 @@ fn draw_blue_primary_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &st
     );
 }
 
-fn draw_green_issue_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str) {
+fn draw_green_issue_button(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, label: &str) {
     let is_disabled = (dis.itemState & ODS_DISABLED) != 0;
     let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
     let is_hovered = !is_disabled && !is_pressed && is_btn_hovered(dis.hwndItem);
@@ -2107,7 +2189,7 @@ fn draw_green_issue_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str
 }
 
 /// 判斷設定對話框目前控制項是否與初始快照不同（有未儲存的變更）
-fn settings_is_dirty(hwnd: HWND, st: &SettingsState) -> bool {
+fn settings_is_dirty(hwnd: HWND, st: &SettingsState<'_>) -> bool {
     let init = &st.init;
     // 語系
     let l_idx =
@@ -2176,8 +2258,10 @@ fn settings_is_dirty(hwnd: HWND, st: &SettingsState) -> bool {
         return true;
     }
     // 虧損警示門檻（留空視為 0；格式錯誤視為有變更）
-    let loss_cleaned = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT).replace('%', "");
-    match parse_optional_nonneg_decimal(loss_cleaned.trim()) {
+    let loss_raw = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT);
+    let loss_trimmed = loss_raw.trim();
+    let loss_trimmed = loss_trimmed.strip_suffix('%').unwrap_or(loss_trimmed).trim();
+    match parse_optional_nonneg_decimal(loss_trimmed) {
         Ok(v) => (v - init.loss_alert_pct).abs() > 1e-6,
         Err(()) => true,
     }
@@ -2189,7 +2273,7 @@ unsafe extern "system" fn settings_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsState<'_> };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -2286,6 +2370,7 @@ unsafe extern "system" fn settings_wndproc(
     }
 
     match msg {
+        DM_GETDEFID => ((DC_HASDEFID << 16) | (ID_SET_SAVE as usize)) as LRESULT,
         WM_DRAWITEM => {
             if lparam != 0 {
                 let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
@@ -2409,7 +2494,7 @@ unsafe extern "system" fn settings_wndproc(
                 open_url_in_browser(GITHUB_WIKI_URL);
             } else if id == ID_SET_REPORT_ISSUE {
                 open_url_in_browser(GITHUB_WIKI_URL);
-            } else if id == ID_SET_SAVE {
+            } else if id == ID_SET_SAVE || id == IDOK {
                 let modes = RefreshMode::all();
                 let r_idx = unsafe {
                     SendMessageW(GetDlgItem(hwnd, ID_SET_REFRESH), CB_GETCURSEL, 0, 0)
@@ -2442,8 +2527,9 @@ unsafe extern "system" fn settings_wndproc(
 
                 let dark_mode = is_checked(hwnd, ID_SET_DARK);
                 let always_on_top = is_checked(hwnd, ID_SET_TOP);
-                let loss_cleaned = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT).replace('%', "");
-                let loss_trimmed = loss_cleaned.trim();
+                let loss_raw = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT);
+                let loss_trimmed = loss_raw.trim();
+                let loss_trimmed = loss_trimmed.strip_suffix('%').unwrap_or(loss_trimmed).trim();
                 let loss_val = match parse_optional_nonneg_decimal(loss_trimmed) {
                     Ok(v) if v <= 100.0 => v,
                     Ok(_) => {
@@ -2464,23 +2550,32 @@ unsafe extern "system" fn settings_wndproc(
                     }
                 };
 
-                {
-                    let mut cfg = st.cfg.borrow_mut();
-                    if r_idx < modes.len() {
-                        cfg.refresh_mode = modes[r_idx];
-                    }
-                    cfg.smart_market_hours = smart_market_hours;
-                    cfg.pause_when_minimized = pause_when_minimized;
-                    cfg.include_us_extended = include_us_extended;
-                    cfg.language = language;
-                    cfg.color_scheme = color_scheme;
-                    if o_idx < OPACITY_STEPS.len() {
-                        cfg.opacity = OPACITY_STEPS[o_idx];
-                    }
-                    cfg.dark_mode = dark_mode;
-                    cfg.always_on_top = always_on_top;
-                    cfg.loss_alert_pct = loss_val;
+                let mut new_cfg = st.cfg.borrow().clone();
+                if r_idx < modes.len() {
+                    new_cfg.refresh_mode = modes[r_idx];
                 }
+                new_cfg.smart_market_hours = smart_market_hours;
+                new_cfg.pause_when_minimized = pause_when_minimized;
+                new_cfg.include_us_extended = include_us_extended;
+                new_cfg.language = language;
+                new_cfg.color_scheme = color_scheme;
+                if o_idx < OPACITY_STEPS.len() {
+                    new_cfg.opacity = OPACITY_STEPS[o_idx];
+                }
+                new_cfg.dark_mode = dark_mode;
+                new_cfg.always_on_top = always_on_top;
+                new_cfg.loss_alert_pct = loss_val;
+
+                let save_res = {
+                    let mut cb = st.save_fn.borrow_mut();
+                    cb(&new_cfg)
+                };
+                if let Err((lang, err)) = save_res {
+                    show_save_failed_alert(hwnd, st.dark, lang, &err);
+                    return 0;
+                }
+                *st.cfg.borrow_mut() = new_cfg;
+                st.saved.set(true);
 
                 // 啟用時一律重寫（修正失效路徑）；停用時僅在原本已啟用才移除
                 if st.autostart_supported {
@@ -2488,11 +2583,18 @@ unsafe extern "system" fn settings_wndproc(
                     if (new_autostart || st.initial_autostart != new_autostart)
                         && !set_windows_autostart(new_autostart)
                     {
-                        show_themed_message(hwnd, st.lang.settings_title(), st.lang.autostart_failed(), MsgKind::Warn, st.dark, st.lang);
+                        show_themed_message(
+                            hwnd,
+                            st.lang.settings_title(),
+                            st.lang.autostart_failed(),
+                            MsgKind::Warn,
+                            st.dark,
+                            st.lang,
+                        );
+                        return 0;
                     }
                 }
 
-                st.saved.set(true);
                 st.done.store(true, Ordering::Release);
             } else if id == ID_SET_CANCEL || id == IDCANCEL {
                 // 關閉前若有未儲存的變更，先確認是否捨棄
@@ -2519,6 +2621,7 @@ unsafe extern "system" fn settings_wndproc(
         }
         WM_DESTROY => {
             st.alive.store(false, Ordering::Release);
+            st.done.store(true, Ordering::Release);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -2528,8 +2631,11 @@ unsafe extern "system" fn settings_wndproc(
     }
 }
 
-/// 開啟「設定」對話框（四個分頁：一般 / 外觀 / 刷新 / 關於）
-pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConfig> {
+/// 開啟「設定」對話框（四個分頁：一般 / 外觀 / 刷新 / 關於；儲存時透過 `save_fn` 交易式寫入）
+pub fn open_settings_dialog<F>(parent: HWND, cfg: &mut AppConfig, save_fn: F) -> Option<AppConfig>
+where
+    F: FnMut(&AppConfig) -> Result<(), (Lang, String)>,
+{
     let lang = resolve_lang(cfg.language);
     let dpi = dpi_of(parent);
     let cls_name = to_wide("StockTW_SettingsDlg_v2");
@@ -3228,11 +3334,13 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         alive: Arc::new(AtomicBool::new(true)),
         update_rx: RefCell::new(None),
         download_url: RefCell::new(None),
+        save_fn: RefCell::new(Box::new(save_fn)),
     });
     switch_settings_tab(dlg, &state, 0);
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const SettingsState) as isize);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const SettingsState<'_>) as isize);
+        SetFocus(cb_lang);
     }
 
     run_modal_loop(parent, dlg, &state.done);
@@ -3266,7 +3374,7 @@ struct UpdatePromptState {
     dark: bool,
     dpi: u32,
     font: HFONT,
-    download: bool,
+    download: Cell<bool>,
     done: AtomicBool,
 }
 
@@ -3276,17 +3384,18 @@ unsafe extern "system" fn update_prompt_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut UpdatePromptState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const UpdatePromptState };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let st = unsafe { &mut *ptr };
+    let st = unsafe { &*ptr };
 
     if let Some(res) = st.theme.handle_color_msg(hwnd, msg, wparam) {
         return res;
     }
 
     match msg {
+        DM_GETDEFID => ((DC_HASDEFID << 16) | (ID_UPD_DL as usize)) as LRESULT,
         WM_DRAWITEM => {
             if lparam != 0 {
                 let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
@@ -3310,8 +3419,8 @@ unsafe extern "system" fn update_prompt_wndproc(
         }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
-            if id == ID_UPD_DL {
-                st.download = true;
+            if id == ID_UPD_DL || id == IDOK {
+                st.download.set(true);
                 st.done.store(true, Ordering::Release);
             } else if id == ID_UPD_CLOSE || id == IDCANCEL {
                 st.done.store(true, Ordering::Release);
@@ -3323,6 +3432,7 @@ unsafe extern "system" fn update_prompt_wndproc(
             0
         }
         WM_DESTROY => {
+            st.done.store(true, Ordering::Release);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -3400,7 +3510,7 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
         font,
     );
 
-    create_ctrl(
+    let btn_dl = create_ctrl(
         dlg,
         dpi,
         dark,
@@ -3435,7 +3545,7 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
         dark,
         dpi,
         font,
-        download: false,
+        download: Cell::new(false),
         done: AtomicBool::new(false),
     });
 
@@ -3443,8 +3553,9 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
         SetWindowLongPtrW(
             dlg,
             GWLP_USERDATA,
-            (&mut *state as *mut UpdatePromptState) as isize,
+            (&*state as *const UpdatePromptState) as isize,
         );
+        SetFocus(btn_dl);
     }
 
     run_modal_loop(parent, dlg, &state.done);
@@ -3452,7 +3563,7 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
     unsafe {
         DeleteObject(font as _);
     }
-    state.download
+    state.download.get()
 }
 
 // ============================================================================
@@ -3483,7 +3594,7 @@ const ID_FX_ADD_OK: i32 = 505;
 const ID_FX_ADD_CANCEL: i32 = 506;
 const ID_FX_ADD_QUICK_BASE: i32 = 510;
 
-struct AddFxState {
+struct AddFxState<'a> {
     theme: DlgTheme,
     lang: Lang,
     dark: bool,
@@ -3491,8 +3602,9 @@ struct AddFxState {
     font: HFONT,
     font_sm: HFONT,
     existing_keys: Vec<String>,
-    result: Option<FxPair>,
+    result: RefCell<Option<FxPair>>,
     done: AtomicBool,
+    save_fn: RefCell<Box<dyn FnMut(&FxPair) -> Result<(), (Lang, String)> + 'a>>,
 }
 
 fn combo_sel_index(hwnd: HWND, id: i32) -> usize {
@@ -3521,17 +3633,18 @@ unsafe extern "system" fn add_fx_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AddFxState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AddFxState<'_> };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let st = unsafe { &mut *ptr };
+    let st = unsafe { &*ptr };
 
     if let Some(res) = st.theme.handle_color_msg(hwnd, msg, wparam) {
         return res;
     }
 
     match msg {
+        DM_GETDEFID => ((DC_HASDEFID << 16) | (ID_FX_ADD_OK as usize)) as LRESULT,
         WM_DRAWITEM => {
             if lparam != 0 {
                 let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
@@ -3579,10 +3692,18 @@ unsafe extern "system" fn add_fx_wndproc(
                 if st.existing_keys.iter().any(|k| k == &pair.key()) {
                     set_ctrl_text(hwnd, ID_FX_ADD_HINT, st.lang.fx_err_duplicate());
                 } else {
-                    st.result = Some(pair);
+                    let save_res = {
+                        let mut cb = st.save_fn.borrow_mut();
+                        cb(&pair)
+                    };
+                    if let Err((lang, err)) = save_res {
+                        show_save_failed_alert(hwnd, st.dark, lang, &err);
+                        return 0;
+                    }
+                    *st.result.borrow_mut() = Some(pair);
                     st.done.store(true, Ordering::Release);
                 }
-            } else if id == ID_FX_ADD_OK || id == 1 {
+            } else if id == ID_FX_ADD_OK || id == IDOK {
                 let b_idx = combo_sel_index(hwnd, ID_FX_ADD_BASE).min(COMMON_CURRENCIES.len() - 1);
                 let q_idx = combo_sel_index(hwnd, ID_FX_ADD_QUOTE).min(COMMON_CURRENCIES.len() - 1);
                 let pair = FxPair::new(COMMON_CURRENCIES[b_idx], COMMON_CURRENCIES[q_idx]);
@@ -3591,7 +3712,15 @@ unsafe extern "system" fn add_fx_wndproc(
                 } else if st.existing_keys.iter().any(|k| k == &pair.key()) {
                     set_ctrl_text(hwnd, ID_FX_ADD_HINT, st.lang.fx_err_duplicate());
                 } else {
-                    st.result = Some(pair);
+                    let save_res = {
+                        let mut cb = st.save_fn.borrow_mut();
+                        cb(&pair)
+                    };
+                    if let Err((lang, err)) = save_res {
+                        show_save_failed_alert(hwnd, st.dark, lang, &err);
+                        return 0;
+                    }
+                    *st.result.borrow_mut() = Some(pair);
                     st.done.store(true, Ordering::Release);
                 }
             } else if id == ID_FX_ADD_CANCEL || id == IDCANCEL {
@@ -3604,6 +3733,7 @@ unsafe extern "system" fn add_fx_wndproc(
             0
         }
         WM_DESTROY => {
+            st.done.store(true, Ordering::Release);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -3613,8 +3743,11 @@ unsafe extern "system" fn add_fx_wndproc(
     }
 }
 
-/// 開啟「新增貨幣對」原生對話框，成功回傳 `Some(FxPair)`
-pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
+/// 開啟「新增貨幣對」原生對話框（透過 `save_fn` 交易式寫入；失敗時彈出警示並保留選擇）
+pub fn open_add_fx_dialog<F>(parent: HWND, cfg: &AppConfig, save_fn: F) -> Option<FxPair>
+where
+    F: FnMut(&FxPair) -> Result<(), (Lang, String)>,
+{
     let lang = resolve_lang(cfg.language);
     let dpi = dpi_of(parent);
     let cls_name = to_wide("StockTW_AddFxDlg_v1");
@@ -3805,12 +3938,14 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         font,
         font_sm,
         existing_keys: cfg.fx_watchlist.iter().map(|p| p.key()).collect(),
-        result: None,
+        result: RefCell::new(None),
         done: AtomicBool::new(false),
+        save_fn: RefCell::new(Box::new(save_fn)),
     });
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut *state as *mut AddFxState) as isize);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const AddFxState<'_>) as isize);
+        SetFocus(cb_base);
     }
 
     run_modal_loop(parent, dlg, &state.done);
@@ -3819,7 +3954,7 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         DeleteObject(font as _);
         DeleteObject(font_sm as _);
     }
-    state.result.take()
+    state.result.into_inner()
 }
 
 // ============================================================================
@@ -4025,26 +4160,31 @@ fn recalc_fx_converter(hwnd: HWND, st: &FxConverterState, from_top: bool) {
     let rate = resolve_fx_rate(c1, c2, &st.fx_quotes);
 
     if let Some(r) = rate {
+        let src_txt = get_ctrl_text(hwnd, if from_top { ID_FXC_AMT1 } else { ID_FXC_AMT2 });
+        let parsed = parse_amount_input(&src_txt);
+        let invalid_non_empty = !src_txt.trim().is_empty() && parsed.is_none();
         if from_top {
-            let txt = get_ctrl_text(hwnd, ID_FXC_AMT1);
-            let out = parse_amount_input(&txt)
+            let out = parsed
                 .map(|a| format_converted_amount(a * r, r))
                 .unwrap_or_default();
             set_ctrl_text(hwnd, ID_FXC_AMT2, &out);
         } else {
-            let txt = get_ctrl_text(hwnd, ID_FXC_AMT2);
             let inv_r = 1.0 / r;
-            let out = parse_amount_input(&txt)
+            let out = parsed
                 .map(|a| format_converted_amount(a / r, inv_r))
                 .unwrap_or_default();
             set_ctrl_text(hwnd, ID_FXC_AMT1, &out);
         }
 
-        let info = format!(
-            "{} 1 {c1} = {} {c2}",
-            st.lang.fx_spot_short(),
-            format_fx_rate(r)
-        );
+        let info = if invalid_non_empty {
+            st.lang.fx_invalid_amount().to_string()
+        } else {
+            format!(
+                "{} 1 {c1} = {} {c2}",
+                st.lang.fx_spot_short(),
+                format_fx_rate(r)
+            )
+        };
         set_ctrl_text(hwnd, ID_FXC_INFO, &info);
     } else {
         // 無匯率時清空對應輸出框，不寫入 "--" 污染可編輯輸入欄，改由資訊列提示
@@ -4125,6 +4265,7 @@ unsafe extern "system" fn fx_converter_wndproc(
             0
         }
         WM_DESTROY => {
+            st.done.store(true, Ordering::Release);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -4376,7 +4517,7 @@ struct ErrorDetailState {
     font: HFONT,
     error: String,
     /// 使用者是否按下「重新整理」（供主視窗送 ForceRefresh）
-    refresh: bool,
+    refresh: Cell<bool>,
     done: AtomicBool,
 }
 
@@ -4386,17 +4527,18 @@ unsafe extern "system" fn error_detail_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ErrorDetailState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ErrorDetailState };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let st = unsafe { &mut *ptr };
+    let st = unsafe { &*ptr };
 
     if let Some(res) = st.theme.handle_color_msg(hwnd, msg, wparam) {
         return res;
     }
 
     match msg {
+        DM_GETDEFID => ((DC_HASDEFID << 16) | (ID_ED_REFRESH as usize)) as LRESULT,
         WM_DRAWITEM => {
             if lparam != 0 {
                 let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
@@ -4426,8 +4568,8 @@ unsafe extern "system" fn error_detail_wndproc(
                 if !copy_to_clipboard(&st.error) {
                     show_themed_message(hwnd, st.lang.error_detail_title(), st.lang.copy_failed_msg(), MsgKind::Warn, st.dark, st.lang);
                 }
-            } else if id == ID_ED_REFRESH {
-                st.refresh = true;
+            } else if id == ID_ED_REFRESH || id == IDOK {
+                st.refresh.set(true);
                 st.done.store(true, Ordering::Release);
             } else if id == ID_ED_CLOSE || id == IDCANCEL {
                 st.done.store(true, Ordering::Release);
@@ -4439,6 +4581,7 @@ unsafe extern "system" fn error_detail_wndproc(
             0
         }
         WM_DESTROY => {
+            st.done.store(true, Ordering::Release);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -4589,7 +4732,7 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         dpi,
         font,
         error: err.to_string(),
-        refresh: false,
+        refresh: Cell::new(false),
         done: AtomicBool::new(false),
     });
 
@@ -4597,7 +4740,7 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         SetWindowLongPtrW(
             dlg,
             GWLP_USERDATA,
-            (&mut *state as *mut ErrorDetailState) as isize,
+            (&*state as *const ErrorDetailState) as isize,
         );
         SetFocus(ed_err);
     }
@@ -4608,7 +4751,7 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         DeleteObject(font as _);
         DeleteObject(font_sm as _);
     }
-    state.refresh
+    state.refresh.get()
 }
 
 // ============================================================================
@@ -4672,7 +4815,7 @@ struct MsgBoxState {
     btn_font: HFONT,
     icon_font: HFONT,
     icon_r: RECT,
-    result: MsgResult,
+    result: Cell<MsgResult>,
     done: AtomicBool,
 }
 
@@ -4700,17 +4843,24 @@ unsafe extern "system" fn msgbox_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MsgBoxState };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const MsgBoxState };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let st = unsafe { &mut *ptr };
+    let st = unsafe { &*ptr };
 
     if let Some(res) = st.theme.handle_color_msg(hwnd, msg, wparam) {
         return res;
     }
 
     match msg {
+        DM_GETDEFID => {
+            let def_id = match st.kind {
+                MsgKind::Warn => ID_MSG_OK,
+                MsgKind::Confirm => ID_MSG_NO,
+            };
+            ((DC_HASDEFID << 16) | (def_id as usize)) as LRESULT
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -4773,38 +4923,45 @@ unsafe extern "system" fn msgbox_wndproc(
             0
         }
         WM_DRAWITEM => {
-            let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
-            let id = unsafe { GetDlgCtrlID(dis.hwndItem) as i32 };
-            let primary = match st.kind {
-                MsgKind::Warn => id == ID_MSG_OK,
-                MsgKind::Confirm => id == ID_MSG_NO, // 確認類以「否」為安全預設
-            };
-            draw_msg_button(st, dis, primary);
+            if lparam != 0 {
+                let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                let id = unsafe { GetDlgCtrlID(dis.hwndItem) as i32 };
+                let primary = match st.kind {
+                    MsgKind::Warn => id == ID_MSG_OK,
+                    MsgKind::Confirm => id == ID_MSG_NO, // 確認類以「否」為安全預設
+                };
+                draw_msg_button(st, dis, primary);
+                return 1;
+            }
             0
         }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
-            st.result = match id {
-                ID_MSG_OK => MsgResult::Ok,
+            st.result.set(match id {
+                ID_MSG_OK => match st.kind {
+                    MsgKind::Warn => MsgResult::Ok,
+                    MsgKind::Confirm => MsgResult::No,
+                },
                 ID_MSG_YES => MsgResult::Yes,
                 IDCANCEL => match st.kind {
                     MsgKind::Warn => MsgResult::Ok,   // Esc 關閉警示＝確定
                     MsgKind::Confirm => MsgResult::No, // Esc＝否（安全）
                 },
                 _ => MsgResult::No,
-            };
+            });
             st.done.store(true, Ordering::Release);
             0
         }
         WM_CLOSE => {
-            st.result = match st.kind {
+            st.result.set(match st.kind {
                 MsgKind::Warn => MsgResult::Ok,
                 MsgKind::Confirm => MsgResult::No,
-            };
+            });
             st.done.store(true, Ordering::Release);
             0
         }
         WM_DESTROY => {
+            st.done.store(true, Ordering::Release);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
@@ -4920,18 +5077,17 @@ pub fn show_themed_message(
 
     // 按鈕（owner-draw，邏輯座標）
     let by = buttons_y_l;
-    match kind {
-        MsgKind::Warn => {
-            create_ctrl(dlg, dpi, dark, "BUTTON", "", BS_OWNERDRAW as u32 | WS_TABSTOP,
-                client_w_l - pad_l - btn_w_l, by, btn_w_l, btn_h_l, ID_MSG_OK, btn_font);
-        }
+    let focus_btn = match kind {
+        MsgKind::Warn => create_ctrl(dlg, dpi, dark, "BUTTON", "", BS_OWNERDRAW as u32 | WS_TABSTOP,
+            client_w_l - pad_l - btn_w_l, by, btn_w_l, btn_h_l, ID_MSG_OK, btn_font),
         MsgKind::Confirm => {
-            create_ctrl(dlg, dpi, dark, "BUTTON", "", BS_OWNERDRAW as u32 | WS_TABSTOP,
+            let btn_no = create_ctrl(dlg, dpi, dark, "BUTTON", "", BS_OWNERDRAW as u32 | WS_TABSTOP,
                 client_w_l - pad_l - btn_w_l, by, btn_w_l, btn_h_l, ID_MSG_NO, btn_font);
             create_ctrl(dlg, dpi, dark, "BUTTON", "", BS_OWNERDRAW as u32 | WS_TABSTOP,
                 client_w_l - pad_l - btn_w_l * 2 - gap_l, by, btn_w_l, btn_h_l, ID_MSG_YES, btn_font);
+            btn_no
         }
-    }
+    };
 
     // 圖示徽章座標（實體，供 WM_PAINT 直接繪製）
     let icon_top_l = content_top_l + (body_area_h_l - icon_w_l) / 2;
@@ -4949,15 +5105,16 @@ pub fn show_themed_message(
             right: s(pad_l + icon_w_l),
             bottom: s(icon_top_l + icon_w_l),
         },
-        result: match kind {
+        result: Cell::new(match kind {
             MsgKind::Warn => MsgResult::Ok,
             MsgKind::Confirm => MsgResult::No,
-        },
+        }),
         done: AtomicBool::new(false),
     });
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut *state as *mut MsgBoxState) as isize);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const MsgBoxState) as isize);
+        SetFocus(focus_btn);
     }
 
     run_modal_loop(parent, dlg, &state.done);
@@ -4967,7 +5124,7 @@ pub fn show_themed_message(
         DeleteObject(btn_font as _);
         DeleteObject(icon_font as _);
     }
-    state.result
+    state.result.get()
 }
 
 #[cfg(test)]
@@ -5102,6 +5259,9 @@ mod tests {
         assert!(!is_valid_stock_symbol_format("2330 0050", Market::Tw));
         assert!(!is_valid_stock_symbol_format("AAPL!", Market::Us));
         assert!(!is_valid_stock_symbol_format("蘋果", Market::Us));
+        assert!(!is_valid_stock_symbol_format("...", Market::Tw));
+        assert!(!is_valid_stock_symbol_format("-", Market::Us));
+        assert!(!is_valid_stock_symbol_format("^", Market::Us));
     }
 
     /// 以 GDI DT_CALCRECT 實測字串在指定 DPI/字型大小/字重/可用寬度下的尺寸。
@@ -5260,13 +5420,39 @@ mod tests {
                     dpi, lang, sh, store_chk_h
                 );
 
-                // 7) 新增自選股對話框：線上搜尋按鈕 (w=108) 與雙行驗證狀態列 (406x34, 12px)
+                // 7) 新增自選股對話框：線上搜尋按鈕 (w=108)、頂部提示 (408x20, 12px)、直接加入按鈕 (w=118, 13px) 與雙行驗證狀態列 (406x34, 12px)
                 let search_btn_box = sc(dpi, 108 - 6);
                 let (sb_w, _) = measure(dpi, 13, search_btn_box, lang.btn_search());
                 assert!(
                     sb_w <= search_btn_box,
                     "btn_search 超出 108px 按鈕 @{}dpi {:?}: {} > {}",
                     dpi, lang, sb_w, search_btn_box
+                );
+                let (ap_w, ap_h) = measure(dpi, 12, sc(dpi, 408), lang.add_prompt());
+                assert!(
+                    ap_w <= sc(dpi, 408) && ap_h <= sc(dpi, 20),
+                    "add_prompt 超出 408x20 @{}dpi {:?}: {}x{} > {}x{}",
+                    dpi, lang, ap_w, ap_h, sc(dpi, 408), sc(dpi, 20)
+                );
+                let add_direct_box = sc(dpi, 118 - 6);
+                let (ad_w, _) = measure(dpi, 13, add_direct_box, lang.btn_add_direct());
+                assert!(
+                    ad_w <= add_direct_box,
+                    "btn_add_direct 超出 118px 按鈕 @{}dpi {:?}: {} > {}",
+                    dpi, lang, ad_w, add_direct_box
+                );
+                let rep_box = sc(dpi, 78 - 6);
+                let (rep_w, _) = measure(dpi, 12, rep_box, lang.btn_report_issue());
+                assert!(
+                    rep_w <= rep_box,
+                    "ID_SET_REPORT_ISSUE 超出 78px 按鈕 @{}dpi {:?}: {} > {}",
+                    dpi, lang, rep_w, rep_box
+                );
+                let (_, dpapi_h) = measure(dpi, 12, sc(dpi, 408), lang.dpapi_encrypted_note());
+                assert!(
+                    dpapi_h <= sc(dpi, 34),
+                    "dpapi_encrypted_note 超出 408x34 @{}dpi {:?}: {} > {}",
+                    dpi, lang, dpapi_h, sc(dpi, 34)
                 );
                 let add_status_h = sc(dpi, 34);
                 let search_conn_err =

@@ -10,8 +10,9 @@ use crate::detail_window::{
     open_stock_detail_window, take_pending_pos_saves,
 };
 use crate::dialogs::{
-    open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog, open_error_detail_dialog,
-    open_fx_converter_dialog, open_settings_dialog, open_update_prompt_dialog,
+    open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog_with_save,
+    open_error_detail_dialog, open_fx_converter_dialog, open_settings_dialog,
+    open_update_prompt_dialog, show_save_failed_alert,
 };
 use crate::i18n::{Lang, QuoteError, UpdateError, resolve_lang};
 use crate::market_hours::{TradingPeriod, UsPhase, resolve_tw_open, resolve_us_phase};
@@ -47,25 +48,23 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_DELETE,
-    VK_DOWN, VK_E, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    IsWindowEnabled, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_BACK, VK_DELETE, VK_DOWN, VK_E, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
     HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENWSE,
-    IDC_SIZENS, IDC_SIZEWE, IMAGE_ICON, IsWindow, LWA_ALPHA,
-    LoadCursorW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW,
-    WS_POPUP,
+    IDC_SIZENS, IDC_SIZEWE, IMAGE_ICON, IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW, LoadImageW,
+    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENABLE,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const WM_APP_AUTO_UPDATE: u32 = WM_APP + 2;
@@ -180,6 +179,10 @@ const CMD_CTX_DELETE: u32 = 1005;
 
 // ── 鍵盤無障礙純邏輯 helper（抽離以便單元測試，避免在 WNDPROC 內難以驗證）──
 
+fn norm_zero_pct(pct: f64) -> f64 {
+    if pct.abs() < 0.005 { 0.0 } else { pct }
+}
+
 /// 計算 ↑/↓ 後的鍵盤焦點索引（以 visible_indices() 的 nth 表示）。
 /// len==0（空清單）→ None；首次按鍵（cur=None）→ ↑ 取最後、↓ 取第一。
 fn next_kbd_focus(cur: Option<usize>, len: usize, up: bool) -> Option<usize> {
@@ -196,7 +199,7 @@ fn next_kbd_focus(cur: Option<usize>, len: usize, up: bool) -> Option<usize> {
         }
         Some(i) => {
             if up {
-                i.saturating_sub(1)
+                i.min(len - 1).saturating_sub(1)
             } else {
                 (i + 1).min(len - 1)
             }
@@ -346,6 +349,7 @@ struct AppState {
     tw_period: Option<TradingPeriod>,
     us_period: Option<TradingPeriod>,
     update_rx: Option<Receiver<Result<UpdateCheckResult, UpdateError>>>,
+    pending_auto_update: Option<(String, String)>,
     fonts: FontSet,
 
     // 捲動、懸停與拖曳排序狀態
@@ -379,6 +383,16 @@ impl AppState {
     /// 邏輯像素換算為實體 DPI 像素
     fn sc(&self, px: i32) -> i32 {
         ((px as f32) * (self.fonts.dpi as f32) / 96.0).round() as i32
+    }
+
+    fn card_height(&self, is_compact: bool, has_pnl: bool) -> i32 {
+        self.sc(if is_compact {
+            if has_pnl { 72 } else { 48 }
+        } else if has_pnl {
+            78
+        } else {
+            54
+        })
     }
 
     fn save_and_sync(&self) {
@@ -488,7 +502,7 @@ impl AppState {
 
     /// 記錄目前可視螢幕內的視窗幾何位置與邏輯尺寸
     fn capture_geometry(&mut self) {
-        if self.last_minimized {
+        if self.last_minimized || unsafe { IsZoomed(self.hwnd) != 0 } {
             return;
         }
         unsafe {
@@ -1094,6 +1108,7 @@ impl AppState {
                         Market::Tw => ("TWD", 0),
                         Market::Us => ("USD", 2),
                     };
+                    let pct = norm_zero_pct(pct);
                     let sign = if p > 0.0 { "+" } else { "" };
                     let summary_txt = format!(
                         "{}  |  {cur_code} {sign}{} ({sign}{pct:.2}%)",
@@ -1364,13 +1379,13 @@ impl AppState {
                             let name_right = if let Some(q) = quote {
                                 let pcol = self.price_color(Market::Tw, q.change);
                                 let sign = if q.change_percent > 0.0 { "+" } else { "" };
+                                let chg_pct = norm_zero_pct(q.change_percent);
                                 let chg_str = if is_compact {
-                                    format!("{sign}{:.2}%", q.change_percent)
+                                    format!("{sign}{chg_pct:.2}%")
                                 } else {
                                     format!(
-                                        "{} ({sign}{:.2}%)",
+                                        "{} ({sign}{chg_pct:.2}%)",
                                         format_fx_change(q.change, q.rate),
-                                        q.change_percent
                                     )
                                 };
                                 let max_chg_w =
@@ -1457,7 +1472,7 @@ impl AppState {
                     .get(&item.key())
                     .and_then(|q| item.pnl(q.price))
                     .is_some();
-                let card_h = self.sc(if has_pnl { 78 } else { 54 });
+                let card_h = self.card_height(is_compact, has_pnl);
                 total_h += card_h + gap;
             }
             let view_h = (list_bottom - list_top).max(1);
@@ -1515,13 +1530,7 @@ impl AppState {
                     let item = &self.config.watchlist[idx];
                     let quote = self.quotes.get(&item.key());
                     let has_pnl = quote.and_then(|q| item.pnl(q.price)).is_some();
-                    let card_h = self.sc(if is_compact {
-                        if has_pnl { 72 } else { 48 }
-                    } else if has_pnl {
-                        78
-                    } else {
-                        54
-                    });
+                    let card_h = self.card_height(is_compact, has_pnl);
                     // 快取此可見卡的矩形（供鍵盤焦點捲動定位，不受是否繪製影響）
                     self.kbd_cards.push(RECT {
                         left: pad,
@@ -1684,10 +1693,10 @@ impl AppState {
 
                             let c_sign = if q.change > 0.0 { "+" } else { "" };
                             let pct_sign = if q.change_percent > 0.0 { "+" } else { "" };
+                            let chg_pct = norm_zero_pct(q.change_percent);
                             let chg_str = format!(
-                                "{c_sign}{} ({pct_sign}{:.2}%)",
+                                "{c_sign}{} ({pct_sign}{chg_pct:.2}%)",
                                 format_number(q.change, 2),
-                                q.change_percent
                             );
                             let max_chg_w =
                                 ((card_r.right - card_r.left) * 58 / 100).max(self.sc(72));
@@ -1736,15 +1745,16 @@ impl AppState {
                                 let row3_bot = card_r.bottom - self.sc(4);
                                 let is_loss_alert =
                                     self.config.loss_alert_pct > 0.0 && pct <= -self.config.loss_alert_pct;
+                                let disp_pct = norm_zero_pct(pct);
                                 let format_pnl = |amt: String| {
                                     if is_loss_alert {
                                         format!(
-                                            "⚠ {} {p_sign}{amt} ({p_sign}{pct:.2}%)",
+                                            "⚠ {} {p_sign}{amt} ({p_sign}{disp_pct:.2}%)",
                                             lang.label_pnl(),
                                         )
                                     } else {
                                         format!(
-                                            "{} {p_sign}{amt} ({p_sign}{pct:.2}%)",
+                                            "{} {p_sign}{amt} ({p_sign}{disp_pct:.2}%)",
                                             lang.label_pnl(),
                                         )
                                     }
@@ -2386,10 +2396,6 @@ fn apply_window_style(cell: &RefCell<AppState>, resize_to_mode: bool) {
     update_floating_region(cell);
 }
 
-fn show_save_failed_alert(hwnd: HWND, dark: bool, lang: Lang, err: &str) {
-    crate::dialogs::show_themed_message(hwnd, "Stock TW", &lang.save_failed_msg(err), crate::dialogs::MsgKind::Warn, dark, lang);
-}
-
 fn open_edit_position(cell: &RefCell<AppState>, idx: usize) {
     let params = {
         let st = cell.borrow();
@@ -2402,27 +2408,19 @@ fn open_edit_position(cell: &RefCell<AppState>, idx: usize) {
         return;
     };
     let target_key = item.key();
-    if let Some((shares, cost)) = open_edit_position_dialog(hwnd, &item, cur_price, &cfg) {
-        if unsafe { IsWindow(hwnd) } == 0 {
-            return;
+    open_edit_position_dialog_with_save(hwnd, &item, cur_price, &cfg, |shares, cost| {
+        let mut st = cell.borrow_mut();
+        let prev_cfg = st.config.clone();
+        if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == target_key) {
+            target.shares = shares;
+            target.avg_cost = cost;
+            let res = st.try_save_and_sync_or_rollback(prev_cfg);
+            st.repaint();
+            res
+        } else {
+            Ok(())
         }
-        let save_err = {
-            let mut st = cell.borrow_mut();
-            let prev_cfg = st.config.clone();
-            if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == target_key) {
-                target.shares = shares;
-                target.avg_cost = cost;
-                let res = st.try_save_and_sync_or_rollback(prev_cfg);
-                st.repaint();
-                res.err()
-            } else {
-                None
-            }
-        };
-        if let Some((lang, err)) = save_err {
-            show_save_failed_alert(hwnd, cfg.dark_mode, lang, &err);
-        }
-    }
+    });
 }
 
 fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
@@ -2739,24 +2737,41 @@ unsafe extern "system" fn main_wndproc(
         WM_APP_AUTO_UPDATE => {
             let prompt_info = {
                 let mut st = cell.borrow_mut();
-                st.update_rx.take().and_then(|rx| {
-                    if let Ok(Ok(info)) = rx.try_recv() {
-                        st.config.last_update_check = Utc::now().timestamp();
-                        st.config.save();
-                        if info.has_update {
-                            Some((info.latest_version, info.download_url, st.config.clone()))
+                if let Some((latest_version, download_url)) = st.pending_auto_update.take() {
+                    Some((latest_version, download_url, st.config.clone()))
+                } else {
+                    st.update_rx.take().and_then(|rx| {
+                        if let Ok(Ok(info)) = rx.try_recv() {
+                            st.config.last_update_check = Utc::now().timestamp();
+                            st.config.save();
+                            if info.has_update {
+                                Some((info.latest_version, info.download_url, st.config.clone()))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
-                    } else {
-                        None
-                    }
-                })
+                    })
+                }
             };
-            if let Some((latest_version, download_url, cfg_copy)) = prompt_info
-                && open_update_prompt_dialog(hwnd, &cfg_copy, &latest_version) {
+            if let Some((latest_version, download_url, cfg_copy)) = prompt_info {
+                if unsafe { IsWindowEnabled(hwnd) } == 0 {
+                    cell.borrow_mut().pending_auto_update = Some((latest_version, download_url));
+                    return 0;
+                }
+                if open_update_prompt_dialog(hwnd, &cfg_copy, &latest_version) {
                     open_url_in_browser(&download_url);
                 }
+            }
+            0
+        }
+        WM_ENABLE => {
+            if wparam != 0 && cell.try_borrow().is_ok_and(|st| st.pending_auto_update.is_some()) {
+                unsafe {
+                    PostMessageW(hwnd, WM_APP_AUTO_UPDATE, 0, 0);
+                }
+            }
             0
         }
         WM_APP_DETAIL_POS_SAVED => {
@@ -3189,83 +3204,63 @@ unsafe extern "system" fn main_wndproc(
                         (st.config.market_filter == MarketFilter::FxOnly, st.config.clone())
                     };
                     if is_fx {
-                        if let Some(pair) = open_add_fx_dialog(hwnd, &cfg_copy) {
-                            if unsafe { IsWindow(hwnd) } == 0 {
-                                return 0;
-                            }
+                        open_add_fx_dialog(hwnd, &cfg_copy, |pair| {
                             let k = pair.key();
-                            let save_err = {
-                                let mut st = cell.borrow_mut();
-                                if !st.config.fx_watchlist.iter().any(|x| x.key() == k) {
-                                    let prev_cfg = st.config.clone();
-                                    st.config.fx_watchlist.push(pair);
-                                    let res = st.try_save_and_sync_or_rollback(prev_cfg);
-                                    st.repaint();
-                                    res.err()
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some((lang, err)) = save_err {
-                                show_save_failed_alert(hwnd, cfg_copy.dark_mode, lang, &err);
+                            let mut st = cell.borrow_mut();
+                            if st.config.fx_watchlist.iter().any(|x| x.key() == k) {
+                                return Ok(());
                             }
-                        }
+                            let prev_cfg = st.config.clone();
+                            st.config.fx_watchlist.push(pair.clone());
+                            let res = st.try_save_and_sync_or_rollback(prev_cfg);
+                            st.repaint();
+                            res
+                        });
                     } else {
-                        let added = open_add_stock_dialog(hwnd, &cfg_copy);
-                        if !added.is_empty() && unsafe { IsWindow(hwnd) } != 0 {
-                            let save_err = {
-                                let mut st = cell.borrow_mut();
-                                let prev_cfg = st.config.clone();
-                                for item in added {
-                                    let k = item.key();
-                                    if !st.config.watchlist.iter().any(|x| x.key() == k) {
-                                        st.config.watchlist.push(item);
-                                    }
-                                }
-                                let res = st.try_save_and_sync_or_rollback(prev_cfg);
-                                st.repaint();
-                                res.err()
-                            };
-                            if let Some((lang, err)) = save_err {
-                                show_save_failed_alert(hwnd, cfg_copy.dark_mode, lang, &err);
+                        open_add_stock_dialog(hwnd, &cfg_copy, |item| {
+                            let k = item.key();
+                            let mut st = cell.borrow_mut();
+                            if st.config.watchlist.iter().any(|x| x.key() == k) {
+                                return Ok(());
                             }
-                        }
+                            let prev_cfg = st.config.clone();
+                            st.config.watchlist.push(item.clone());
+                            let res = st.try_save_and_sync_or_rollback(prev_cfg);
+                            st.repaint();
+                            res
+                        });
                     }
                 }
                 Some(HitTarget::Settings) => {
                     let mut cfg_copy = cell.borrow().config.clone();
                     let prev_check = cfg_copy.last_update_check;
-                    if let Some(new_cfg) = open_settings_dialog(hwnd, &mut cfg_copy) {
-                        if unsafe { IsWindow(hwnd) } == 0 {
-                            return 0;
+                    let saved_cfg = open_settings_dialog(hwnd, &mut cfg_copy, |new_cfg| {
+                        let mut st = cell.borrow_mut();
+                        let prev_cfg = st.config.clone();
+                        // 僅合併設定對話框可編輯欄位，保留自選清單與視窗位置記憶
+                        st.config.dark_mode = new_cfg.dark_mode;
+                        st.config.opacity = new_cfg.opacity;
+                        st.config.color_scheme = new_cfg.color_scheme;
+                        st.config.language = new_cfg.language;
+                        st.config.refresh_mode = new_cfg.refresh_mode;
+                        st.config.smart_market_hours = new_cfg.smart_market_hours;
+                        st.config.pause_when_minimized = new_cfg.pause_when_minimized;
+                        st.config.include_us_extended = new_cfg.include_us_extended;
+                        st.config.loss_alert_pct = new_cfg.loss_alert_pct;
+                        st.config.always_on_top = new_cfg.always_on_top;
+                        st.config.last_update_check = new_cfg.last_update_check;
+                        let res = st.try_save_and_sync_or_rollback(prev_cfg);
+                        st.repaint();
+                        res
+                    });
+                    if saved_cfg.is_some() {
+                        if unsafe { IsWindow(hwnd) } != 0 {
+                            apply_window_style(cell, false);
+                            cell.borrow().repaint();
                         }
-                        let save_res = {
-                            let mut st = cell.borrow_mut();
-                            let prev_cfg = st.config.clone();
-                            // 僅合併設定對話框可編輯欄位，保留自選清單與視窗位置記憶
-                            st.config.dark_mode = new_cfg.dark_mode;
-                            st.config.opacity = new_cfg.opacity;
-                            st.config.color_scheme = new_cfg.color_scheme;
-                            st.config.language = new_cfg.language;
-                            st.config.refresh_mode = new_cfg.refresh_mode;
-                            st.config.smart_market_hours = new_cfg.smart_market_hours;
-                            st.config.pause_when_minimized = new_cfg.pause_when_minimized;
-                            st.config.include_us_extended = new_cfg.include_us_extended;
-                            st.config.loss_alert_pct = new_cfg.loss_alert_pct;
-                            st.config.always_on_top = new_cfg.always_on_top;
-                            st.config.last_update_check = new_cfg.last_update_check;
-                            st.try_save_and_sync_or_rollback(prev_cfg)
-                        };
-                        match save_res {
-                            Ok(()) => {
-                                apply_window_style(cell, false);
-                                cell.borrow().repaint();
-                            }
-                            Err((lang, err)) => {
-                                show_save_failed_alert(hwnd, new_cfg.dark_mode, lang, &err);
-                            }
-                        }
-                    } else if cfg_copy.last_update_check != prev_check {
+                    } else if cfg_copy.last_update_check != prev_check
+                        && unsafe { IsWindow(hwnd) } != 0
+                    {
                         let mut st = cell.borrow_mut();
                         st.config.last_update_check = cfg_copy.last_update_check;
                         st.config.save();
@@ -3502,6 +3497,7 @@ pub fn run_win32_app() {
             tw_period: None,
             us_period: None,
             update_rx: None,
+            pending_auto_update: None,
             fonts,
             scroll_y: 0,
             max_scroll: 0,
@@ -3672,6 +3668,11 @@ mod tests {
         assert_eq!(next_kbd_focus(Some(0), 3, true), Some(0)); // 頂端再上 -> 停在 0
         assert_eq!(next_kbd_focus(Some(2), 3, false), Some(2)); // 底端再下 -> 停在最後
         assert_eq!(next_kbd_focus(Some(1), 3, false), Some(2));
+        // 超出目前長度之索引先夾住再減 1
+        assert_eq!(next_kbd_focus(Some(5), 3, true), Some(1));
+        assert_eq!(norm_zero_pct(-0.004), 0.0);
+        assert!(!norm_zero_pct(-0.004).is_sign_negative());
+        assert_eq!(norm_zero_pct(-0.01), -0.01);
     }
 
     #[test]
