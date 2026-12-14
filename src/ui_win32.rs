@@ -6,14 +6,14 @@
 
 use crate::config::{AppConfig, ConfigLoadIssue, FxPair, Market, MarketFilter, ViewMode, WindowRect};
 use crate::detail_window::{
-    WM_APP_DETAIL_POS_SAVED, close_all_detail_windows, open_stock_detail_window,
-    take_pending_pos_saves,
+    WM_APP_DETAIL_POS_SAVED, close_all_detail_windows, notify_detail_windows_config_changed,
+    open_stock_detail_window, take_pending_pos_saves,
 };
 use crate::dialogs::{
     open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog, open_error_detail_dialog,
     open_fx_converter_dialog, open_settings_dialog, open_update_prompt_dialog,
 };
-use crate::i18n::{Lang, resolve_lang};
+use crate::i18n::{Lang, QuoteError, UpdateError, resolve_lang};
 use crate::market_hours::{TradingPeriod, UsPhase, resolve_tw_open, resolve_us_phase};
 use crate::quote::{FxQuoteData, QuoteData, format_fx_change, format_fx_rate};
 use crate::updater::{
@@ -341,11 +341,11 @@ struct AppState {
     fx_quotes: HashMap<String, FxQuoteData>,
     worker: Option<QuoteWorker>,
     worker_status: WorkerStatus,
-    error_text: Option<String>,
+    last_error: Option<QuoteError>,
     last_updated_hms: Option<String>,
     tw_period: Option<TradingPeriod>,
     us_period: Option<TradingPeriod>,
-    update_rx: Option<Receiver<Result<UpdateCheckResult, String>>>,
+    update_rx: Option<Receiver<Result<UpdateCheckResult, UpdateError>>>,
     fonts: FontSet,
 
     // 捲動、懸停與拖曳排序狀態
@@ -357,6 +357,7 @@ struct AppState {
     dragging_idx: Option<usize>,
     dragging_fx_idx: Option<usize>,
     drag_dirty: bool,
+    drag_prev_cfg: Option<AppConfig>,
     tracking_mouse: bool,
     last_minimized: bool,
     is_focused: bool,
@@ -387,18 +388,20 @@ impl AppState {
         }
     }
 
-    /// 交易式寫入設定檔：成功則同步給背景 Worker，失敗則立即回滾為 `prev_cfg` 並回傳錯誤訊息
+    /// 交易式寫入設定檔：成功則同步給背景 Worker 與詳情子視窗，失敗則立即回滾為 `prev_cfg` 並回傳錯誤訊息
     fn try_save_and_sync_or_rollback(&mut self, prev_cfg: AppConfig) -> Result<(), (Lang, String)> {
         match self.config.try_save() {
             Ok(()) => {
                 if let Some(w) = &self.worker {
                     let _ = w.tx.send(WorkerCommand::UpdateConfig(self.config.clone()));
                 }
+                notify_detail_windows_config_changed(&self.config);
                 Ok(())
             }
-            Err(err) => {
+            Err(save_err) => {
                 self.config = prev_cfg;
-                Err((self.lang(), err))
+                let lang = self.lang();
+                Err((lang, save_err.describe(lang)))
             }
         }
     }
@@ -409,18 +412,54 @@ impl AppState {
         }
     }
 
-    /// 結束拖曳排序狀態；若拖曳期間有實際調整順序，於此時一次性存檔並同步
-    fn end_drag(&mut self) {
+    /// 結束拖曳排序狀態；若拖曳期間有實際調整順序，於此時一次性交易式存檔並同步（失敗則回滾）
+    fn end_drag(&mut self) -> Option<(Lang, String)> {
         let was_dragging = self.dragging_idx.is_some() || self.dragging_fx_idx.is_some();
+        let prev_cfg = self.drag_prev_cfg.take();
         self.dragging_idx = None;
         self.dragging_fx_idx = None;
-        if self.drag_dirty {
+        let err = if self.drag_dirty {
             self.drag_dirty = false;
-            self.save_and_sync();
-        }
+            self.try_save_and_sync_or_rollback(prev_cfg.unwrap_or_else(|| self.config.clone()))
+                .err()
+        } else {
+            None
+        };
         if was_dragging {
             self.repaint();
         }
+        err
+    }
+
+    /// 取消進行中的拖曳排序，還原拖曳前順序並釋放滑鼠捕獲；若有取消回傳 `true`
+    fn cancel_drag(&mut self) -> bool {
+        if self.dragging_idx.is_none() && self.dragging_fx_idx.is_none() {
+            return false;
+        }
+        self.dragging_idx = None;
+        self.dragging_fx_idx = None;
+        self.drag_dirty = false;
+        if let Some(prev) = self.drag_prev_cfg.take() {
+            self.config = prev;
+        }
+        unsafe {
+            ReleaseCapture();
+        }
+        self.repaint();
+        true
+    }
+
+    fn stock_delete_info(&self, idx: usize) -> Option<(String, String, String, bool)> {
+        let item = self.config.watchlist.get(idx)?;
+        let key = item.key();
+        let name = self
+            .quotes
+            .get(&key)
+            .map(|q| q.display_name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&item.name)
+            .to_string();
+        Some((key, item.symbol.clone(), name, item.has_position()))
     }
 
     /// 僅在「標準模式且視窗為聚焦（未最小化）狀態」下防止電腦與螢幕進入休眠
@@ -512,7 +551,7 @@ impl AppState {
                     if name_updated {
                         self.config.save();
                     }
-                    self.error_text = None;
+                    self.last_error = None;
                 }
                 WorkerEvent::FxUpdated(quotes) => {
                     if !quotes.is_empty() {
@@ -521,7 +560,7 @@ impl AppState {
                     for (k, q) in quotes {
                         self.fx_quotes.insert(k, q);
                     }
-                    self.error_text = None;
+                    self.last_error = None;
                 }
                 WorkerEvent::MarketPeriods { tw, us } => {
                     self.tw_period = tw;
@@ -530,11 +569,11 @@ impl AppState {
                 WorkerEvent::Status(s) => {
                     self.worker_status = s;
                     if matches!(s, WorkerStatus::Updated | WorkerStatus::IdleClosed) {
-                        self.error_text = None;
+                        self.last_error = None;
                     }
                 }
                 WorkerEvent::Error(e) => {
-                    self.error_text = Some(e);
+                    self.last_error = Some(e);
                 }
             }
         }
@@ -577,7 +616,7 @@ impl AppState {
         } else if self.config.dark_mode {
             rgb(52, 211, 130)
         } else {
-            rgb(20, 145, 78)
+            rgb(16, 128, 68)
         }
     }
 
@@ -1049,7 +1088,7 @@ impl AppState {
                     let sum_col = if dark {
                         rgb(250, 204, 72)
                     } else {
-                        rgb(180, 118, 8)
+                        rgb(146, 92, 6)
                     };
                     let (cur_code, dec) = match active_market {
                         Market::Tw => ("TWD", 0),
@@ -1150,7 +1189,7 @@ impl AppState {
 
             if self.config.market_filter == MarketFilter::FxOnly {
                 let fx_badge_bg = if dark { rgb(18, 72, 64) } else { rgb(209, 250, 229) };
-                let fx_badge_fg = if dark { rgb(52, 211, 153) } else { rgb(5, 150, 105) };
+                let fx_badge_fg = if dark { rgb(52, 211, 153) } else { rgb(6, 110, 78) };
                 let gap = self.sc(if is_compact { 6 } else { 7 });
                 let card_h = self.sc(if is_compact { 48 } else { 54 });
                 let total_h = (self.config.fx_watchlist.len() as i32) * (card_h + gap);
@@ -2002,9 +2041,9 @@ impl AppState {
                 let status_owned;
                 let status_str = if config_readonly {
                     lang.status_config_readonly()
-                } else if let Some(err) = &self.error_text {
+                } else if let Some(err) = &self.last_error {
                     // 錯誤時將「點擊查看詳情」前置，確保過長錯誤訊息省略時仍可辨識操作入口
-                    status_owned = format!("⚠ [{}] {}", lang.hint_view_error(), err);
+                    status_owned = format!("⚠ [{}] {}", lang.hint_view_error(), err.summary(lang));
                     status_owned.as_str()
                 } else {
                     match self.worker_status {
@@ -2023,8 +2062,8 @@ impl AppState {
                 };
                 let status_col = if config_readonly {
                     if dark { rgb(245, 158, 11) } else { rgb(180, 83, 9) }
-                } else if self.error_text.is_some() {
-                    rgb(245, 130, 100)
+                } else if self.last_error.is_some() {
+                    if dark { rgb(245, 130, 100) } else { rgb(185, 45, 20) }
                 } else {
                     text_muted
                 };
@@ -2046,7 +2085,7 @@ impl AppState {
                 // 有鍵盤焦點（且無錯誤、非唯讀）時，左側改顯示鍵盤操作提示（左列較寬，避免截斷）
                 let show_kbd_hint = should_show_kbd_hint(
                     config_readonly,
-                    self.error_text.is_some(),
+                    self.last_error.is_some(),
                     self.kbd_focus.is_some(),
                 );
                 let left_text = if show_kbd_hint {
@@ -2063,7 +2102,7 @@ impl AppState {
                     DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
                 );
                 // 有錯誤時，狀態列左側可點擊開啟「錯誤詳情」
-                if !config_readonly && self.error_text.is_some() {
+                if !config_readonly && self.last_error.is_some() {
                     self.hits.push(HitRect {
                         rect: left_r,
                         target: HitTarget::ErrorDetail,
@@ -2440,28 +2479,21 @@ fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
         return;
     }
 
-    let save_err = {
-        let mut st = cell.borrow_mut();
-        let Some(cur_idx) = st.config.watchlist.iter().position(|i| i.key() == target_key) else {
-            return;
+    if cmd == CMD_CTX_DELETE {
+        let info_opt = {
+            let st = cell.borrow();
+            st.config
+                .watchlist
+                .iter()
+                .position(|i| i.key() == target_key)
+                .and_then(|cur_idx| st.stock_delete_info(cur_idx))
         };
-        if cmd == CMD_CTX_DELETE {
-            let prev_cfg = st.config.clone();
-            st.config.watchlist.remove(cur_idx);
-            let res = st.try_save_and_sync_or_rollback(prev_cfg);
-            if res.is_ok() {
-                st.hover_card = None;
-                st.hover_target = None;
-                st.hits.clear();
-            }
-            st.repaint();
-            res.err()
-        } else {
-            None
+        if let Some((key, sym, name, has_pos)) = info_opt
+            && confirm_delete_stock(hwnd, dark, lang, &sym, &name, has_pos)
+            && unsafe { IsWindow(hwnd) } != 0
+        {
+            delete_watch_item(cell, &key);
         }
-    };
-    if let Some((lang, err)) = save_err {
-        show_save_failed_alert(hwnd, dark, lang, &err);
     }
 }
 
@@ -2536,17 +2568,20 @@ fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
         return;
     }
 
-    let save_err = {
-        let mut st = cell.borrow_mut();
-        let Some(cur_idx) = st
-            .config
-            .fx_watchlist
-            .iter()
-            .position(|p| p.key() == target_key)
-        else {
+    if cmd == CMD_FX_CTX_DELETE {
+        if !confirm_delete_fx(hwnd, dark, lang, &target_key) || unsafe { IsWindow(hwnd) } == 0 {
             return;
-        };
-        if cmd == CMD_FX_CTX_DELETE {
+        }
+        let save_err = {
+            let mut st = cell.borrow_mut();
+            let Some(cur_idx) = st
+                .config
+                .fx_watchlist
+                .iter()
+                .position(|p| p.key() == target_key)
+            else {
+                return;
+            };
             let prev_cfg = st.config.clone();
             st.config.fx_watchlist.remove(cur_idx);
             let res = st.try_save_and_sync_or_rollback(prev_cfg);
@@ -2557,12 +2592,10 @@ fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
             }
             st.repaint();
             res.err()
-        } else {
-            None
+        };
+        if let Some((lang, err)) = save_err {
+            show_save_failed_alert(hwnd, dark, lang, &err);
         }
-    };
-    if let Some((lang, err)) = save_err {
-        show_save_failed_alert(hwnd, dark, lang, &err);
     }
 }
 
@@ -2577,7 +2610,7 @@ fn switch_market_filter(cell: &RefCell<AppState>, f: MarketFilter) {
     st.hover_card = None;
     st.hover_target = None;
     st.hits.clear();
-    st.error_text = None;
+    st.last_error = None;
     // 分頁切換後可見清單不同，清除鍵盤焦點
     st.kbd_focus = None;
     let needs_initial = match f {
@@ -2610,10 +2643,35 @@ fn trigger_force_refresh(cell: &RefCell<AppState>) {
     st.repaint();
 }
 
-/// 刪除自選股前跳出主題確認框；回傳 `true` 表示確認刪除
-fn confirm_delete_item(hwnd: HWND, dark: bool, lang: Lang) -> bool {
-    crate::dialogs::show_themed_message(hwnd, "Stock TW", lang.ctx_delete(), crate::dialogs::MsgKind::Confirm, dark, lang)
-        == crate::dialogs::MsgResult::Yes
+/// 刪除自選股前跳出主題確認框（含標的代碼／名稱與持股提醒）；回傳 `true` 表示確認刪除
+fn confirm_delete_stock(
+    hwnd: HWND,
+    dark: bool,
+    lang: Lang,
+    sym: &str,
+    name: &str,
+    has_pos: bool,
+) -> bool {
+    crate::dialogs::show_themed_message(
+        hwnd,
+        lang.ctx_delete(),
+        &lang.confirm_delete_stock_msg(sym, name, has_pos),
+        crate::dialogs::MsgKind::Confirm,
+        dark,
+        lang,
+    ) == crate::dialogs::MsgResult::Yes
+}
+
+/// 刪除匯率貨幣對前跳出主題確認框；回傳 `true` 表示確認刪除
+fn confirm_delete_fx(hwnd: HWND, dark: bool, lang: Lang, pair_key: &str) -> bool {
+    crate::dialogs::show_themed_message(
+        hwnd,
+        lang.ctx_fx_delete(),
+        &lang.confirm_delete_fx_msg(pair_key),
+        crate::dialogs::MsgKind::Confirm,
+        dark,
+        lang,
+    ) == crate::dialogs::MsgResult::Yes
 }
 
 /// 以 key 交易式刪除自選股（與右鍵選單 CMD_CTX_DELETE 相同：失敗回滾並彈窗）
@@ -2790,30 +2848,36 @@ unsafe extern "system" fn main_wndproc(
                 }
                 VK_DELETE | VK_BACK => {
                     if let Some(nth) = cur {
-                        // 先取 key（單次借用），再離開借用後才彈確認框（避免跨 RefCell 借用重入）
-                        let key_opt = {
+                        // 先取股票資訊（單次借用），離開借用後才彈確認框（避免跨 RefCell 借用重入）
+                        let info_opt = {
                             let st = cell.borrow();
                             st.visible_indices()
                                 .get(nth)
-                                .and_then(|&i| st.config.watchlist.get(i))
-                                .map(|it| it.key())
+                                .copied()
+                                .and_then(|idx| {
+                                    st.stock_delete_info(idx).map(|(key, sym, name, has_pos)| {
+                                        (st.hwnd, st.config.dark_mode, st.lang(), key, sym, name, has_pos)
+                                    })
+                                })
                         };
-                        if let Some(key) = key_opt {
-                            let (hwnd2, dark, lang) = {
-                                let st = cell.borrow();
-                                (st.hwnd, st.config.dark_mode, st.lang())
-                            };
-                            if confirm_delete_item(hwnd2, dark, lang) {
-                                delete_watch_item(cell, &key);
-                            }
+                        if let Some((hwnd2, dark, lang, key, sym, name, has_pos)) = info_opt
+                            && confirm_delete_stock(hwnd2, dark, lang, &sym, &name, has_pos)
+                            && unsafe { IsWindow(hwnd2) } != 0
+                        {
+                            delete_watch_item(cell, &key);
                         }
                     }
                     0
                 }
-                VK_ESCAPE => unsafe {
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                VK_ESCAPE => {
+                    if cell.borrow_mut().cancel_drag() {
+                        return 0;
+                    }
+                    unsafe {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
                     0
-                },
+                }
                 _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
             }
         }
@@ -2886,12 +2950,14 @@ unsafe extern "system" fn main_wndproc(
         WM_KILLFOCUS => {
             let mut st = cell.borrow_mut();
             st.is_focused = false;
-            st.end_drag();
+            st.cancel_drag();
             st.sync_keep_awake();
             0
         }
         WM_CAPTURECHANGED => {
-            cell.borrow_mut().end_drag();
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.cancel_drag();
+            }
             0
         }
         WM_DPICHANGED => {
@@ -3065,36 +3131,54 @@ unsafe extern "system" fn main_wndproc(
                     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
                 },
                 Some(HitTarget::Mode(new_mode)) => {
-                    let changed = {
+                    let action = {
                         let mut st = cell.borrow_mut();
                         if st.config.view_mode != new_mode {
+                            let prev_cfg = st.config.clone();
+                            let dark = st.config.dark_mode;
                             st.capture_geometry();
                             st.config.view_mode = new_mode;
                             if new_mode == ViewMode::FloatingWidget {
                                 st.config.always_on_top = true;
                             }
-                            true
+                            Some((st.try_save_and_sync_or_rollback(prev_cfg), dark))
                         } else {
-                            false
+                            None
                         }
                     };
-                    if changed {
-                        apply_window_style(cell, true);
-                        let mut st = cell.borrow_mut();
-                        st.sync_keep_awake();
-                        st.save_and_sync();
-                        st.repaint();
+                    if let Some((save_res, dark)) = action {
+                        match save_res {
+                            Ok(()) => {
+                                apply_window_style(cell, true);
+                                let mut st = cell.borrow_mut();
+                                st.sync_keep_awake();
+                                st.repaint();
+                            }
+                            Err((lang, err)) => {
+                                cell.borrow().repaint();
+                                show_save_failed_alert(hwnd, dark, lang, &err);
+                            }
+                        }
                     }
                 }
                 Some(HitTarget::TogglePin) => {
-                    {
+                    let (save_res, dark) = {
                         let mut st = cell.borrow_mut();
+                        let prev_cfg = st.config.clone();
+                        let dark = st.config.dark_mode;
                         st.config.always_on_top = !st.config.always_on_top;
+                        (st.try_save_and_sync_or_rollback(prev_cfg), dark)
+                    };
+                    match save_res {
+                        Ok(()) => {
+                            apply_window_style(cell, false);
+                            cell.borrow().repaint();
+                        }
+                        Err((lang, err)) => {
+                            cell.borrow().repaint();
+                            show_save_failed_alert(hwnd, dark, lang, &err);
+                        }
                     }
-                    apply_window_style(cell, false);
-                    let st = cell.borrow();
-                    st.save_and_sync();
-                    st.repaint();
                 }
                 Some(HitTarget::Refresh) => {
                     trigger_force_refresh(cell);
@@ -3209,7 +3293,11 @@ unsafe extern "system" fn main_wndproc(
                     }
                 }
                 Some(HitTarget::DragHandle(idx)) => {
-                    cell.borrow_mut().dragging_idx = Some(idx);
+                    {
+                        let mut st = cell.borrow_mut();
+                        st.drag_prev_cfg = Some(st.config.clone());
+                        st.dragging_idx = Some(idx);
+                    }
                     unsafe {
                         SetCapture(hwnd);
                     }
@@ -3219,7 +3307,11 @@ unsafe extern "system" fn main_wndproc(
                     open_fx_converter_for(cell, None);
                 }
                 Some(HitTarget::FxDragHandle(idx)) => {
-                    cell.borrow_mut().dragging_fx_idx = Some(idx);
+                    {
+                        let mut st = cell.borrow_mut();
+                        st.drag_prev_cfg = Some(st.config.clone());
+                        st.dragging_fx_idx = Some(idx);
+                    }
                     unsafe {
                         SetCapture(hwnd);
                     }
@@ -3227,12 +3319,16 @@ unsafe extern "system" fn main_wndproc(
                 }
                 Some(HitTarget::ErrorDetail) => {
                     // 狀態列錯誤：開啟完整錯誤詳情；按下重新整理則強制刷新
-                    let (err_opt, cfg_copy) = {
+                    let (diag_opt, cfg_copy) = {
                         let st = cell.borrow();
-                        (st.error_text.clone(), st.config.clone())
+                        let lang = st.lang();
+                        (
+                            st.last_error.as_ref().map(|e| e.diagnostic(lang)),
+                            st.config.clone(),
+                        )
                     };
-                    if let Some(err) = err_opt
-                        && open_error_detail_dialog(hwnd, &err, &cfg_copy)
+                    if let Some(diag) = diag_opt
+                        && open_error_detail_dialog(hwnd, &diag, &cfg_copy)
                     {
                         trigger_force_refresh(cell);
                     }
@@ -3247,10 +3343,16 @@ unsafe extern "system" fn main_wndproc(
                 st.dragging_idx.is_some() || st.dragging_fx_idx.is_some()
             };
             if is_dragging {
+                let (save_err, dark) = {
+                    let mut st = cell.borrow_mut();
+                    (st.end_drag(), st.config.dark_mode)
+                };
                 unsafe {
                     ReleaseCapture();
                 }
-                cell.borrow_mut().end_drag();
+                if let Some((lang, err)) = save_err {
+                    show_save_failed_alert(hwnd, dark, lang, &err);
+                }
             }
             0
         }
@@ -3395,7 +3497,7 @@ pub fn run_win32_app() {
             fx_quotes: HashMap::new(),
             worker: None,
             worker_status: WorkerStatus::Initializing,
-            error_text: None,
+            last_error: None,
             last_updated_hms: None,
             tw_period: None,
             us_period: None,
@@ -3409,6 +3511,7 @@ pub fn run_win32_app() {
             dragging_idx: None,
             dragging_fx_idx: None,
             drag_dirty: false,
+            drag_prev_cfg: None,
             tracking_mouse: false,
             last_minimized: false,
             is_focused: false,

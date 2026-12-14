@@ -3,6 +3,7 @@
 //! 在背景批次抓取台股與美股報價，並在有新資料時透過 Win32 `PostMessageW` 喚醒主視窗重繪。
 
 use crate::config::{AppConfig, FxPair, Market, MarketFilter, StockItem};
+use crate::i18n::QuoteError;
 use crate::market_hours::{
     TradingPeriod, UsPhase, current_market_status, is_fx_market_open, resolve_tw_open,
     resolve_us_phase,
@@ -47,7 +48,7 @@ pub enum WorkerEvent {
         us: Option<TradingPeriod>,
     },
     Status(WorkerStatus),
-    Error(String),
+    Error(QuoteError),
 }
 
 /// 判斷距上次時間點是否已達到指定間隔；`None` 代表尚未執行過或已要求立即刷新（完全避免 Windows 開機未滿 1 小時 `Instant` 減法溢位）

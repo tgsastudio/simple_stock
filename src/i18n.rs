@@ -973,6 +973,368 @@ impl Lang {
     pub fn btn_no(self) -> &'static str {
         l10n!(self, "否", "否", "No", "いいえ")
     }
+
+    /// 設定 → 關於分頁版本與安裝管道標籤
+    pub fn about_version_label(self, ver: &str, is_store: bool) -> String {
+        if is_store {
+            l10n!(
+                self,
+                format!("Stock TW v{ver} (Store)"),
+                format!("Stock TW v{ver} (Store)"),
+                format!("Stock TW v{ver} (Store)"),
+                format!("Stock TW v{ver} (Store)")
+            )
+        } else {
+            l10n!(
+                self,
+                format!("Stock TW v{ver} (GitHub)"),
+                format!("Stock TW v{ver} (GitHub)"),
+                format!("Stock TW v{ver} (GitHub)"),
+                format!("Stock TW v{ver} (GitHub)")
+            )
+        }
+    }
+
+    /// Microsoft Store 無法喚起提示
+    pub fn store_unavailable(self) -> &'static str {
+        l10n!(
+            self,
+            "無法開啟 Microsoft Store",
+            "无法打开 Microsoft Store",
+            "Microsoft Store unavailable",
+            "Microsoft Store を開けません"
+        )
+    }
+
+    /// 單填持有數量或單填持有成本（其一 > 0、另一為 0）之驗證提示
+    pub fn invalid_partial_position_msg(self) -> &'static str {
+        l10n!(
+            self,
+            "持有數量與持有成本須同時大於 0（無持股請皆填 0）",
+            "持有数量与持有成本须同时大于 0（无持股请皆填 0）",
+            "Shares and avg cost must both be > 0 (or both 0)",
+            "保有数量と取得単価は両方 0 より大きくしてください（未保有は 0）"
+        )
+    }
+
+    /// 刪除自選股確認訊息（明確標示代碼／名稱，若有設定持股一併提醒）
+    pub fn confirm_delete_stock_msg(self, sym: &str, name: &str, has_pos: bool) -> String {
+        let label = if name.is_empty() || name.eq_ignore_ascii_case(sym) {
+            sym.to_string()
+        } else {
+            format!("{sym} ({name})")
+        };
+        if has_pos {
+            l10n!(
+                self,
+                format!("確定要移除自選股 {label} 嗎？\n（已設定的持股數量與成本紀錄將一併移除）"),
+                format!("确定要移除自选股 {label} 吗？\n（已设置的持股数量与成本记录将一并移除）"),
+                format!("Remove {label} from your watchlist?\n(Saved position shares and cost basis will also be removed.)"),
+                format!("{label} をウォッチリストから削除しますか？\n（設定済みの保有数量と取得単価も削除されます）")
+            )
+        } else {
+            l10n!(
+                self,
+                format!("確定要移除自選股 {label} 嗎？"),
+                format!("确定要移除自选股 {label} 吗？"),
+                format!("Remove {label} from your watchlist?"),
+                format!("{label} をウォッチリストから削除しますか？")
+            )
+        }
+    }
+
+    /// 刪除匯率貨幣對確認訊息
+    pub fn confirm_delete_fx_msg(self, pair_key: &str) -> String {
+        l10n!(
+            self,
+            format!("確定要移除貨幣對 {pair_key} 嗎？"),
+            format!("确定要移除货币对 {pair_key} 吗？"),
+            format!("Remove currency pair {pair_key}?"),
+            format!("通貨ペア {pair_key} を削除しますか？")
+        )
+    }
+}
+
+/// 報價／搜尋／分時走勢結構化錯誤類型（分離「單行四語系摘要」與「診斷技術細節」）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteErrorKind {
+    TwConnectionFailed,
+    NetworkTimeout,
+    NetworkConnect,
+    HttpStatus(u16),
+    InvalidResponse,
+    QuoteNotFound,
+    NoCurrentPrice,
+    NoIntradayData,
+    InvalidSymbol,
+    InvalidFxPair,
+    SearchConnect,
+    SearchParse,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuoteError {
+    pub kind: QuoteErrorKind,
+    pub source: Option<&'static str>,
+    pub target: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl QuoteError {
+    pub fn new(kind: QuoteErrorKind) -> Self {
+        Self {
+            kind,
+            source: None,
+            target: None,
+            detail: None,
+        }
+    }
+
+    pub fn with_source(mut self, src: &'static str) -> Self {
+        self.source = Some(src);
+        self
+    }
+
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// 是否屬於網路／遠端服務層級錯誤（用於區分「網路斷線」與「查無此股票代碼」）
+    pub fn is_network_error(&self) -> bool {
+        matches!(
+            self.kind,
+            QuoteErrorKind::TwConnectionFailed
+                | QuoteErrorKind::NetworkTimeout
+                | QuoteErrorKind::NetworkConnect
+                | QuoteErrorKind::HttpStatus(408 | 429 | 500..=599)
+                | QuoteErrorKind::SearchConnect
+        )
+    }
+
+    fn prefix(&self) -> String {
+        match (self.source, self.target.as_deref()) {
+            (Some(src), Some(tgt)) => format!("{src} ({tgt}) "),
+            (Some(src), None) => format!("{src} "),
+            (None, Some(tgt)) => format!("{tgt} "),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// 面向一般單／雙行 UI 控制項的簡明四語系錯誤摘要（絕不含長網址或原始英文 stack）
+    pub fn summary(&self, lang: Lang) -> String {
+        let pfx = self.prefix();
+        let tgt = self.target.as_deref().unwrap_or("--");
+        match self.kind {
+            QuoteErrorKind::TwConnectionFailed => l10n!(
+                lang,
+                "台股報價連線失敗，請檢查網路連線".to_string(),
+                "台股报价连接失败，请检查网络连接".to_string(),
+                "TW stock quote connection failed".to_string(),
+                "台湾株の株価接続に失敗しました".to_string()
+            ),
+            QuoteErrorKind::NetworkTimeout => l10n!(
+                lang,
+                format!("{pfx}報價連線逾時"),
+                format!("{pfx}报价连接超时"),
+                format!("{pfx}quote connection timed out"),
+                format!("{pfx}株価接続がタイムアウトしました")
+            ),
+            QuoteErrorKind::NetworkConnect => l10n!(
+                lang,
+                format!("{pfx}報價連線失敗"),
+                format!("{pfx}报价连接失败"),
+                format!("{pfx}quote connection failed"),
+                format!("{pfx}株価接続に失敗しました")
+            ),
+            QuoteErrorKind::HttpStatus(code) => l10n!(
+                lang,
+                format!("{pfx}伺服器回應異常 (HTTP {code})"),
+                format!("{pfx}服务器响应异常 (HTTP {code})"),
+                format!("{pfx}server error (HTTP {code})"),
+                format!("{pfx}サーバー応答エラー (HTTP {code})")
+            ),
+            QuoteErrorKind::InvalidResponse => l10n!(
+                lang,
+                format!("{pfx}報價資料格式解析失敗"),
+                format!("{pfx}报价数据格式解析失败"),
+                format!("{pfx}invalid quote response format"),
+                format!("{pfx}株価データの解析に失敗しました")
+            ),
+            QuoteErrorKind::QuoteNotFound => l10n!(
+                lang,
+                format!("查無 {tgt} 報價資料"),
+                format!("查无 {tgt} 报价数据"),
+                format!("Quote data not found for {tgt}"),
+                format!("{tgt} の株価データが見つかりません")
+            ),
+            QuoteErrorKind::NoCurrentPrice => l10n!(
+                lang,
+                format!("{tgt} 暫無有效現價資料"),
+                format!("{tgt} 暂无有效现价数据"),
+                format!("No valid current price for {tgt}"),
+                format!("{tgt} の有効な現在値がありません")
+            ),
+            QuoteErrorKind::NoIntradayData => lang.chart_no_data().to_string(),
+            QuoteErrorKind::InvalidSymbol => l10n!(
+                lang,
+                "無效的股票代碼".to_string(),
+                "无效的股票代码".to_string(),
+                "Invalid stock symbol".to_string(),
+                "無効な銘柄コードです".to_string()
+            ),
+            QuoteErrorKind::InvalidFxPair => l10n!(
+                lang,
+                format!("無效的貨幣對：{tgt}"),
+                format!("无效的货币对：{tgt}"),
+                format!("Invalid currency pair: {tgt}"),
+                format!("無効な通貨ペア：{tgt}")
+            ),
+            QuoteErrorKind::SearchConnect => l10n!(
+                lang,
+                "線上搜尋連線失敗，請檢查網路連線".to_string(),
+                "在线搜索连接失败，请检查网络连接".to_string(),
+                "Online search connection failed; please check your network".to_string(),
+                "オンライン検索の接続に失敗しました。通信環境を確認してください".to_string()
+            ),
+            QuoteErrorKind::SearchParse => l10n!(
+                lang,
+                "線上搜尋結果解析失敗".to_string(),
+                "在线搜索结果解析失败".to_string(),
+                "Failed to parse search results".to_string(),
+                "検索結果の解析に失敗しました".to_string()
+            ),
+        }
+    }
+
+    /// 供「錯誤詳情」多行唯讀視窗與「複製錯誤」使用的完整診斷文字（四語系摘要 + 原始技術細節）
+    pub fn diagnostic(&self, lang: Lang) -> String {
+        let head = self.summary(lang);
+        match self.detail.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(det) => {
+                let lbl = l10n!(
+                    lang,
+                    "技術詳情：",
+                    "技术详情：",
+                    "Technical details:",
+                    "技術詳細："
+                );
+                format!("{head}\r\n\r\n{lbl}\r\n{det}")
+            }
+            None => head,
+        }
+    }
+}
+
+/// 版本更新檢查結構化錯誤
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateError {
+    Timeout,
+    Network,
+    HttpStatus(u16),
+    InvalidResponse,
+}
+
+impl UpdateError {
+    pub fn summary(&self, lang: Lang) -> String {
+        match self {
+            UpdateError::Timeout => l10n!(
+                lang,
+                "連線逾時".to_string(),
+                "连接超时".to_string(),
+                "Connection timed out".to_string(),
+                "接続がタイムアウトしました".to_string()
+            ),
+            UpdateError::Network => l10n!(
+                lang,
+                "無法連線至更新伺服器".to_string(),
+                "无法连接至更新服务器".to_string(),
+                "Could not connect to update server".to_string(),
+                "更新サーバーに接続できません".to_string()
+            ),
+            UpdateError::HttpStatus(code) => format!("HTTP {code}"),
+            UpdateError::InvalidResponse => l10n!(
+                lang,
+                "回應格式解析失敗".to_string(),
+                "响应格式解析失败".to_string(),
+                "Invalid response format".to_string(),
+                "応答データの解析に失敗しました".to_string()
+            ),
+        }
+    }
+}
+
+/// 設定檔儲存與 DPAPI 加密結構化錯誤
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError {
+    RefuseOverwriteUnbacked,
+    SerializeFailed(String),
+    InputTooLarge,
+    DpapiFailed,
+    CreateDirFailed(String),
+    WriteTempFailed(String),
+    RenameFailed(String),
+}
+
+impl SaveError {
+    pub fn describe(&self, lang: Lang) -> String {
+        match self {
+            SaveError::RefuseOverwriteUnbacked => l10n!(
+                lang,
+                "原設定檔無法備份，為保護既有資料已禁止覆寫".to_string(),
+                "原配置文件无法备份，为保护既有数据已禁止覆盖".to_string(),
+                "Backup of unreadable config failed; overwriting is disabled to protect data".to_string(),
+                "既存の設定ファイルをバックアップできないため、保護のため上書きを中止しました".to_string()
+            ),
+            SaveError::SerializeFailed(e) => l10n!(
+                lang,
+                format!("設定資料序列化失敗 ({e})"),
+                format!("配置数据序列化失败 ({e})"),
+                format!("Failed to serialize config ({e})"),
+                format!("設定データのシリアライズに失敗 ({e})")
+            ),
+            SaveError::InputTooLarge => l10n!(
+                lang,
+                "設定資料超過加密長度上限".to_string(),
+                "配置数据超过加密长度上限".to_string(),
+                "Config data exceeds DPAPI size limit".to_string(),
+                "設定データが暗号化サイズ上限を超えています".to_string()
+            ),
+            SaveError::DpapiFailed => l10n!(
+                lang,
+                "Windows DPAPI 資料加密失敗".to_string(),
+                "Windows DPAPI 数据加密失败".to_string(),
+                "Windows DPAPI encryption failed".to_string(),
+                "Windows DPAPI 暗号化に失敗しました".to_string()
+            ),
+            SaveError::CreateDirFailed(e) => l10n!(
+                lang,
+                format!("無法建立設定檔資料夾 ({e})"),
+                format!("无法创建配置文件目录 ({e})"),
+                format!("Failed to create config directory ({e})"),
+                format!("設定フォルダを作成できません ({e})")
+            ),
+            SaveError::WriteTempFailed(e) => l10n!(
+                lang,
+                format!("無法寫入暫存設定檔 ({e})"),
+                format!("无法写入临时配置文件 ({e})"),
+                format!("Failed to write temporary config file ({e})"),
+                format!("一時設定ファイルの書き込みに失敗 ({e})")
+            ),
+            SaveError::RenameFailed(e) => l10n!(
+                lang,
+                format!("無法取代設定檔，可能被其他程式鎖定 ({e})"),
+                format!("无法替换配置文件，可能被其他程序锁定 ({e})"),
+                format!("Failed to replace config file; it may be locked ({e})"),
+                format!("設定ファイルを置換できません。ロック中の可能性があります ({e})")
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -999,5 +1361,28 @@ mod tests {
         let es: LanguageSetting = serde_json::from_str("\"Es\"").unwrap();
         assert_eq!(ko, LanguageSetting::En);
         assert_eq!(es, LanguageSetting::En);
+    }
+
+    #[test]
+    fn structured_errors_localize_across_all_langs_without_leaking_urls() {
+        let qe = QuoteError::new(QuoteErrorKind::NetworkConnect)
+            .with_source("Yahoo")
+            .with_target("NVDA")
+            .with_detail("https://query1.finance.yahoo.com/v8/finance/chart/NVDA: dns failed");
+        for lang in [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
+            let sum = qe.summary(lang);
+            assert!(!sum.is_empty());
+            assert!(
+                !sum.contains("https://"),
+                "summary must not leak raw URL in {lang:?}: {sum}"
+            );
+            let diag = qe.diagnostic(lang);
+            assert!(diag.contains(&sum));
+            assert!(diag.contains("https://query1.finance.yahoo.com"));
+
+            assert!(!UpdateError::Network.summary(lang).is_empty());
+            assert!(!SaveError::RefuseOverwriteUnbacked.describe(lang).is_empty());
+            assert!(!SaveError::DpapiFailed.describe(lang).is_empty());
+        }
     }
 }

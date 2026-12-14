@@ -3,6 +3,7 @@
 //! - 美股：透過 Yahoo Finance v8 chart 公開端點查詢（無需登入或 crumb）。
 
 use crate::config::{FxPair, Market, StockItem};
+use crate::i18n::{QuoteError, QuoteErrorKind};
 use crate::market_hours::TradingPeriod;
 use chrono::{Local, Utc};
 use serde_json::Value;
@@ -130,13 +131,43 @@ pub fn sanitize_symbol(raw: &str) -> String {
         .collect()
 }
 
+/// 將 `ureq::Error` 轉為結構化 `QuoteError`（完整技術錯誤僅存於 `detail` 供診斷複製，不放入 `summary`）
+fn ureq_err_to_quote_error(
+    err: ureq::Error,
+    source: Option<&'static str>,
+    target: Option<String>,
+    search: bool,
+) -> QuoteError {
+    let raw_detail = err.to_string();
+    let kind = match err {
+        ureq::Error::Status(code, _) => QuoteErrorKind::HttpStatus(code),
+        ureq::Error::Transport(t) => {
+            if search {
+                QuoteErrorKind::SearchConnect
+            } else if t.to_string().to_ascii_lowercase().contains("timed out") {
+                QuoteErrorKind::NetworkTimeout
+            } else {
+                QuoteErrorKind::NetworkConnect
+            }
+        }
+    };
+    let mut qe = QuoteError::new(kind).with_detail(raw_detail);
+    if let Some(src) = source {
+        qe = qe.with_source(src);
+    }
+    if let Some(tgt) = target {
+        qe = qe.with_target(tgt);
+    }
+    qe
+}
+
 /// Fetch Taiwan stock quotes in a single batch from Cnyes real-time API,
 /// falling back to TWSE/TPEx MIS and Yahoo Finance for any missing symbols.
 #[allow(dead_code)]
 pub fn fetch_tw_batch(
     agent: &ureq::Agent,
     items: &[&StockItem],
-) -> Result<HashMap<String, QuoteData>, String> {
+) -> Result<HashMap<String, QuoteData>, QuoteError> {
     fetch_tw_batch_with_cancel(agent, items, &AtomicBool::new(false))
 }
 
@@ -144,15 +175,25 @@ pub fn fetch_tw_batch_with_cancel(
     agent: &ureq::Agent,
     items: &[&StockItem],
     cancel: &AtomicBool,
-) -> Result<HashMap<String, QuoteData>, String> {
+) -> Result<HashMap<String, QuoteData>, QuoteError> {
     let mut result = HashMap::new();
     if items.is_empty() || cancel.load(Ordering::Acquire) {
         return Ok(result);
     }
 
+    let mut details: Vec<String> = Vec::new();
+    let mut any_source_responded = false;
+
     // 1. Primary: Cnyes batch real-time quote API (supports both TWSE & TPEx in real time)
-    if let Ok(cnyes_map) = fetch_cnyes_tw_batch(agent, items) {
-        result.extend(cnyes_map);
+    match fetch_cnyes_tw_batch(agent, items) {
+        Ok(cnyes_map) => {
+            any_source_responded = true;
+            result.extend(cnyes_map);
+        }
+        Err(e) => {
+            let det = e.detail.unwrap_or_else(|| format!("{:?}", e.kind));
+            details.push(format!("Cnyes: {det}"));
+        }
     }
 
     if cancel.load(Ordering::Acquire) {
@@ -191,75 +232,90 @@ pub fn fetch_tw_batch_with_cancel(
             channels.join("|")
         );
 
-        if let Ok(resp) = agent
+        match agent
             .get(&url)
             .set("Referer", "https://mis.twse.com.tw/")
             .set("Cache-Control", "no-cache")
             .call()
-            && let Ok(body) = resp.into_json::<Value>() {
-                let updated_at = now_hms();
-                if let Some(arr) = body.get("msgArray").and_then(|v| v.as_array()) {
-                    for entry in arr {
-                        let code = match entry.get("c").and_then(|v| v.as_str()) {
-                            Some(c) if !c.is_empty() => c.to_uppercase(),
-                            _ => continue,
-                        };
-                        let prev_close = match parse_f64_opt(entry.get("y")) {
-                            Some(y) if y > 0.0 => y,
-                            _ => continue,
-                        };
-                        let price = parse_f64_opt(entry.get("z"))
-                            .filter(|&p| p > 0.0)
-                            .or_else(|| parse_first_book_price(entry.get("b")))
-                            .or_else(|| parse_first_book_price(entry.get("a")))
-                            .unwrap_or(prev_close);
+        {
+            Ok(resp) => match resp.into_json::<Value>() {
+                Ok(body) => {
+                    let updated_at = now_hms();
+                    if let Some(arr) = body.get("msgArray").and_then(|v| v.as_array()) {
+                        any_source_responded = true;
+                        for entry in arr {
+                            let code = match entry.get("c").and_then(|v| v.as_str()) {
+                                Some(c) if !c.is_empty() => c.to_uppercase(),
+                                _ => continue,
+                            };
+                            let prev_close = match parse_f64_opt(entry.get("y")) {
+                                Some(y) if y > 0.0 => y,
+                                _ => continue,
+                            };
+                            let price = parse_f64_opt(entry.get("z"))
+                                .filter(|&p| p > 0.0)
+                                .or_else(|| parse_first_book_price(entry.get("b")))
+                                .or_else(|| parse_first_book_price(entry.get("a")))
+                                .unwrap_or(prev_close);
 
-                        let name = entry
-                            .get("n")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&code)
-                            .to_string();
+                            let name = entry
+                                .get("n")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&code)
+                                .to_string();
 
-                        let open = parse_f64_opt(entry.get("o")).filter(|&v| v > 0.0);
-                        let high = parse_f64_opt(entry.get("h")).filter(|&v| v > 0.0);
-                        let low = parse_f64_opt(entry.get("l")).filter(|&v| v > 0.0);
-                        let volume = entry
-                            .get("v")
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| s.parse::<u64>().ok());
+                            let open = parse_f64_opt(entry.get("o")).filter(|&v| v > 0.0);
+                            let high = parse_f64_opt(entry.get("h")).filter(|&v| v > 0.0);
+                            let low = parse_f64_opt(entry.get("l")).filter(|&v| v > 0.0);
+                            let volume = entry
+                                .get("v")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.parse::<u64>().ok());
 
-                        let change = price - prev_close;
-                        let change_percent = if prev_close > 0.0 {
-                            (change / prev_close) * 100.0
-                        } else {
-                            0.0
-                        };
+                            let change = price - prev_close;
+                            let change_percent = if prev_close > 0.0 {
+                                (change / prev_close) * 100.0
+                            } else {
+                                0.0
+                            };
 
-                        let key = format!("{:?}:{}", Market::Tw, code);
-                        result.insert(
-                            key,
-                            QuoteData {
-                                symbol: code,
-                                display_name: name,
-                                market: Market::Tw,
-                                price,
-                                prev_close,
-                                change,
-                                change_percent,
-                                open,
-                                high,
-                                low,
-                                volume,
-                                updated_at: updated_at.clone(),
-                                source: "TWSE",
-                                trading_period: None,
-                                intraday_points: Vec::new(),
-                            },
-                        );
+                            let key = format!("{:?}:{}", Market::Tw, code);
+                            result.insert(
+                                key,
+                                QuoteData {
+                                    symbol: code,
+                                    display_name: name,
+                                    market: Market::Tw,
+                                    price,
+                                    prev_close,
+                                    change,
+                                    change_percent,
+                                    open,
+                                    high,
+                                    low,
+                                    volume,
+                                    updated_at: updated_at.clone(),
+                                    source: "TWSE",
+                                    trading_period: None,
+                                    intraday_points: Vec::new(),
+                                },
+                            );
+                        }
+                    } else {
+                        details.push("TWSE: missing msgArray".to_string());
                     }
                 }
+                Err(e) => {
+                    details.push(format!("TWSE JSON: {e}"));
+                }
+            },
+            Err(e) => {
+                let qe = ureq_err_to_quote_error(e, Some("TWSE"), None, false);
+                let det = qe.detail.unwrap_or_else(|| format!("{:?}", qe.kind));
+                details.push(format!("TWSE: {det}"));
             }
+        }
     }
 
     // 3. Fallback: Yahoo Finance for any still-missing TW symbols
@@ -273,16 +329,35 @@ pub fn fetch_tw_batch_with_cancel(
             if code.is_empty() {
                 continue;
             }
-            if let Ok(q) = fetch_yahoo_single(agent, &format!("{code}.TW"), item, false)
-                .or_else(|_| fetch_yahoo_single(agent, &format!("{code}.TWO"), item, false))
-            {
-                e.insert(q);
+            match fetch_yahoo_single(agent, &format!("{code}.TW"), item, false) {
+                Ok(q) => {
+                    any_source_responded = true;
+                    e.insert(q);
+                }
+                Err(e_tw) => match fetch_yahoo_single(agent, &format!("{code}.TWO"), item, false) {
+                    Ok(q) => {
+                        any_source_responded = true;
+                        e.insert(q);
+                    }
+                    Err(e_two) => {
+                        if !e_tw.is_network_error() || !e_two.is_network_error() {
+                            any_source_responded = true;
+                        }
+                        let d_tw = e_tw.detail.unwrap_or_else(|| format!("{:?}", e_tw.kind));
+                        let d_two = e_two.detail.unwrap_or_else(|| format!("{:?}", e_two.kind));
+                        details.push(format!("Yahoo ({code}.TW): {d_tw}; ({code}.TWO): {d_two}"));
+                    }
+                },
             }
         }
     }
 
-    if result.is_empty() && !items.is_empty() {
-        return Err("台股報價連線失敗".to_string());
+    if result.is_empty() && !items.is_empty() && !any_source_responded {
+        let mut err = QuoteError::new(QuoteErrorKind::TwConnectionFailed);
+        if !details.is_empty() {
+            err = err.with_detail(details.join("\n"));
+        }
+        return Err(err);
     }
 
     Ok(result)
@@ -291,7 +366,7 @@ pub fn fetch_tw_batch_with_cancel(
 fn fetch_cnyes_tw_batch(
     agent: &ureq::Agent,
     items: &[&StockItem],
-) -> Result<HashMap<String, QuoteData>, String> {
+) -> Result<HashMap<String, QuoteData>, QuoteError> {
     let syms: Vec<String> = items
         .iter()
         .map(|i| sanitize_symbol(&i.symbol))
@@ -311,16 +386,22 @@ fn fetch_cnyes_tw_batch(
         .get(&url)
         .set("Cache-Control", "no-cache")
         .call()
-        .map_err(|e| format!("Cnyes 連線失敗: {e}"))?;
+        .map_err(|e| ureq_err_to_quote_error(e, Some("Cnyes"), None, false))?;
 
-    let body: Value = resp
-        .into_json()
-        .map_err(|e| format!("Cnyes JSON 解析失敗: {e}"))?;
+    let body: Value = resp.into_json().map_err(|e| {
+        QuoteError::new(QuoteErrorKind::InvalidResponse)
+            .with_source("Cnyes")
+            .with_detail(e.to_string())
+    })?;
+
+    let arr = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| QuoteError::new(QuoteErrorKind::InvalidResponse).with_source("Cnyes"))?;
 
     let mut result = HashMap::new();
     let updated_at = now_hms();
-    if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
-        for entry in arr {
+    for entry in arr {
             let raw_sym = match entry.get("0").and_then(|v| v.as_str()) {
                 Some(s) => s,
                 None => continue,
@@ -381,7 +462,6 @@ fn fetch_cnyes_tw_batch(
                 },
             );
         }
-    }
 
     Ok(result)
 }
@@ -392,7 +472,7 @@ fn fetch_yahoo_raw_and_quote(
     yahoo_symbol: &str,
     item: &StockItem,
     include_extended: bool,
-) -> Result<(QuoteData, Value), String> {
+) -> Result<(QuoteData, Value), QuoteError> {
     let encoded = yahoo_symbol.replace('^', "%5E");
     let ext_param = if include_extended {
         "&includePrePost=true"
@@ -408,11 +488,16 @@ fn fetch_yahoo_raw_and_quote(
         .get(&url)
         .set("Cache-Control", "no-cache")
         .call()
-        .map_err(|e| format!("Yahoo ({yahoo_symbol}) 連線失敗: {e}"))?;
+        .map_err(|e| {
+            ureq_err_to_quote_error(e, Some("Yahoo"), Some(yahoo_symbol.to_string()), false)
+        })?;
 
-    let body: Value = resp
-        .into_json()
-        .map_err(|e| format!("Yahoo ({yahoo_symbol}) JSON 解析失敗: {e}"))?;
+    let body: Value = resp.into_json().map_err(|e| {
+        QuoteError::new(QuoteErrorKind::InvalidResponse)
+            .with_source("Yahoo")
+            .with_target(yahoo_symbol)
+            .with_detail(e.to_string())
+    })?;
 
     let quote = parse_yahoo_quote_from_body(yahoo_symbol, item, include_extended, &body)?;
     Ok((quote, body))
@@ -423,14 +508,20 @@ fn parse_yahoo_quote_from_body(
     item: &StockItem,
     include_extended: bool,
     body: &Value,
-) -> Result<QuoteData, String> {
-    let meta = body
-        .pointer("/chart/result/0/meta")
-        .ok_or_else(|| format!("找不到 {yahoo_symbol} 報價資料"))?;
+) -> Result<QuoteData, QuoteError> {
+    let meta = body.pointer("/chart/result/0/meta").ok_or_else(|| {
+        QuoteError::new(QuoteErrorKind::QuoteNotFound)
+            .with_source("Yahoo")
+            .with_target(yahoo_symbol)
+    })?;
 
     let reg_price = parse_f64_opt(meta.get("regularMarketPrice"))
         .filter(|&v| v.is_finite() && v > 0.0)
-        .ok_or_else(|| format!("{yahoo_symbol} 無現價資料"))?;
+        .ok_or_else(|| {
+            QuoteError::new(QuoteErrorKind::NoCurrentPrice)
+                .with_source("Yahoo")
+                .with_target(yahoo_symbol)
+        })?;
     let reg_time = meta
         .get("regularMarketTime")
         .and_then(|v| v.as_i64())
@@ -508,7 +599,7 @@ pub fn fetch_yahoo_single(
     yahoo_symbol: &str,
     item: &StockItem,
     include_extended: bool,
-) -> Result<QuoteData, String> {
+) -> Result<QuoteData, QuoteError> {
     fetch_yahoo_raw_and_quote(agent, yahoo_symbol, item, include_extended).map(|(q, _)| q)
 }
 
@@ -565,7 +656,7 @@ fn fetch_cnyes_intraday_chart(
     agent: &ureq::Agent,
     code: &str,
     item: &StockItem,
-) -> Result<IntradayChartData, String> {
+) -> Result<IntradayChartData, QuoteError> {
     let ts = Utc::now().timestamp_millis();
     let url = format!(
         "https://ws.api.cnyes.com/ws/api/v1/charting/history?symbol=TWS:{code}:STOCK&resolution=1&quote=1&_={ts}"
@@ -574,31 +665,46 @@ fn fetch_cnyes_intraday_chart(
         .get(&url)
         .set("Cache-Control", "no-cache")
         .call()
-        .map_err(|e| format!("Cnyes ({code}) 連線失敗: {e}"))?;
-    let body: Value = resp
-        .into_json()
-        .map_err(|e| format!("Cnyes ({code}) JSON 解析失敗: {e}"))?;
+        .map_err(|e| ureq_err_to_quote_error(e, Some("Cnyes"), Some(code.to_string()), false))?;
+    let body: Value = resp.into_json().map_err(|e| {
+        QuoteError::new(QuoteErrorKind::InvalidResponse)
+            .with_source("Cnyes")
+            .with_target(code)
+            .with_detail(e.to_string())
+    })?;
     parse_cnyes_intraday_from_body(item, &body)
 }
 
 fn parse_cnyes_intraday_from_body(
     item: &StockItem,
     body: &Value,
-) -> Result<IntradayChartData, String> {
-    let data = body
-        .get("data")
-        .ok_or_else(|| "Cnyes 缺少 data 欄位".to_string())?;
+) -> Result<IntradayChartData, QuoteError> {
+    let data = body.get("data").ok_or_else(|| {
+        QuoteError::new(QuoteErrorKind::InvalidResponse)
+            .with_source("Cnyes")
+            .with_target(&item.symbol)
+    })?;
     if data.get("s").and_then(|v| v.as_str()) != Some("ok") {
-        return Err("Cnyes 回傳狀態非 ok".to_string());
+        return Err(QuoteError::new(QuoteErrorKind::NoIntradayData)
+            .with_source("Cnyes")
+            .with_target(&item.symbol));
     }
     let quote = data
         .get("quote")
         .filter(|v| v.is_object())
-        .ok_or_else(|| "Cnyes 缺少即時報價物件".to_string())?;
+        .ok_or_else(|| {
+            QuoteError::new(QuoteErrorKind::QuoteNotFound)
+                .with_source("Cnyes")
+                .with_target(&item.symbol)
+        })?;
 
     let price = parse_f64_opt(quote.get("6"))
         .filter(|&v| v > 0.0)
-        .ok_or_else(|| "Cnyes 無有效現價".to_string())?;
+        .ok_or_else(|| {
+            QuoteError::new(QuoteErrorKind::NoCurrentPrice)
+                .with_source("Cnyes")
+                .with_target(&item.symbol)
+        })?;
     let prev_close = parse_f64_opt(quote.get("21"))
         .filter(|&v| v > 0.0)
         .unwrap_or(price);
@@ -648,14 +754,16 @@ fn parse_cnyes_intraday_from_body(
             })
         });
 
-    let timestamps = data
-        .get("t")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "Cnyes 無分時時間戳資料".to_string())?;
-    let closes = data
-        .get("c")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "Cnyes 無分時收盤價資料".to_string())?;
+    let timestamps = data.get("t").and_then(|v| v.as_array()).ok_or_else(|| {
+        QuoteError::new(QuoteErrorKind::NoIntradayData)
+            .with_source("Cnyes")
+            .with_target(&item.symbol)
+    })?;
+    let closes = data.get("c").and_then(|v| v.as_array()).ok_or_else(|| {
+        QuoteError::new(QuoteErrorKind::NoIntradayData)
+            .with_source("Cnyes")
+            .with_target(&item.symbol)
+    })?;
     let opens = data.get("o").and_then(|v| v.as_array());
     let volumes = data.get("v").and_then(|v| v.as_array());
 
@@ -687,7 +795,9 @@ fn parse_cnyes_intraday_from_body(
     }
 
     if points.is_empty() {
-        return Err("Cnyes 無當日分時資料".to_string());
+        return Err(QuoteError::new(QuoteErrorKind::NoIntradayData)
+            .with_source("Cnyes")
+            .with_target(&item.symbol));
     }
 
     // Cnyes 回傳順序為由新到舊，統一按時間戳由舊到新排序
@@ -722,10 +832,10 @@ pub fn fetch_intraday_chart(
     agent: &ureq::Agent,
     item: &StockItem,
     include_us_extended: bool,
-) -> Result<IntradayChartData, String> {
+) -> Result<IntradayChartData, QuoteError> {
     let code = sanitize_symbol(&item.symbol);
     if code.is_empty() {
-        return Err("無效的股票代碼".to_string());
+        return Err(QuoteError::new(QuoteErrorKind::InvalidSymbol));
     }
     if item.market == Market::Tw
         && let Ok(cnyes_chart) = fetch_cnyes_intraday_chart(agent, &code, item)
@@ -825,7 +935,7 @@ pub fn fetch_us_quotes(
     agent: &ureq::Agent,
     items: &[&StockItem],
     include_extended: bool,
-) -> (HashMap<String, QuoteData>, Option<String>) {
+) -> (HashMap<String, QuoteData>, Option<QuoteError>) {
     fetch_us_quotes_with_cancel(agent, items, include_extended, &AtomicBool::new(false))
 }
 
@@ -834,7 +944,7 @@ pub fn fetch_us_quotes_with_cancel(
     items: &[&StockItem],
     include_extended: bool,
     cancel: &AtomicBool,
-) -> (HashMap<String, QuoteData>, Option<String>) {
+) -> (HashMap<String, QuoteData>, Option<QuoteError>) {
     let mut map = HashMap::new();
     let mut last_err = None;
     for item in items {
@@ -858,10 +968,10 @@ pub fn fetch_us_quotes_with_cancel(
 }
 
 /// 驗證單一股票代碼是否真實存在且可取得有效報價，成功時回傳顯示名稱
-pub fn verify_stock_symbol(symbol: &str, market: Market) -> Result<String, String> {
+pub fn verify_stock_symbol(symbol: &str, market: Market) -> Result<String, QuoteError> {
     let clean = sanitize_symbol(symbol);
     if clean.is_empty() {
-        return Err("Empty symbol".to_string());
+        return Err(QuoteError::new(QuoteErrorKind::InvalidSymbol));
     }
     let item = StockItem {
         symbol: clean.clone(),
@@ -890,11 +1000,22 @@ pub fn verify_stock_symbol(symbol: &str, market: Market) -> Result<String, Strin
             name.to_string()
         });
     }
-    Err(err.unwrap_or_else(|| "Quote not found".to_string()))
+    if let Some(e) = err {
+        if e.is_network_error() {
+            return Err(e);
+        }
+        let mut not_found =
+            QuoteError::new(QuoteErrorKind::QuoteNotFound).with_target(&item.symbol);
+        if let Some(det) = e.detail {
+            not_found = not_found.with_detail(det);
+        }
+        return Err(not_found);
+    }
+    Err(QuoteError::new(QuoteErrorKind::QuoteNotFound).with_target(&item.symbol))
 }
 
 /// Search symbols (TW & US) via Yahoo Finance public search endpoint.
-pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, String> {
+pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, QuoteError> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -915,10 +1036,12 @@ pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, String> {
     let resp = agent
         .get(&url)
         .call()
-        .map_err(|e| format!("搜尋連線失敗: {e}"))?;
-    let body: Value = resp
-        .into_json()
-        .map_err(|e| format!("搜尋結果解析失敗: {e}"))?;
+        .map_err(|e| ureq_err_to_quote_error(e, Some("Yahoo"), None, true))?;
+    let body: Value = resp.into_json().map_err(|e| {
+        QuoteError::new(QuoteErrorKind::SearchParse)
+            .with_source("Yahoo")
+            .with_detail(e.to_string())
+    })?;
 
     Ok(parse_yahoo_search_quotes(&body))
 }
@@ -1035,9 +1158,9 @@ pub fn format_fx_change(change: f64, ref_rate: f64) -> String {
 }
 
 /// 抓取單一貨幣對之 Yahoo Finance 輕量即期匯率（`interval=1d&range=1d`）
-fn fetch_fx_single(agent: &ureq::Agent, pair: &FxPair) -> Result<FxQuoteData, String> {
+fn fetch_fx_single(agent: &ureq::Agent, pair: &FxPair) -> Result<FxQuoteData, QuoteError> {
     if !pair.is_valid() {
-        return Err(format!("無效的貨幣對: {}", pair.key()));
+        return Err(QuoteError::new(QuoteErrorKind::InvalidFxPair).with_target(pair.key()));
     }
     let yahoo_sym = pair.yahoo_symbol();
     let ts = Utc::now().timestamp_millis();
@@ -1048,18 +1171,27 @@ fn fetch_fx_single(agent: &ureq::Agent, pair: &FxPair) -> Result<FxQuoteData, St
         .get(&url)
         .set("Cache-Control", "no-cache")
         .call()
-        .map_err(|e| format!("FX ({}) 連線失敗: {e}", pair.key()))?;
-    let body: Value = resp
-        .into_json()
-        .map_err(|e| format!("FX ({}) JSON 解析失敗: {e}", pair.key()))?;
+        .map_err(|e| ureq_err_to_quote_error(e, Some("FX"), Some(pair.key()), false))?;
+    let body: Value = resp.into_json().map_err(|e| {
+        QuoteError::new(QuoteErrorKind::InvalidResponse)
+            .with_source("FX")
+            .with_target(pair.key())
+            .with_detail(e.to_string())
+    })?;
 
-    let meta = body
-        .pointer("/chart/result/0/meta")
-        .ok_or_else(|| format!("找不到 {} 匯率資料", pair.key()))?;
+    let meta = body.pointer("/chart/result/0/meta").ok_or_else(|| {
+        QuoteError::new(QuoteErrorKind::QuoteNotFound)
+            .with_source("FX")
+            .with_target(pair.key())
+    })?;
 
     let rate = parse_f64_opt(meta.get("regularMarketPrice"))
         .filter(|&v| v.is_finite() && v > 0.0)
-        .ok_or_else(|| format!("{} 無有效匯率", pair.key()))?;
+        .ok_or_else(|| {
+            QuoteError::new(QuoteErrorKind::NoCurrentPrice)
+                .with_source("FX")
+                .with_target(pair.key())
+        })?;
 
     let prev_close = parse_f64_opt(meta.get("chartPreviousClose"))
         .or_else(|| parse_f64_opt(meta.get("previousClose")))
@@ -1088,7 +1220,7 @@ fn fetch_fx_single(agent: &ureq::Agent, pair: &FxPair) -> Result<FxQuoteData, St
 pub fn fetch_fx_quotes(
     agent: &ureq::Agent,
     pairs: &[FxPair],
-) -> (HashMap<String, FxQuoteData>, Option<String>) {
+) -> (HashMap<String, FxQuoteData>, Option<QuoteError>) {
     fetch_fx_quotes_with_cancel(agent, pairs, &AtomicBool::new(false))
 }
 
@@ -1096,7 +1228,7 @@ pub fn fetch_fx_quotes_with_cancel(
     agent: &ureq::Agent,
     pairs: &[FxPair],
     cancel: &AtomicBool,
-) -> (HashMap<String, FxQuoteData>, Option<String>) {
+) -> (HashMap<String, FxQuoteData>, Option<QuoteError>) {
     let mut map = HashMap::new();
     let mut last_err = None;
     for pair in pairs {

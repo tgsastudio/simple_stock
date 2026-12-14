@@ -1,6 +1,7 @@
 //! GitHub Releases 自動更新檢查模組
 //! 連線查詢 `tgsastudio/simple_stock` 最新 Release 版本並與目前版本比對。
 
+use crate::i18n::UpdateError;
 use crate::quote::build_agent;
 use crate::win32_util::open_url_in_browser;
 use serde_json::Value;
@@ -123,7 +124,7 @@ fn parse_github_release_json(body: &Value, current_version: &str) -> UpdateCheck
     }
 }
 
-pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, String> {
+pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, UpdateError> {
     let agent = build_agent();
     let resp = match agent
         .get(GITHUB_LATEST_RELEASE_URL)
@@ -138,10 +139,16 @@ pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, Str
                 has_update: false,
             });
         }
-        Err(e) => return Err(format!("{e}")),
+        Err(ureq::Error::Status(code, _)) => return Err(UpdateError::HttpStatus(code)),
+        Err(ureq::Error::Transport(t)) => {
+            if t.to_string().to_ascii_lowercase().contains("timed out") {
+                return Err(UpdateError::Timeout);
+            }
+            return Err(UpdateError::Network);
+        }
     };
 
-    let body: Value = resp.into_json().map_err(|e| format!("{e}"))?;
+    let body: Value = resp.into_json().map_err(|_| UpdateError::InvalidResponse)?;
     Ok(parse_github_release_json(&body, current_version))
 }
 

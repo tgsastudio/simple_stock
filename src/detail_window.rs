@@ -5,8 +5,10 @@
 
 use crate::config::{AppConfig, Market, StockItem};
 use crate::dialogs::open_edit_position_dialog;
-use crate::i18n::{Lang, resolve_lang};
-use crate::market_hours::{UsPhase, current_market_status, us_eastern_offset};
+use crate::i18n::{Lang, QuoteError, resolve_lang};
+use crate::market_hours::{
+    TradingPeriod, UsPhase, current_market_status, current_market_status_at, us_eastern_offset,
+};
 use crate::quote::{IntradayChartData, QuoteData, build_agent, fetch_intraday_chart, sanitize_symbol};
 use crate::win32_util::{
     apply_dark_title_bar, draw_text_fit, font_bold, font_regular, font_semibold,
@@ -49,6 +51,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub const WM_APP_DETAIL_POS_SAVED: u32 = WM_APP + 3;
 
 const WM_APP_DETAIL_DATA: u32 = WM_APP + 20;
+const WM_APP_DETAIL_SYNC: u32 = WM_APP + 43;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
 const VK_ESCAPE: usize = 0x1B;
@@ -65,9 +68,15 @@ static OPEN_DETAIL_WINDOWS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::ne
 static PENDING_POS_SAVES: OnceLock<Mutex<Vec<(String, f64, f64)>>> = OnceLock::new();
 /// 所有詳情子視窗共用之 HTTP/TLS 連線池，避免每次 30s 刷新重建 TLS Connector
 static DETAIL_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+/// 主視窗最近一次同步給所有詳情子視窗的設定快照
+static LATEST_SYNCED_CONFIG: OnceLock<Mutex<Option<AppConfig>>> = OnceLock::new();
 
 fn open_windows_registry() -> &'static Mutex<Vec<(String, usize)>> {
     OPEN_DETAIL_WINDOWS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn latest_synced_config() -> &'static Mutex<Option<AppConfig>> {
+    LATEST_SYNCED_CONFIG.get_or_init(|| Mutex::new(None))
 }
 
 fn pending_pos_saves_queue() -> &'static Mutex<Vec<(String, f64, f64)>> {
@@ -87,6 +96,30 @@ pub fn take_pending_pos_saves() -> Vec<(String, f64, f64)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     std::mem::take(&mut *guard)
+}
+
+/// 通知所有已開啟之個股詳情子視窗：主視窗設定或自選股清單已變更
+pub fn notify_detail_windows_config_changed(cfg: &AppConfig) {
+    {
+        let mut guard = latest_synced_config()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(cfg.clone());
+    }
+    let hwnds: Vec<usize> = {
+        let mut guard = open_windows_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h as HWND) != 0 });
+        guard.iter().map(|(_, h)| *h).collect()
+    };
+    for h in hwnds {
+        unsafe {
+            if IsWindow(h as HWND) != 0 {
+                PostMessageW(h as HWND, WM_APP_DETAIL_SYNC, 0, 0);
+            }
+        }
+    }
 }
 
 fn shared_detail_agent() -> ureq::Agent {
@@ -333,9 +366,9 @@ struct DetailState {
     initial_quote: Option<QuoteData>,
     chart: Option<IntradayChartData>,
     loading: bool,
-    error_text: Option<String>,
+    last_error: Option<QuoteError>,
     refresh_choice: RefreshChoice,
-    fetch_rx: Option<Receiver<Result<IntradayChartData, String>>>,
+    fetch_rx: Option<Receiver<Result<IntradayChartData, QuoteError>>>,
     alive: std::sync::Arc<AtomicBool>,
     last_market_open: bool,
     fonts: DetailFonts,
@@ -378,11 +411,11 @@ impl DetailState {
         let lang = self.lang();
         let dark = self.config.dark_mode;
         let now_ts = Utc::now().timestamp();
-        let period = self
-            .chart
-            .as_ref()
-            .and_then(|c| c.trading_period)
-            .or_else(|| self.initial_quote.as_ref().and_then(|q| q.trading_period));
+        let period = active_trading_period(
+            self.chart.as_ref(),
+            self.initial_quote.as_ref(),
+            now_ts,
+        );
         let fallback = current_market_status(self.config.include_us_extended);
 
         let is_open_or_ext = match self.item.market {
@@ -445,39 +478,22 @@ impl DetailState {
     }
 
     fn is_market_open_for_timer(&self) -> bool {
-        let now_ts = Utc::now().timestamp();
-        let period = self
-            .chart
-            .as_ref()
-            .and_then(|c| c.trading_period)
-            .or_else(|| self.initial_quote.as_ref().and_then(|q| q.trading_period));
-        let fallback = current_market_status(self.config.include_us_extended);
-        match self.item.market {
-            Market::Tw => period.map_or(fallback.tw_open, |tp| tp.is_tw_open(now_ts)),
-            Market::Us => period.map_or(fallback.us_open, |tp| {
-                tp.is_us_open(now_ts, self.config.include_us_extended)
-            }),
-        }
+        resolve_market_open_at(
+            self.item.market,
+            self.chart.as_ref(),
+            self.initial_quote.as_ref(),
+            self.config.include_us_extended,
+            Utc::now(),
+        )
     }
 
     fn closed_trading_day_tag(&self) -> Option<String> {
-        let ts = self
-            .chart
-            .as_ref()
-            .and_then(|c| {
-                c.trading_period
-                    .map(|tp| tp.reg_start)
-                    .filter(|&t| t > 0)
-                    .or_else(|| c.points.last().map(|p| p.ts).filter(|&t| t > 0))
-            })
-            .or_else(|| {
-                self.initial_quote
-                    .as_ref()
-                    .and_then(|q| q.trading_period)
-                    .map(|tp| tp.reg_start)
-                    .filter(|&t| t > 0)
-            })?;
-        format_trading_day_tag(self.lang(), self.item.market, ts)
+        resolve_closed_trading_day_tag(
+            self.lang(),
+            self.item.market,
+            self.chart.as_ref(),
+            self.initial_quote.as_ref(),
+        )
     }
 
     fn start_fetch(&mut self) {
@@ -485,7 +501,7 @@ impl DetailState {
             return;
         }
         self.loading = true;
-        self.error_text = None;
+        self.last_error = None;
         let (tx, rx) = mpsc::channel();
         self.fetch_rx = Some(rx);
 
@@ -895,9 +911,10 @@ impl DetailState {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
             }
-        } else if let Some(err) = &self.error_text {
+        } else if let Some(err) = &self.last_error {
             let err_col = if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) };
-            draw_text_rect(dc, err, &readout_rc, err_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let summary = err.summary(lang);
+            draw_text_rect(dc, &summary, &readout_rc, err_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else if self.loading {
             draw_text_rect(dc, lang.chart_loading(), &readout_rc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
@@ -2139,12 +2156,12 @@ unsafe extern "system" fn detail_wndproc(
                         match res {
                             Ok(data) => {
                                 st.chart = Some(data);
-                                st.error_text = None;
+                                st.last_error = None;
                                 st.last_market_open = st.is_market_open_for_timer();
                                 title_needs_sync = true;
                             }
                             Err(e) => {
-                                st.error_text = Some(e);
+                                st.last_error = Some(e);
                             }
                         }
                     }
@@ -2156,6 +2173,52 @@ unsafe extern "system" fn detail_wndproc(
             }
             if should_repaint {
                 state_rc.borrow().repaint();
+            }
+            0
+        }
+        WM_APP_DETAIL_SYNC => {
+            let maybe_cfg = {
+                let guard = latest_synced_config()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            if let Some(new_cfg) = maybe_cfg {
+                let sync_action = {
+                    let mut st = state_rc.borrow_mut();
+                    let key = st.item.key();
+                    if let Some(updated_item) = new_cfg.watchlist.iter().find(|w| w.key() == key) {
+                        let dark_changed = st.config.dark_mode != new_cfg.dark_mode;
+                        let new_dark = new_cfg.dark_mode;
+                        let ext_changed = st.item.market == Market::Us
+                            && st.config.include_us_extended != new_cfg.include_us_extended;
+                        st.item = updated_item.clone();
+                        st.config = new_cfg;
+                        Some((dark_changed, new_dark, ext_changed))
+                    } else {
+                        None
+                    }
+                };
+                match sync_action {
+                    None => {
+                        unsafe { DestroyWindow(hwnd) };
+                        return 0;
+                    }
+                    Some((dark_changed, new_dark, ext_changed)) => {
+                        if dark_changed {
+                            apply_dark_title_bar(hwnd, new_dark);
+                        }
+                        sync_window_title(&state_rc);
+                        {
+                            let mut st = state_rc.borrow_mut();
+                            st.reset_timer();
+                            if ext_changed {
+                                st.start_fetch();
+                            }
+                            st.repaint();
+                        }
+                    }
+                }
             }
             0
         }
@@ -2291,10 +2354,7 @@ unsafe extern "system" fn detail_wndproc(
                         open_edit_position_dialog(hwnd, &item, cur_p, &config)
                         && alive.load(Ordering::Acquire) && unsafe { IsWindow(hwnd) != 0 } {
                             let (key, owner_hwnd) = {
-                                let mut st = state_rc.borrow_mut();
-                                st.item.shares = shares;
-                                st.item.avg_cost = cost;
-                                st.repaint();
+                                let st = state_rc.borrow();
                                 (st.item.key(), st.owner_hwnd)
                             };
                             enqueue_pos_save(key, shares, cost);
@@ -2380,6 +2440,7 @@ pub fn open_stock_detail_window(
     }
 
     if let Some(h) = existing_hwnd {
+        notify_detail_windows_config_changed(&config);
         unsafe {
             if IsIconic(h) != 0 {
                 ShowWindow(h, SW_RESTORE);
@@ -2509,7 +2570,7 @@ pub fn open_stock_detail_window(
             initial_quote,
             chart: cached_chart,
             loading: need_initial_fetch,
-            error_text: None,
+            last_error: None,
             refresh_choice: RefreshChoice::Sec30,
             fetch_rx: None,
             alive: std::sync::Arc::new(AtomicBool::new(true)),
@@ -2574,6 +2635,62 @@ fn format_ts_hm_for_market(market: Market, ts: i64) -> String {
     };
     let offset = market_tz_offset(market, ts);
     utc.with_timezone(&offset).format("%H:%M").to_string()
+}
+
+fn active_trading_period(
+    chart: Option<&IntradayChartData>,
+    initial_quote: Option<&QuoteData>,
+    now_ts: i64,
+) -> Option<TradingPeriod> {
+    chart
+        .and_then(|c| c.trading_period)
+        .filter(|tp| !tp.is_stale(now_ts))
+        .or_else(|| {
+            initial_quote
+                .and_then(|q| q.trading_period)
+                .filter(|tp| !tp.is_stale(now_ts))
+        })
+}
+
+fn resolve_market_open_at(
+    market: Market,
+    chart: Option<&IntradayChartData>,
+    initial_quote: Option<&QuoteData>,
+    include_us_extended: bool,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    let now_ts = now_utc.timestamp();
+    let period = active_trading_period(chart, initial_quote, now_ts);
+    let fallback = current_market_status_at(now_utc, include_us_extended);
+    match market {
+        Market::Tw => period.map_or(fallback.tw_open, |tp| tp.is_tw_open(now_ts)),
+        Market::Us => period.map_or(fallback.us_open, |tp| {
+            tp.is_us_open(now_ts, include_us_extended)
+        }),
+    }
+}
+
+fn resolve_closed_trading_day_tag(
+    lang: Lang,
+    market: Market,
+    chart: Option<&IntradayChartData>,
+    initial_quote: Option<&QuoteData>,
+) -> Option<String> {
+    let ts = chart
+        .and_then(|c| {
+            c.points
+                .last()
+                .map(|p| p.ts)
+                .filter(|&t| t > 0)
+                .or_else(|| c.trading_period.map(|tp| tp.reg_start).filter(|&t| t > 0))
+        })
+        .or_else(|| {
+            initial_quote
+                .and_then(|q| q.trading_period)
+                .map(|tp| tp.reg_start)
+                .filter(|&t| t > 0)
+        })?;
+    format_trading_day_tag(lang, market, ts)
 }
 
 fn format_trading_day_tag(lang: Lang, market: Market, ts: i64) -> Option<String> {
@@ -3057,5 +3174,139 @@ mod tests {
         // 無效時間戳應回傳 None
         assert_eq!(format_trading_day_tag(Lang::ZhTw, Market::Tw, 0), None);
         assert_eq!(format_trading_day_tag(Lang::ZhTw, Market::Tw, -1), None);
+    }
+
+    #[test]
+    fn closed_trading_day_tag_prefers_last_point_over_next_trading_period() {
+        // 美股前一交易日 2026-12-11 16:00 EST (21:00Z)，但開盤前 trading_period 已推進至 2026-12-14
+        let prev_pt = DateTime::parse_from_rfc3339("2026-12-11T16:00:00-05:00")
+            .unwrap()
+            .timestamp();
+        let next_reg_start = DateTime::parse_from_rfc3339("2026-12-14T09:30:00-05:00")
+            .unwrap()
+            .timestamp();
+        let next_reg_end = DateTime::parse_from_rfc3339("2026-12-14T16:00:00-05:00")
+            .unwrap()
+            .timestamp();
+        let us_tp = TradingPeriod {
+            reg_start: next_reg_start,
+            reg_end: next_reg_end,
+            ..Default::default()
+        };
+        let us_chart = dummy_chart(
+            Market::Us,
+            vec![crate::quote::IntradayPoint {
+                ts: prev_pt,
+                price: 150.0,
+                volume: 500,
+            }],
+            Some(us_tp),
+        );
+        assert_eq!(
+            resolve_closed_trading_day_tag(Lang::ZhTw, Market::Us, Some(&us_chart), None)
+                .as_deref(),
+            Some("（12/11）")
+        );
+        assert_eq!(
+            resolve_closed_trading_day_tag(Lang::En, Market::Us, Some(&us_chart), None).as_deref(),
+            Some("(12/11)")
+        );
+
+        // 台股亦同：points 屬於 12/11，而 trading_period 已推進至 12/14
+        let tw_prev_pt = DateTime::parse_from_rfc3339("2026-12-11T13:30:00+08:00")
+            .unwrap()
+            .timestamp();
+        let tw_next_start = DateTime::parse_from_rfc3339("2026-12-14T09:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let tw_chart = dummy_chart(
+            Market::Tw,
+            vec![crate::quote::IntradayPoint {
+                ts: tw_prev_pt,
+                price: 1000.0,
+                volume: 100,
+            }],
+            Some(TradingPeriod {
+                reg_start: tw_next_start,
+                reg_end: tw_next_start + 270 * 60,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            resolve_closed_trading_day_tag(Lang::ZhTw, Market::Tw, Some(&tw_chart), None)
+                .as_deref(),
+            Some("（12/11）")
+        );
+
+        // 若 points 為空，才退回 trading_period.reg_start
+        let tw_empty = dummy_chart(
+            Market::Tw,
+            Vec::new(),
+            Some(TradingPeriod {
+                reg_start: tw_next_start,
+                reg_end: tw_next_start + 270 * 60,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            resolve_closed_trading_day_tag(Lang::ZhTw, Market::Tw, Some(&tw_empty), None)
+                .as_deref(),
+            Some("（12/14）")
+        );
+    }
+
+    #[test]
+    fn stale_trading_period_does_not_lock_market_closed_during_open_hours() {
+        // 台股週五 2026-12-11 交易時段，於週一 2026-12-14 10:00+08:00 盤中時已過期
+        let tw_fri_start = DateTime::parse_from_rfc3339("2026-12-11T09:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let tw_fri_end = DateTime::parse_from_rfc3339("2026-12-11T13:30:00+08:00")
+            .unwrap()
+            .timestamp();
+        let tw_stale_tp = TradingPeriod {
+            reg_start: tw_fri_start,
+            reg_end: tw_fri_end,
+            ..Default::default()
+        };
+        let tw_now_open = DateTime::parse_from_rfc3339("2026-12-14T10:00:00+08:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(tw_stale_tp.is_stale(tw_now_open.timestamp()));
+        assert!(!tw_stale_tp.is_tw_open(tw_now_open.timestamp()));
+        let tw_chart = dummy_chart(Market::Tw, Vec::new(), Some(tw_stale_tp));
+        assert!(resolve_market_open_at(
+            Market::Tw,
+            Some(&tw_chart),
+            None,
+            false,
+            tw_now_open
+        ));
+
+        // 美股週五 2026-12-11 交易時段，於週一 2026-12-14 10:30 EST 盤中時已過期
+        let us_fri_start = DateTime::parse_from_rfc3339("2026-12-11T09:30:00-05:00")
+            .unwrap()
+            .timestamp();
+        let us_fri_end = DateTime::parse_from_rfc3339("2026-12-11T16:00:00-05:00")
+            .unwrap()
+            .timestamp();
+        let us_stale_tp = TradingPeriod {
+            reg_start: us_fri_start,
+            reg_end: us_fri_end,
+            ..Default::default()
+        };
+        let us_now_open = DateTime::parse_from_rfc3339("2026-12-14T10:30:00-05:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(us_stale_tp.is_stale(us_now_open.timestamp()));
+        assert!(!us_stale_tp.is_us_open(us_now_open.timestamp(), false));
+        let us_chart = dummy_chart(Market::Us, Vec::new(), Some(us_stale_tp));
+        assert!(resolve_market_open_at(
+            Market::Us,
+            Some(&us_chart),
+            None,
+            false,
+            us_now_open
+        ));
     }
 }

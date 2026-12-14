@@ -2,6 +2,7 @@
 //! 使用 Windows 原生 DPAPI (`CryptProtectData` / `CryptUnprotectData`) 搭配應用程式專屬熵值，
 //! 確保自選股與持股成本在磁碟上為密文，防止其他使用者或其他程式讀取。
 
+use crate::i18n::SaveError;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -16,6 +17,7 @@ const APP_ENTROPY: &[u8] = b"simple_stock::tgsastudio::dpapi::v1::#9F4A7C2E";
 #[cfg(target_os = "windows")]
 mod dpapi {
     use super::APP_ENTROPY;
+    use crate::i18n::SaveError;
     use std::ptr;
 
     #[repr(C)]
@@ -54,9 +56,8 @@ mod dpapi {
         fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
 
-    pub fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
-        let cb_in = u32::try_from(plaintext.len())
-            .map_err(|_| "DPAPI input exceeds u32::MAX".to_string())?;
+    pub fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, SaveError> {
+        let cb_in = u32::try_from(plaintext.len()).map_err(|_| SaveError::InputTooLarge)?;
         let in_blob = DataBlob {
             cb_data: cb_in,
             pb_data: plaintext.as_ptr() as *mut u8,
@@ -88,7 +89,7 @@ mod dpapi {
                     LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
                 }
             }
-            return Err("DPAPI CryptProtectData failed".to_string());
+            return Err(SaveError::DpapiFailed);
         }
 
         if out_blob.cb_data == 0 || out_blob.pb_data.is_null() {
@@ -97,7 +98,7 @@ mod dpapi {
                     LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
                 }
             }
-            return Err("DPAPI CryptProtectData returned empty buffer".to_string());
+            return Err(SaveError::DpapiFailed);
         }
 
         let result = unsafe {
@@ -168,7 +169,7 @@ mod dpapi {
     }
 }
 
-pub fn encrypt_bytes(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+pub fn encrypt_bytes(plaintext: &[u8]) -> Result<Vec<u8>, SaveError> {
     #[cfg(target_os = "windows")]
     {
         let mut out = Vec::with_capacity(MAGIC_HEADER.len() + plaintext.len() + 256);
@@ -202,9 +203,9 @@ fn is_transient_win_io_error(err: &std::io::Error) -> bool {
         || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
-pub fn write_encrypted(path: &Path, plaintext: &[u8]) -> Result<(), String> {
+pub fn write_encrypted(path: &Path, plaintext: &[u8]) -> Result<(), SaveError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("Create dir failed: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| SaveError::CreateDirFailed(e.to_string()))?;
     }
     let encrypted = encrypt_bytes(plaintext)?;
     let tmp_path = path.with_extension("dat.tmp");
@@ -216,7 +217,7 @@ pub fn write_encrypted(path: &Path, plaintext: &[u8]) -> Result<(), String> {
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Write temp failed: {e}"));
+        return Err(SaveError::WriteTempFailed(e.to_string()));
     }
 
     for attempt in 0..=3 {
@@ -227,7 +228,7 @@ pub fn write_encrypted(path: &Path, plaintext: &[u8]) -> Result<(), String> {
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(format!("Rename failed: {e}"));
+                return Err(SaveError::RenameFailed(e.to_string()));
             }
         }
     }

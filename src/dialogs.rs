@@ -5,7 +5,7 @@
 //! 3. 設定對話框（刷新頻率 / 省電開關 / 語系 / 配色 / 透明度 / 深淺色 / 置頂 / GitHub 檢查更新）
 
 use crate::config::{AppConfig, ColorScheme, FxPair, LanguageSetting, Market, RefreshMode, StockItem};
-use crate::i18n::{Lang, resolve_lang};
+use crate::i18n::{Lang, QuoteError, UpdateError, resolve_lang};
 use crate::quote::{
     FxQuoteData, SearchResult, format_fx_rate, fx_decimals, guess_market, search_symbols,
     verify_stock_symbol,
@@ -32,27 +32,26 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
     EndPaint, FillRect, GetDC, GetStockObject, HBRUSH, HDC, HFONT, InvalidateRect, NULL_BRUSH,
-    OPAQUE, PAINTSTRUCT, PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    OPAQUE, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetDlgCtrlID,
-    GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LBS_NOTIFY, LoadCursorW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION,
-    WS_CHILD,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetDlgItem,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
+    IDC_ARROW, IsDialogMessageW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY,
+    LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_DLG_ASYNC: u32 = WM_APP + 10;
@@ -106,6 +105,14 @@ fn apply_ctrl_theme(ctrl: HWND, dark: bool, class: &str) {
     }
 }
 
+fn dlg_bg_color(dark: bool) -> u32 {
+    if dark {
+        rgb(24, 29, 39)
+    } else {
+        rgb(246, 248, 252)
+    }
+}
+
 /// 對話框深淺色主題畫刷快取
 struct DlgTheme {
     bg_col: u32,
@@ -117,10 +124,11 @@ struct DlgTheme {
 
 impl DlgTheme {
     fn new(dark: bool) -> Self {
-        let (bg_col, edit_bg, text_col) = if dark {
-            (rgb(24, 29, 39), rgb(35, 42, 56), rgb(232, 238, 246))
+        let bg_col = dlg_bg_color(dark);
+        let (edit_bg, text_col) = if dark {
+            (rgb(35, 42, 56), rgb(232, 238, 246))
         } else {
-            (rgb(246, 248, 252), rgb(255, 255, 255), rgb(24, 28, 36))
+            (rgb(255, 255, 255), rgb(24, 28, 36))
         };
         unsafe {
             Self {
@@ -201,9 +209,8 @@ fn dlg_outer_size(dpi: u32, client_w_l: i32, client_h_l: i32) -> (i32, i32) {
     (wr.right - wr.left, wr.bottom - wr.top)
 }
 
-fn get_ctrl_text(hwnd: HWND, id: i32) -> String {
+fn get_hwnd_text(ctrl: HWND) -> String {
     unsafe {
-        let ctrl = GetDlgItem(hwnd, id);
         if ctrl.is_null() {
             return String::new();
         }
@@ -215,6 +222,139 @@ fn get_ctrl_text(hwnd: HWND, id: i32) -> String {
         let copied = GetWindowTextW(ctrl, buf.as_mut_ptr(), buf.len() as i32);
         String::from_utf16_lossy(&buf[..copied.max(0) as usize])
     }
+}
+
+fn get_ctrl_text(hwnd: HWND, id: i32) -> String {
+    unsafe { get_hwnd_text(GetDlgItem(hwnd, id)) }
+}
+
+fn set_ctrl_enabled(hwnd: HWND, id: i32, enabled: bool) {
+    unsafe {
+        let ctrl = GetDlgItem(hwnd, id);
+        if !ctrl.is_null() {
+            EnableWindow(ctrl, if enabled { 1 } else { 0 });
+            InvalidateRect(ctrl, ptr::null(), 0);
+        }
+    }
+}
+
+/// 共用自繪圓角按鈕繪製核心（先以母對話框底色填滿圓角邊角，再繪圓角外框與可選鍵盤焦點框）
+#[allow(clippy::too_many_arguments)]
+fn draw_themed_button_colors(
+    hdc: HDC,
+    rc: RECT,
+    label: &str,
+    dark: bool,
+    bg_col: u32,
+    border_col: u32,
+    txt_col: u32,
+    focus_col: u32,
+    item_state: u32,
+    font: HFONT,
+    dpi: u32,
+) {
+    unsafe {
+        let dlg_br = CreateSolidBrush(dlg_bg_color(dark));
+        FillRect(hdc, &rc, dlg_br);
+        DeleteObject(dlg_br as _);
+
+        let rad = sc(dpi, 5).max(3);
+        let br = CreateSolidBrush(bg_col);
+        let pen = CreatePen(PS_SOLID, 1, border_col);
+        let old_br = SelectObject(hdc, br as _);
+        let old_pen = SelectObject(hdc, pen as _);
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_br);
+        DeleteObject(pen as _);
+        DeleteObject(br as _);
+
+        if (item_state & ODS_FOCUS) != 0 && (item_state & ODS_DISABLED) == 0 {
+            let inset = sc(dpi, 3).max(2);
+            if rc.right - rc.left > inset * 2 + 2 && rc.bottom - rc.top > inset * 2 + 2 {
+                let focus_rad = (rad - sc(dpi, 1)).max(2);
+                let fpen = CreatePen(PS_DOT, 1, focus_col);
+                let old_fp = SelectObject(hdc, fpen as _);
+                let old_fb = SelectObject(hdc, GetStockObject(NULL_BRUSH as i32) as _);
+                SetBkMode(hdc, TRANSPARENT as i32);
+                RoundRect(
+                    hdc,
+                    rc.left + inset,
+                    rc.top + inset,
+                    rc.right - inset,
+                    rc.bottom - inset,
+                    focus_rad,
+                    focus_rad,
+                );
+                SelectObject(hdc, old_fb);
+                SelectObject(hdc, old_fp);
+                DeleteObject(fpen as _);
+            }
+        }
+
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, txt_col);
+        let old_f = SelectObject(hdc, font as _);
+        let w = to_wide(label);
+        let mut tr = rc;
+        DrawTextW(
+            hdc,
+            w.as_ptr(),
+            (w.len().saturating_sub(1)) as i32,
+            &mut tr,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_f);
+    }
+}
+
+/// 繪製主題化對話框按鈕（支援停用態 `ODS_DISABLED`、按下態 `ODS_SELECTED` 與鍵盤焦點框 `ODS_FOCUS`）
+#[allow(clippy::too_many_arguments)]
+fn draw_themed_dlg_button(
+    hdc: HDC,
+    rc: RECT,
+    label: &str,
+    dark: bool,
+    primary: bool,
+    item_state: u32,
+    font: HFONT,
+    dpi: u32,
+) {
+    let disabled = (item_state & ODS_DISABLED) != 0;
+    let pressed = (item_state & ODS_SELECTED) != 0;
+    let (bg, border, txt) = if disabled {
+        if dark {
+            (rgb(30, 36, 48), rgb(46, 54, 72), rgb(94, 106, 128))
+        } else {
+            (rgb(234, 238, 244), rgb(208, 214, 224), rgb(150, 160, 176))
+        }
+    } else if primary {
+        (
+            if pressed { rgb(18, 48, 108) } else { rgb(22, 61, 134) },
+            rgb(45, 91, 171),
+            rgb(255, 255, 255),
+        )
+    } else if dark {
+        (
+            if pressed { rgb(32, 39, 52) } else { rgb(42, 50, 66) },
+            rgb(62, 74, 96),
+            rgb(232, 238, 246),
+        )
+    } else {
+        (
+            if pressed { rgb(228, 234, 244) } else { rgb(238, 242, 248) },
+            rgb(192, 204, 222),
+            rgb(32, 42, 58),
+        )
+    };
+    let focus_col = if dark || primary {
+        rgb(147, 197, 253)
+    } else {
+        rgb(37, 99, 235)
+    };
+    draw_themed_button_colors(
+        hdc, rc, label, dark, bg, border, txt, focus_col, item_state, font, dpi,
+    );
 }
 
 fn set_ctrl_text(hwnd: HWND, id: i32, text: &str) {
@@ -456,6 +596,7 @@ struct EditPosState {
     current_price: Option<f64>,
     lang: Lang,
     dark: bool,
+    dpi: u32,
     theme: DlgTheme,
     font: HFONT,
     result: Option<(f64, f64)>,
@@ -490,6 +631,30 @@ unsafe extern "system" fn edit_pos_wndproc(
     }
 
     match msg {
+        WM_DRAWITEM => {
+            if lparam != 0 {
+                let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                let id = dis.CtlID as i32;
+                let label = match id {
+                    ID_EP_SAVE => st.lang.btn_save(),
+                    ID_EP_CLEAR => st.lang.btn_clear_pos(),
+                    ID_EP_CANCEL => st.lang.btn_cancel(),
+                    _ => return 0,
+                };
+                draw_themed_dlg_button(
+                    dis.hDC,
+                    dis.rcItem,
+                    label,
+                    st.dark,
+                    id == ID_EP_SAVE,
+                    dis.itemState,
+                    st.font,
+                    st.dpi,
+                );
+                return 1;
+            }
+            0
+        }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
             let code = ((wparam >> 16) & 0xFFFF) as u16;
@@ -506,6 +671,21 @@ unsafe extern "system" fn edit_pos_wndproc(
                 else {
                     return 0;
                 };
+                if (shares > 0.0) != (cost > 0.0) {
+                    show_themed_message(
+                        hwnd,
+                        st.lang.edit_pos_title(),
+                        st.lang.invalid_partial_position_msg(),
+                        MsgKind::Warn,
+                        st.dark,
+                        st.lang,
+                    );
+                    let focus_id = if shares == 0.0 { ID_EP_SHARES } else { ID_EP_COST };
+                    unsafe {
+                        SetFocus(GetDlgItem(hwnd, focus_id));
+                    }
+                    return 0;
+                }
                 st.result = Some((shares, cost));
                 st.done.store(true, Ordering::Release);
             } else if id == ID_EP_CLEAR {
@@ -695,15 +875,13 @@ pub fn open_edit_position_dialog(
 
     let dark = cfg.dark_mode;
     let font = font_regular(sc(dpi, 13));
-    let shares_init = if item.shares > 0.0 {
-        format_shares(item.shares).replace(',', "")
+    let (shares_init, cost_init) = if item.has_position() {
+        (
+            format_shares(item.shares).replace(',', ""),
+            format!("{:.2}", item.avg_cost),
+        )
     } else {
-        String::new()
-    };
-    let cost_init = if item.avg_cost > 0.0 {
-        format!("{:.2}", item.avg_cost)
-    } else {
-        String::new()
+        ("0".to_string(), "0".to_string())
     };
 
     create_ctrl(dlg, dpi, dark, "STATIC", lang.label_shares(), SS_NOPREFIX, 18, 20, 92, 22, 0, font);
@@ -746,7 +924,7 @@ pub fn open_edit_position_dialog(
         dark,
         "BUTTON",
         lang.btn_save(),
-        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         66,
         140,
         82,
@@ -760,7 +938,7 @@ pub fn open_edit_position_dialog(
         dark,
         "BUTTON",
         lang.btn_clear_pos(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         156,
         140,
         82,
@@ -774,7 +952,7 @@ pub fn open_edit_position_dialog(
         dark,
         "BUTTON",
         lang.btn_cancel(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         246,
         140,
         82,
@@ -788,6 +966,7 @@ pub fn open_edit_position_dialog(
         current_price,
         lang,
         dark: cfg.dark_mode,
+        dpi,
         theme: DlgTheme::new(cfg.dark_mode),
         font,
         result: None,
@@ -829,14 +1008,22 @@ struct AddStockState {
     dark: bool,
     dpi: u32,
     theme: DlgTheme,
+    font: HFONT,
     existing_keys: Vec<String>,
     added: RefCell<Vec<StockItem>>,
     results: RefCell<Vec<SearchResult>>,
-    search_rx: RefCell<Option<Receiver<Result<Vec<SearchResult>, String>>>>,
-    verify_rx: RefCell<Option<Receiver<(StockItem, Result<String, String>)>>>,
+    search_rx: RefCell<Option<Receiver<Result<Vec<SearchResult>, QuoteError>>>>,
+    verify_rx: RefCell<Option<Receiver<(StockItem, Result<String, QuoteError>)>>>,
     status_is_error: Cell<bool>,
     done: AtomicBool,
     alive: Arc<AtomicBool>,
+}
+
+fn add_stock_has_unsaved_position(hwnd: HWND) -> bool {
+    [ID_ADD_SHARES, ID_ADD_COST].iter().any(|&id| {
+        let clean = get_ctrl_text(hwnd, id).trim().replace(',', "");
+        !clean.is_empty() && clean != "0"
+    })
 }
 
 fn read_add_position(hwnd: HWND, st: &AddStockState) -> Option<(f64, f64)> {
@@ -854,6 +1041,17 @@ fn read_add_position(hwnd: HWND, st: &AddStockState) -> Option<(f64, f64)> {
         set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_number_msg());
         return None;
     };
+    if (shares > 0.0) != (avg_cost > 0.0) {
+        let msg = st.lang.invalid_partial_position_msg();
+        st.status_is_error.set(true);
+        set_ctrl_text(hwnd, ID_ADD_STATUS, msg);
+        show_themed_message(hwnd, st.lang.add_title(), msg, MsgKind::Warn, st.dark, st.lang);
+        let focus_id = if shares == 0.0 { ID_ADD_SHARES } else { ID_ADD_COST };
+        unsafe {
+            SetFocus(GetDlgItem(hwnd, focus_id));
+        }
+        return None;
+    }
     Some((shares, avg_cost))
 }
 
@@ -905,6 +1103,30 @@ unsafe extern "system" fn add_stock_wndproc(
     }
 
     match msg {
+        WM_DRAWITEM => {
+            if lparam != 0 {
+                let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                let id = dis.CtlID as i32;
+                let label = match id {
+                    ID_ADD_SEARCH => st.lang.btn_search(),
+                    ID_ADD_DIRECT => st.lang.btn_add_direct(),
+                    ID_ADD_CLOSE => st.lang.btn_close(),
+                    _ => return 0,
+                };
+                draw_themed_dlg_button(
+                    dis.hDC,
+                    dis.rcItem,
+                    label,
+                    st.dark,
+                    id == ID_ADD_DIRECT,
+                    dis.itemState,
+                    st.font,
+                    st.dpi,
+                );
+                return 1;
+            }
+            0
+        }
         WM_APP_DLG_ASYNC => {
             if wparam == 1 {
                 let recv_verify = {
@@ -922,18 +1144,31 @@ unsafe extern "system" fn add_stock_wndproc(
                     }
                 };
                 if let Some((mut item, verify_res)) = recv_verify {
-                    unsafe {
-                        EnableWindow(GetDlgItem(hwnd, ID_ADD_DIRECT), 1);
-                        EnableWindow(GetDlgItem(hwnd, ID_ADD_SEARCH), 1);
-                    }
+                    set_ctrl_enabled(hwnd, ID_ADD_DIRECT, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_SEARCH, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_LIST, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_SYM, true);
                     match verify_res {
                         Ok(real_name) => {
                             item.name = real_name;
                             try_push_stock(hwnd, st, item);
                         }
-                        Err(_) => {
+                        Err(qe) => {
                             st.status_is_error.set(true);
-                            set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.symbol_not_found());
+                            if qe.is_network_error() {
+                                let msg = qe.summary(st.lang);
+                                set_ctrl_text(hwnd, ID_ADD_STATUS, &msg);
+                                show_themed_message(
+                                    hwnd,
+                                    st.lang.add_title(),
+                                    &msg,
+                                    MsgKind::Warn,
+                                    st.dark,
+                                    st.lang,
+                                );
+                            } else {
+                                set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.symbol_not_found());
+                            }
                         }
                     }
                 }
@@ -954,6 +1189,8 @@ unsafe extern "system" fn add_stock_wndproc(
                 }
             };
             if let Some(res) = recv_res {
+                set_ctrl_enabled(hwnd, ID_ADD_SEARCH, true);
+                set_ctrl_enabled(hwnd, ID_ADD_DIRECT, true);
                 let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
                 unsafe {
                     SendMessageW(lb, LB_RESETCONTENT, 0, 0);
@@ -1022,9 +1259,9 @@ unsafe extern "system" fn add_stock_wndproc(
                             },
                         );
                     }
-                    Err(e) => {
+                    Err(qe) => {
                         st.status_is_error.set(true);
-                        set_ctrl_text(hwnd, ID_ADD_STATUS, &e);
+                        set_ctrl_text(hwnd, ID_ADD_STATUS, &qe.summary(st.lang));
                     }
                 }
             }
@@ -1047,84 +1284,115 @@ unsafe extern "system" fn add_stock_wndproc(
                     }
                 }
             } else if id == ID_ADD_SEARCH {
+                if st.search_rx.borrow().is_some() || st.verify_rx.borrow().is_some() {
+                    return 0;
+                }
                 let query = get_ctrl_text(hwnd, ID_ADD_SYM).trim().to_string();
-                if !query.is_empty() {
+                if query.is_empty() {
+                    st.status_is_error.set(true);
+                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_symbol_format_msg());
+                    unsafe {
+                        SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
+                    }
+                    return 0;
+                }
+                st.status_is_error.set(false);
+                set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.searching());
+                set_ctrl_enabled(hwnd, ID_ADD_SEARCH, false);
+                set_ctrl_enabled(hwnd, ID_ADD_DIRECT, false);
+                let (tx, rx) = mpsc::channel();
+                *st.search_rx.borrow_mut() = Some(rx);
+                let hwnd_num = hwnd as usize;
+                let alive = st.alive.clone();
+                thread::spawn(move || {
+                    let r = search_symbols(&query);
+                    if alive.load(Ordering::Acquire) {
+                        let _ = tx.send(r);
+                        unsafe {
+                            PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 0, 0);
+                        }
+                    }
+                });
+            } else if id == ID_ADD_DIRECT {
+                if st.search_rx.borrow().is_some() || st.verify_rx.borrow().is_some() {
+                    return 0;
+                }
+                let sym = get_ctrl_text(hwnd, ID_ADD_SYM).trim().to_uppercase();
+                if sym.is_empty() {
+                    st.status_is_error.set(true);
+                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_symbol_format_msg());
+                    show_themed_message(
+                        hwnd,
+                        st.lang.add_title(),
+                        st.lang.invalid_symbol_format_msg(),
+                        MsgKind::Warn,
+                        st.dark,
+                        st.lang,
+                    );
+                    unsafe {
+                        SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
+                    }
+                    return 0;
+                }
+                let cb = unsafe { GetDlgItem(hwnd, ID_ADD_MARKET) };
+                let mkt = if unsafe { SendMessageW(cb, CB_GETCURSEL, 0, 0) } == 0 {
+                    Market::Tw
+                } else {
+                    Market::Us
+                };
+                if !is_valid_stock_symbol_format(&sym, mkt) {
+                    st.status_is_error.set(true);
+                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_symbol_format_msg());
+                    show_themed_message(hwnd, st.lang.add_title(), st.lang.invalid_symbol_format_msg(), MsgKind::Warn, st.dark, st.lang);
+                    unsafe {
+                        SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
+                    }
+                    return 0;
+                }
+                let Some((shares, avg_cost)) = read_add_position(hwnd, st) else {
+                    return 0;
+                };
+                let matched_name = {
+                    let results = st.results.borrow();
+                    results
+                        .iter()
+                        .find(|r| r.market == mkt && r.symbol.eq_ignore_ascii_case(&sym))
+                        .map(|r| r.name.clone())
+                };
+                let item = StockItem {
+                    symbol: sym.clone(),
+                    name: matched_name.clone().unwrap_or_else(|| sym.clone()),
+                    market: mkt,
+                    shares,
+                    avg_cost,
+                };
+                if st.existing_keys.iter().any(|k| k == &item.key()) || matched_name.is_some() {
+                    try_push_stock(hwnd, st, item);
+                } else {
                     st.status_is_error.set(false);
-                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.searching());
+                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.verifying_symbol());
+                    set_ctrl_enabled(hwnd, ID_ADD_DIRECT, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_SEARCH, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_LIST, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_SYM, false);
                     let (tx, rx) = mpsc::channel();
-                    *st.search_rx.borrow_mut() = Some(rx);
+                    *st.verify_rx.borrow_mut() = Some(rx);
                     let hwnd_num = hwnd as usize;
                     let alive = st.alive.clone();
                     thread::spawn(move || {
-                        let r = search_symbols(&query);
+                        let res = verify_stock_symbol(&sym, mkt);
                         if alive.load(Ordering::Acquire) {
-                            let _ = tx.send(r);
+                            let _ = tx.send((item, res));
                             unsafe {
-                                PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 0, 0);
+                                PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 1, 0);
                             }
                         }
                     });
                 }
-            } else if id == ID_ADD_DIRECT {
-                let sym = get_ctrl_text(hwnd, ID_ADD_SYM).trim().to_uppercase();
-                if !sym.is_empty() && st.verify_rx.borrow().is_none() {
-                    let cb = unsafe { GetDlgItem(hwnd, ID_ADD_MARKET) };
-                    let mkt = if unsafe { SendMessageW(cb, CB_GETCURSEL, 0, 0) } == 0 {
-                        Market::Tw
-                    } else {
-                        Market::Us
-                    };
-                    if !is_valid_stock_symbol_format(&sym, mkt) {
-                        st.status_is_error.set(true);
-                        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_symbol_format_msg());
-                        show_themed_message(hwnd, st.lang.add_title(), st.lang.invalid_symbol_format_msg(), MsgKind::Warn, st.dark, st.lang);
-                        unsafe {
-                            SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
-                        }
-                        return 0;
-                    }
-                    let Some((shares, avg_cost)) = read_add_position(hwnd, st) else {
-                        return 0;
-                    };
-                    let matched_name = {
-                        let results = st.results.borrow();
-                        results
-                            .iter()
-                            .find(|r| r.market == mkt && r.symbol.eq_ignore_ascii_case(&sym))
-                            .map(|r| r.name.clone())
-                    };
-                    let item = StockItem {
-                        symbol: sym.clone(),
-                        name: matched_name.clone().unwrap_or_else(|| sym.clone()),
-                        market: mkt,
-                        shares,
-                        avg_cost,
-                    };
-                    if st.existing_keys.iter().any(|k| k == &item.key()) || matched_name.is_some() {
-                        try_push_stock(hwnd, st, item);
-                    } else {
-                        st.status_is_error.set(false);
-                        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.verifying_symbol());
-                        unsafe {
-                            EnableWindow(GetDlgItem(hwnd, ID_ADD_DIRECT), 0);
-                            EnableWindow(GetDlgItem(hwnd, ID_ADD_SEARCH), 0);
-                        }
-                        let (tx, rx) = mpsc::channel();
-                        *st.verify_rx.borrow_mut() = Some(rx);
-                        let hwnd_num = hwnd as usize;
-                        let alive = st.alive.clone();
-                        thread::spawn(move || {
-                            let res = verify_stock_symbol(&sym, mkt);
-                            if alive.load(Ordering::Acquire) {
-                                let _ = tx.send((item, res));
-                                unsafe {
-                                    PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 1, 0);
-                                }
-                            }
-                        });
-                    }
-                }
             } else if id == ID_ADD_LIST && (code == LBN_DBLCLK || code == LBN_SELCHANGE) {
+                if code == LBN_DBLCLK && st.verify_rx.borrow().is_some() {
+                    return 0;
+                }
                 let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
                 let sel = unsafe { SendMessageW(lb, LB_GETCURSEL, 0, 0) };
                 let picked = if sel >= 0 {
@@ -1155,11 +1423,21 @@ unsafe extern "system" fn add_stock_wndproc(
                     }
                 }
             } else if id == ID_ADD_CLOSE || id == IDCANCEL {
+                if add_stock_has_unsaved_position(hwnd)
+                    && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.add_title())
+                {
+                    return 0;
+                }
                 st.done.store(true, Ordering::Release);
             }
             0
         }
         WM_CLOSE => {
+            if add_stock_has_unsaved_position(hwnd)
+                && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.add_title())
+            {
+                return 0;
+            }
             st.done.store(true, Ordering::Release);
             0
         }
@@ -1246,7 +1524,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         dark,
         "BUTTON",
         lang.btn_search(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         316,
         37,
         108,
@@ -1286,7 +1564,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         dpi,
         dark,
         "EDIT",
-        "",
+        "0",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         112,
         109,
@@ -1301,7 +1579,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         dpi,
         dark,
         "EDIT",
-        "",
+        "0",
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         316,
         109,
@@ -1335,7 +1613,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         dark,
         "BUTTON",
         lang.btn_add_direct(),
-        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         214,
         304,
         118,
@@ -1349,7 +1627,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         dark,
         "BUTTON",
         lang.btn_close(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         340,
         304,
         84,
@@ -1363,6 +1641,7 @@ pub fn open_add_stock_dialog(parent: HWND, cfg: &AppConfig) -> Vec<StockItem> {
         dark,
         dpi,
         theme: DlgTheme::new(cfg.dark_mode),
+        font,
         existing_keys: cfg.watchlist.iter().map(|s| s.key()).collect(),
         added: RefCell::new(Vec::new()),
         results: RefCell::new(Vec::new()),
@@ -1441,7 +1720,7 @@ struct SettingsState {
     saved: Cell<bool>,
     done: AtomicBool,
     alive: Arc<AtomicBool>,
-    update_rx: RefCell<Option<Receiver<Result<UpdateCheckResult, String>>>>,
+    update_rx: RefCell<Option<Receiver<Result<UpdateCheckResult, UpdateError>>>>,
     download_url: RefCell<Option<String>>,
 }
 
@@ -1538,17 +1817,23 @@ fn switch_settings_tab(dlg: HWND, st: &SettingsState, tab: usize) {
 
 fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
     let is_active = tab_idx == st.active_tab.get();
+    let is_disabled = (dis.itemState & ODS_DISABLED) != 0;
     let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
+    let is_focused = (dis.itemState & ODS_FOCUS) != 0 && !is_disabled;
     let (bg_col, txt_col, accent_col) = if st.dark {
         (
-            if is_active {
+            if is_disabled {
+                rgb(24, 29, 39)
+            } else if is_active {
                 rgb(38, 46, 62)
             } else if is_pressed {
                 rgb(32, 39, 52)
             } else {
                 rgb(24, 29, 39)
             },
-            if is_active {
+            if is_disabled {
+                rgb(94, 106, 128)
+            } else if is_active {
                 rgb(238, 244, 255)
             } else {
                 rgb(154, 166, 188)
@@ -1557,14 +1842,18 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
         )
     } else {
         (
-            if is_active {
+            if is_disabled {
+                rgb(246, 248, 252)
+            } else if is_active {
                 rgb(255, 255, 255)
             } else if is_pressed {
                 rgb(234, 240, 249)
             } else {
                 rgb(246, 248, 252)
             },
-            if is_active {
+            if is_disabled {
+                rgb(150, 160, 176)
+            } else if is_active {
                 rgb(22, 92, 192)
             } else {
                 rgb(94, 104, 122)
@@ -1587,8 +1876,8 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
         FillRect(hdc, &rc, bg_brush);
         DeleteObject(bg_brush as _);
 
-        if is_active {
-            let bar_h = sc(st.dpi, 2).max(2);
+        let bar_h = sc(st.dpi, 2).max(2);
+        if is_active && !is_disabled {
             let bar_rc = RECT {
                 left: rc.left + sc(st.dpi, 6),
                 top: rc.bottom - bar_h,
@@ -1598,6 +1887,34 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
             let accent_brush = CreateSolidBrush(accent_col);
             FillRect(hdc, &bar_rc, accent_brush);
             DeleteObject(accent_brush as _);
+        }
+
+        if is_focused {
+            let inset = sc(st.dpi, 3).max(2);
+            let bot_inset = if is_active { (bar_h + sc(st.dpi, 2)).max(inset) } else { inset };
+            if rc.right - rc.left > inset * 2 + 2 && rc.bottom - rc.top > inset + bot_inset + 2 {
+                let focus_col = if st.dark {
+                    rgb(147, 197, 253)
+                } else {
+                    rgb(37, 99, 235)
+                };
+                let fpen = CreatePen(PS_DOT, 1, focus_col);
+                let old_fp = SelectObject(hdc, fpen as _);
+                let old_fb = SelectObject(hdc, GetStockObject(NULL_BRUSH as i32) as _);
+                SetBkMode(hdc, TRANSPARENT as i32);
+                RoundRect(
+                    hdc,
+                    rc.left + inset,
+                    rc.top + inset,
+                    rc.right - inset,
+                    rc.bottom - bot_inset,
+                    sc(st.dpi, 3).max(2),
+                    sc(st.dpi, 3).max(2),
+                );
+                SelectObject(hdc, old_fb);
+                SelectObject(hdc, old_fp);
+                DeleteObject(fpen as _);
+            }
         }
 
         let font = if is_active {
@@ -1621,71 +1938,29 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
     }
 }
 
-fn draw_custom_button(
-    st: &SettingsState,
-    dis: &DRAWITEMSTRUCT,
-    label: &str,
-    bg_col: u32,
-    border_col: u32,
-    txt_col: u32,
-    font: HFONT,
-) {
-    unsafe {
-        let hdc = dis.hDC;
-        let rc = dis.rcItem;
-        let bg_brush = CreateSolidBrush(bg_col);
-        FillRect(hdc, &rc, bg_brush);
-        DeleteObject(bg_brush as _);
-
-        let border_brush = CreateSolidBrush(border_col);
-        let bw = sc(st.dpi, 1).max(1);
-        let top = RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.top + bw };
-        let bot = RECT { left: rc.left, top: rc.bottom - bw, right: rc.right, bottom: rc.bottom };
-        let lft = RECT { left: rc.left, top: rc.top, right: rc.left + bw, bottom: rc.bottom };
-        let rgt = RECT { left: rc.right - bw, top: rc.top, right: rc.right, bottom: rc.bottom };
-        FillRect(hdc, &top, border_brush);
-        FillRect(hdc, &bot, border_brush);
-        FillRect(hdc, &lft, border_brush);
-        FillRect(hdc, &rgt, border_brush);
-        DeleteObject(border_brush as _);
-
-        let old_font = SelectObject(hdc, font as _);
-        SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, txt_col);
-        let mut txt_rc = rc;
-        let w = to_wide(label);
-        DrawTextW(
-            hdc,
-            w.as_ptr(),
-            (w.len() as i32) - 1,
-            &mut txt_rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        SelectObject(hdc, old_font);
-    }
-}
-
 fn draw_blue_primary_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str) {
-    let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
-    let bg_col = if is_pressed {
-        rgb(18, 48, 108)
-    } else {
-        rgb(22, 61, 134)
-    };
-    draw_custom_button(
-        st,
-        dis,
+    draw_themed_dlg_button(
+        dis.hDC,
+        dis.rcItem,
         label,
-        bg_col,
-        rgb(45, 91, 171),
-        rgb(255, 255, 255),
+        st.dark,
+        true,
+        dis.itemState,
         st.tab_font,
+        st.dpi,
     );
 }
 
 fn draw_green_issue_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str) {
+    let is_disabled = (dis.itemState & ODS_DISABLED) != 0;
     let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
-    let (bg_col, border_col, txt_col) = if st.dark {
+    let (bg_col, border_col, txt_col) = if is_disabled {
+        if st.dark {
+            (rgb(30, 36, 48), rgb(46, 54, 72), rgb(94, 106, 128))
+        } else {
+            (rgb(234, 238, 244), rgb(208, 214, 224), rgb(150, 160, 176))
+        }
+    } else if st.dark {
         (
             if is_pressed { rgb(24, 36, 29) } else { rgb(30, 44, 36) },
             rgb(68, 108, 84),
@@ -1698,7 +1973,24 @@ fn draw_green_issue_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str
             rgb(48, 104, 68),
         )
     };
-    draw_custom_button(st, dis, label, bg_col, border_col, txt_col, st.small_font);
+    let focus_col = if st.dark {
+        rgb(147, 197, 253)
+    } else {
+        rgb(48, 104, 68)
+    };
+    draw_themed_button_colors(
+        dis.hDC,
+        dis.rcItem,
+        label,
+        st.dark,
+        bg_col,
+        border_col,
+        txt_col,
+        focus_col,
+        dis.itemState,
+        st.small_font,
+        st.dpi,
+    );
 }
 
 /// 判斷設定對話框目前控制項是否與初始快照不同（有未儲存的變更）
@@ -1897,6 +2189,24 @@ unsafe extern "system" fn settings_wndproc(
                     draw_green_issue_button(st, dis, st.lang.btn_report_issue());
                     return 1;
                 }
+                let (label, primary) = match id {
+                    ID_SET_WEBSITE => (st.lang.btn_go_website(), false),
+                    ID_SET_DOWNLOAD => (st.lang.btn_download_update(), false),
+                    ID_SET_SAVE => (st.lang.btn_save(), true),
+                    ID_SET_CANCEL => (st.lang.btn_cancel(), false),
+                    _ => return 0,
+                };
+                draw_themed_dlg_button(
+                    dis.hDC,
+                    dis.rcItem,
+                    label,
+                    st.dark,
+                    primary,
+                    dis.itemState,
+                    st.tab_font,
+                    st.dpi,
+                );
+                return 1;
             }
             0
         }
@@ -1916,7 +2226,7 @@ unsafe extern "system" fn settings_wndproc(
                 }
             };
             if let Some(res) = recv_res {
-                let btn_dl = unsafe { GetDlgItem(hwnd, ID_SET_DOWNLOAD) };
+                set_ctrl_enabled(hwnd, ID_SET_CHECK_UPD, true);
                 match res {
                     Ok(info) if info.has_update => {
                         st.cfg.borrow_mut().last_update_check = chrono::Utc::now().timestamp();
@@ -1926,9 +2236,7 @@ unsafe extern "system" fn settings_wndproc(
                             ID_SET_UPD_STATUS,
                             &st.lang.update_available(&info.latest_version),
                         );
-                        unsafe {
-                            EnableWindow(btn_dl, 1);
-                        }
+                        set_ctrl_enabled(hwnd, ID_SET_DOWNLOAD, true);
                     }
                     Ok(info) => {
                         st.cfg.borrow_mut().last_update_check = chrono::Utc::now().timestamp();
@@ -1938,8 +2246,12 @@ unsafe extern "system" fn settings_wndproc(
                             &st.lang.update_up_to_date(&info.latest_version),
                         );
                     }
-                    Err(e) => {
-                        set_ctrl_text(hwnd, ID_SET_UPD_STATUS, &st.lang.update_failed(&e));
+                    Err(ue) => {
+                        set_ctrl_text(
+                            hwnd,
+                            ID_SET_UPD_STATUS,
+                            &st.lang.update_failed(&ue.summary(st.lang)),
+                        );
                     }
                 }
             }
@@ -1955,11 +2267,14 @@ unsafe extern "system" fn settings_wndproc(
                         set_ctrl_text(
                             hwnd,
                             ID_SET_UPD_STATUS,
-                            &st.lang.update_failed("Microsoft Store unavailable"),
+                            &st.lang.update_failed(st.lang.store_unavailable()),
                         );
                     }
                 } else if st.update_rx.borrow().is_none() {
                     set_ctrl_text(hwnd, ID_SET_UPD_STATUS, st.lang.update_checking());
+                    *st.download_url.borrow_mut() = None;
+                    set_ctrl_enabled(hwnd, ID_SET_CHECK_UPD, false);
+                    set_ctrl_enabled(hwnd, ID_SET_DOWNLOAD, false);
                     let (tx, rx) = mpsc::channel();
                     *st.update_rx.borrow_mut() = Some(rx);
                     let hwnd_num = hwnd as usize;
@@ -2544,11 +2859,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
 
     // --- Tab 3: 關於（版本、檢查更新、DPAPI 加密提示、設定檔路徑）---
     let is_store = is_microsoft_store_package();
-    let ver_str = if is_store {
-        format!("Stock TW v{} (Store)", env!("CARGO_PKG_VERSION"))
-    } else {
-        format!("Stock TW v{} (GitHub)", env!("CARGO_PKG_VERSION"))
-    };
+    let ver_str = lang.about_version_label(env!("CARGO_PKG_VERSION"), is_store);
     tab_ctrls[3].push(create_ctrl(
         dlg,
         dpi,
@@ -2558,7 +2869,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         SS_NOPREFIX,
         18,
         61,
-        180,
+        182,
         22,
         0,
         font,
@@ -2584,7 +2895,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
             dark,
             "BUTTON",
             lang.btn_go_website(),
-            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             322,
             58,
             104,
@@ -2599,7 +2910,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
             dark,
             "BUTTON",
             lang.btn_download_update(),
-            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             322,
             58,
             104,
@@ -2761,7 +3072,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         dark,
         "BUTTON",
         lang.btn_save(),
-        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         250,
         216,
         84,
@@ -2775,7 +3086,7 @@ pub fn open_settings_dialog(parent: HWND, cfg: &mut AppConfig) -> Option<AppConf
         dark,
         "BUTTON",
         lang.btn_cancel(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         342,
         216,
         84,
@@ -2840,6 +3151,10 @@ const ID_UPD_CLOSE: i32 = 402;
 
 struct UpdatePromptState {
     theme: DlgTheme,
+    lang: Lang,
+    dark: bool,
+    dpi: u32,
+    font: HFONT,
     download: bool,
     done: AtomicBool,
 }
@@ -2861,6 +3176,29 @@ unsafe extern "system" fn update_prompt_wndproc(
     }
 
     match msg {
+        WM_DRAWITEM => {
+            if lparam != 0 {
+                let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                let id = dis.CtlID as i32;
+                let label = match id {
+                    ID_UPD_DL => st.lang.btn_download_update(),
+                    ID_UPD_CLOSE => st.lang.btn_close(),
+                    _ => return 0,
+                };
+                draw_themed_dlg_button(
+                    dis.hDC,
+                    dis.rcItem,
+                    label,
+                    st.dark,
+                    id == ID_UPD_DL,
+                    dis.itemState,
+                    st.font,
+                    st.dpi,
+                );
+                return 1;
+            }
+            0
+        }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
             if id == ID_UPD_DL {
@@ -2959,7 +3297,7 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
         dark,
         "BUTTON",
         lang.btn_download_update(),
-        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         142,
         btn_y_l,
         104,
@@ -2973,7 +3311,7 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
         dark,
         "BUTTON",
         lang.btn_close(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         256,
         btn_y_l,
         96,
@@ -2984,6 +3322,10 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
 
     let mut state = Box::new(UpdatePromptState {
         theme: DlgTheme::new(cfg.dark_mode),
+        lang,
+        dark,
+        dpi,
+        font,
         download: false,
         done: AtomicBool::new(false),
     });
@@ -3035,6 +3377,10 @@ const ID_FX_ADD_QUICK_BASE: i32 = 510;
 struct AddFxState {
     theme: DlgTheme,
     lang: Lang,
+    dark: bool,
+    dpi: u32,
+    font: HFONT,
+    font_sm: HFONT,
     existing_keys: Vec<String>,
     result: Option<FxPair>,
     done: AtomicBool,
@@ -3077,6 +3423,36 @@ unsafe extern "system" fn add_fx_wndproc(
     }
 
     match msg {
+        WM_DRAWITEM => {
+            if lparam != 0 {
+                let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                let id = dis.CtlID as i32;
+                let (font, primary) = if id >= ID_FX_ADD_QUICK_BASE
+                    && id < ID_FX_ADD_QUICK_BASE + POPULAR_FX_PAIRS.len() as i32
+                {
+                    (st.font_sm, false)
+                } else if id == ID_FX_ADD_OK {
+                    (st.font, true)
+                } else if id == ID_FX_ADD_SWAP || id == ID_FX_ADD_CANCEL {
+                    (st.font, false)
+                } else {
+                    return 0;
+                };
+                let label = get_hwnd_text(dis.hwndItem);
+                draw_themed_dlg_button(
+                    dis.hDC,
+                    dis.rcItem,
+                    &label,
+                    st.dark,
+                    primary,
+                    dis.itemState,
+                    font,
+                    st.dpi,
+                );
+                return 1;
+            }
+            0
+        }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
             let code = ((wparam >> 16) & 0xFFFF) as u16;
@@ -3200,7 +3576,7 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         dark,
         "BUTTON",
         "⇄",
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         158,
         16,
         32,
@@ -3260,7 +3636,7 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
             dark,
             "BUTTON",
             &lbl,
-            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             16 + col * 106,
             82 + row * 34,
             98,
@@ -3291,7 +3667,7 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         dark,
         "BUTTON",
         lang.btn_cancel(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         158,
         180,
         84,
@@ -3305,7 +3681,7 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
         dark,
         "BUTTON",
         lang.fx_btn_add(),
-        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         250,
         180,
         82,
@@ -3317,6 +3693,10 @@ pub fn open_add_fx_dialog(parent: HWND, cfg: &AppConfig) -> Option<FxPair> {
     let mut state = Box::new(AddFxState {
         theme: DlgTheme::new(cfg.dark_mode),
         lang,
+        dark,
+        dpi,
+        font,
+        font_sm,
         existing_keys: cfg.fx_watchlist.iter().map(|p| p.key()).collect(),
         result: None,
         done: AtomicBool::new(false),
@@ -3352,6 +3732,9 @@ const EM_SETSEL: u32 = 0x00B1;
 struct FxConverterState {
     theme: DlgTheme,
     lang: Lang,
+    dark: bool,
+    dpi: u32,
+    font_sm: HFONT,
     currencies: Vec<String>,
     fx_quotes: HashMap<String, FxQuoteData>,
     updating: Cell<bool>,
@@ -3587,6 +3970,29 @@ unsafe extern "system" fn fx_converter_wndproc(
     }
 
     match msg {
+        WM_DRAWITEM => {
+            if lparam != 0 {
+                let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                let id = dis.CtlID as i32;
+                let label = match id {
+                    ID_FXC_SWAP => st.lang.fx_swap_btn(),
+                    ID_FXC_BOT_WEB => st.lang.ctx_fx_open_bot_web(),
+                    _ => return 0,
+                };
+                draw_themed_dlg_button(
+                    dis.hDC,
+                    dis.rcItem,
+                    label,
+                    st.dark,
+                    false,
+                    dis.itemState,
+                    st.font_sm,
+                    st.dpi,
+                );
+                return 1;
+            }
+            0
+        }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
             let code = ((wparam >> 16) & 0xFFFF) as u16;
@@ -3730,7 +4136,7 @@ pub fn open_fx_converter_dialog(
         dark,
         "BUTTON",
         lang.fx_swap_btn(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         128,
         54,
         96,
@@ -3789,7 +4195,7 @@ pub fn open_fx_converter_dialog(
         dark,
         "BUTTON",
         lang.ctx_fx_open_bot_web(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         16,
         158,
         316,
@@ -3820,6 +4226,9 @@ pub fn open_fx_converter_dialog(
     let mut state = Box::new(FxConverterState {
         theme: DlgTheme::new(cfg.dark_mode),
         lang,
+        dark,
+        dpi,
+        font_sm,
         currencies,
         fx_quotes: fx_quotes.clone(),
         updating: Cell::new(false),
@@ -3858,6 +4267,8 @@ struct ErrorDetailState {
     theme: DlgTheme,
     lang: Lang,
     dark: bool,
+    dpi: u32,
+    font: HFONT,
     error: String,
     /// 使用者是否按下「重新整理」（供主視窗送 ForceRefresh）
     refresh: bool,
@@ -3881,6 +4292,30 @@ unsafe extern "system" fn error_detail_wndproc(
     }
 
     match msg {
+        WM_DRAWITEM => {
+            if lparam != 0 {
+                let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                let id = dis.CtlID as i32;
+                let label = match id {
+                    ID_ED_COPY => st.lang.btn_copy_error(),
+                    ID_ED_REFRESH => st.lang.btn_refresh(),
+                    ID_ED_CLOSE => st.lang.btn_close(),
+                    _ => return 0,
+                };
+                draw_themed_dlg_button(
+                    dis.hDC,
+                    dis.rcItem,
+                    label,
+                    st.dark,
+                    id == ID_ED_REFRESH,
+                    dis.itemState,
+                    st.font,
+                    st.dpi,
+                );
+                return 1;
+            }
+            0
+        }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
             if id == ID_ED_COPY {
@@ -4007,7 +4442,7 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         dark,
         "BUTTON",
         lang.btn_copy_error(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         18,
         272,
         110,
@@ -4021,7 +4456,7 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         dark,
         "BUTTON",
         lang.btn_refresh(),
-        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         140,
         272,
         110,
@@ -4035,7 +4470,7 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         dark,
         "BUTTON",
         lang.btn_close(),
-        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
         292,
         272,
         110,
@@ -4048,6 +4483,8 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         theme: DlgTheme::new(cfg.dark_mode),
         lang,
         dark: cfg.dark_mode,
+        dpi,
+        font,
         error: err.to_string(),
         refresh: false,
         done: AtomicBool::new(false),
@@ -4127,6 +4564,7 @@ struct MsgBoxState {
     kind: MsgKind,
     lang: Lang,
     dark: bool,
+    dpi: u32,
     theme: DlgTheme,
     btn_font: HFONT,
     icon_font: HFONT,
@@ -4137,46 +4575,22 @@ struct MsgBoxState {
 
 /// 繪製 owner-draw 按鈕（primary=藍色主操作；secondary=深色/淺色次要）
 fn draw_msg_button(st: &MsgBoxState, dis: &DRAWITEMSTRUCT, primary: bool) {
-    let pressed = (dis.itemState & ODS_SELECTED) != 0;
-    let (bg, border, txt) = if primary {
-        if st.dark {
-            (if pressed { rgb(18, 48, 108) } else { rgb(22, 61, 134) }, rgb(45, 91, 171), rgb(255, 255, 255))
-        } else {
-            (if pressed { rgb(18, 48, 108) } else { rgb(22, 61, 134) }, rgb(45, 91, 171), rgb(255, 255, 255))
-        }
-    } else if st.dark {
-        (if pressed { rgb(32, 39, 52) } else { rgb(42, 50, 66) }, rgb(58, 68, 88), rgb(232, 238, 246))
-    } else {
-        (if pressed { rgb(228, 234, 244) } else { rgb(238, 242, 248) }, rgb(198, 208, 224), rgb(40, 50, 70))
-    };
     let id = unsafe { GetDlgCtrlID(dis.hwndItem) as i32 };
     let label = match id {
         ID_MSG_OK => st.lang.btn_ok(),
         ID_MSG_YES => st.lang.btn_yes(),
         _ => st.lang.btn_no(),
     };
-    unsafe {
-        let hdc = dis.hDC;
-        let rc = dis.rcItem;
-        let br = CreateSolidBrush(bg);
-        FillRect(hdc, &rc, br);
-        DeleteObject(br as _);
-        let pen = CreatePen(PS_SOLID, 1, border);
-        let op = SelectObject(hdc, pen as _);
-        let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH as i32) as _);
-        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(pen as _);
-        SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, txt);
-        let old_f = SelectObject(hdc, st.btn_font as _);
-        let w = to_wide(label);
-        let mut tr = rc;
-        DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut tr,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(hdc, old_f);
-    }
+    draw_themed_dlg_button(
+        dis.hDC,
+        dis.rcItem,
+        label,
+        st.dark,
+        primary,
+        dis.itemState,
+        st.btn_font,
+        st.dpi,
+    );
 }
 
 unsafe extern "system" fn msgbox_wndproc(
@@ -4424,6 +4838,7 @@ pub fn show_themed_message(
         kind,
         lang,
         dark,
+        dpi,
         theme: DlgTheme::new(dark),
         btn_font,
         icon_font,
@@ -4712,6 +5127,28 @@ mod tests {
                     let (dl_w, _) = measure(dpi, 13, dl_box, dl_lbl);
                     assert!(dl_w <= dl_box, "關於分頁右側按鈕 '{}' 超出 104px @{}dpi {:?}", dl_lbl, dpi, lang);
                 }
+                let ver_box = sc(dpi, 182);
+                for is_store in [true, false] {
+                    let ver_lbl = lang.about_version_label("99.99.99", is_store);
+                    let (vw, _) = measure(dpi, 13, ver_box, &ver_lbl);
+                    assert!(
+                        vw <= ver_box,
+                        "about_version_label '{}' 超出 182px @{}dpi {:?}: {} > {}",
+                        ver_lbl, dpi, lang, vw, ver_box
+                    );
+                }
+                let upd_status_box = sc(dpi, 408);
+                for upd_msg in [
+                    lang.update_failed(&UpdateError::Network.summary(lang)),
+                    lang.update_failed(lang.store_unavailable()),
+                ] {
+                    let (uw, _) = measure(dpi, 12, upd_status_box, &upd_msg);
+                    assert!(
+                        uw <= upd_status_box,
+                        "ID_SET_UPD_STATUS '{}' 超出 408px @{}dpi {:?}: {} > {}",
+                        upd_msg, dpi, lang, uw, upd_status_box
+                    );
+                }
 
                 // 6) 設定視窗「一般」分頁 Store 版開機自動啟動多行 Checkbox (w~384, h=42)
                 let store_chk_h = sc(dpi, 42);
@@ -4731,10 +5168,14 @@ mod tests {
                     dpi, lang, sb_w, search_btn_box
                 );
                 let add_status_h = sc(dpi, 34);
+                let search_conn_err =
+                    QuoteError::new(crate::i18n::QuoteErrorKind::SearchConnect).summary(lang);
                 for st_msg in [
                     lang.invalid_symbol_format_msg(),
                     lang.invalid_number_msg(),
                     lang.symbol_not_found(),
+                    lang.invalid_partial_position_msg(),
+                    search_conn_err.as_str(),
                 ] {
                     let (_, mh) = measure(dpi, 12, sc(dpi, 406), st_msg);
                     assert!(

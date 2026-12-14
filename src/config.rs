@@ -1,6 +1,7 @@
 //! 應用程式設定與自選股資料模型
 //! 負責管理自選股清單、持股數量/成本、刷新模式、視窗幾何位置與加密讀寫。
 
+use crate::i18n::SaveError;
 use crate::storage;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -538,18 +539,16 @@ impl AppConfig {
         Self::load_from_path(&Self::config_path())
     }
 
-    fn try_save_to_path(&self, path: &Path) -> Result<(), String> {
+    fn try_save_to_path(&self, path: &Path) -> Result<(), SaveError> {
         if self.skip_save_on_unbacked && path.exists() {
-            return Err(
-                "Refusing to overwrite config because backup of unreadable file failed".to_string(),
-            );
+            return Err(SaveError::RefuseOverwriteUnbacked);
         }
         let bytes =
-            serde_json::to_vec(self).map_err(|e| format!("Serialize config failed: {e}"))?;
+            serde_json::to_vec(self).map_err(|e| SaveError::SerializeFailed(e.to_string()))?;
         storage::write_encrypted(path, &bytes)
     }
 
-    pub fn try_save(&self) -> Result<(), String> {
+    pub fn try_save(&self) -> Result<(), SaveError> {
         let path = Self::config_path();
         self.try_save_to_path(&path)
     }
