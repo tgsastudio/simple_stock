@@ -102,7 +102,7 @@ jobs:
           generate_release_notes: true
 
   build-msix:
-    name: Build Microsoft Store MSIX (x64 & arm64)
+    name: Build Microsoft Store MSIX (x64)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -112,12 +112,10 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (pinned; toolchain: stable)
         with:
           toolchain: stable
-          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc
 
-      - name: Build release binaries (x64 & arm64)
-        run: |
-          cargo build --release --locked --target x86_64-pc-windows-msvc
-          cargo build --release --locked --target aarch64-pc-windows-msvc
+      - name: Build release binary (x64)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
       - name: Package MSIX (Windows SDK makeappx)
         shell: pwsh
@@ -130,13 +128,6 @@ jobs:
             -DisplayName "Stock TW" `
             -Arch "x64" `
             -Target "x86_64-pc-windows-msvc"
-          powershell -NoProfile -ExecutionPolicy Bypass -File msix\build_msix.ps1 `
-            -IdentityName "TGSAStudio.TWStock-" `
-            -Publisher "CN=357D3BC5-5BA3-4612-8287-1B9D2B3CDB1A" `
-            -PublisherDisplayName "TGSA Studio" `
-            -DisplayName "Stock TW" `
-            -Arch "arm64" `
-            -Target "aarch64-pc-windows-msvc"
 
       - name: Upload MSIX artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
