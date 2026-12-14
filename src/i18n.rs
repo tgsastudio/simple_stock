@@ -619,6 +619,14 @@ impl Lang {
         }
     }
 
+    pub fn chart_regular_open(self) -> &'static str {
+        l10n!(self, "正規開盤", "常规开盘", "Reg Open", "通常開始")
+    }
+
+    pub fn chart_regular_close(self) -> &'static str {
+        l10n!(self, "正規收盤", "常规收盘", "Reg Close", "通常終了")
+    }
+
     pub fn crosshair_price(self) -> &'static str {
         l10n!(self, "現價", "现价", "Price", "現在値")
     }

@@ -13,7 +13,7 @@ use crate::win32_util::{
     format_compact_amount, format_compact_volume, format_number, format_shares,
     measure_text_width_gdi, monitor_work_area, open_url_in_browser, rgb, to_wide,
 };
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use std::cell::RefCell;
 use std::ptr;
 use std::rc::Rc;
@@ -553,13 +553,17 @@ impl DetailState {
         if x < pr.left || x > pr.right || y < pr.top || y > pr.bottom {
             return None;
         }
-        let pw = (pr.right - pr.left).max(1) as f64;
-        if n == 1 {
-            return Some(0);
-        }
-        let ratio = ((x - pr.left) as f64 / pw).clamp(0.0, 1.0);
-        let idx = (ratio * (n - 1) as f64).round() as usize;
-        Some(idx.min(n - 1))
+        let plot_w = (pr.right - pr.left).max(1);
+        let axis = resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
+        map_x_to_point_index(
+            x,
+            pr.left,
+            plot_w,
+            &chart.points,
+            axis.start_ts,
+            axis.end_ts,
+            self.sc(12),
+        )
     }
 
     fn paint(&mut self, hdc: HDC, w: i32, h: i32) {
@@ -1043,6 +1047,7 @@ impl DetailState {
         let dec = self.price_decimals();
         let line_h = (line_b - plot_t).max(1);
         let plot_w = (plot_r - plot_l).max(1);
+        let axis = resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
 
         let (min_p, max_p, has_prev_close) = chart_price_bounds(chart, prev_close);
         let max_vol = chart
@@ -1084,6 +1089,58 @@ impl DetailState {
                 );
             }
 
+            // 美股開啟盤前盤後時，以細淡垂直虛線與小標區隔正規開盤（09:30）與正規收盤（16:00）
+            if let Some((reg_s, reg_e)) = axis.us_regular_bounds {
+                let sep_col = if dark { rgb(62, 74, 96) } else { rgb(203, 213, 225) };
+                let spen = CreatePen(PS_DOT, 1, sep_col);
+                SelectObject(dc, spen as _);
+                let rx_open = ts_to_plot_x(reg_s, axis.start_ts, axis.end_ts, plot_l, plot_w);
+                let rx_close = ts_to_plot_x(reg_e, axis.start_ts, axis.end_ts, plot_l, plot_w);
+                for sx in [rx_open, rx_close] {
+                    if sx > plot_l + sc(4) && sx < plot_r - sc(4) {
+                        MoveToEx(dc, sx, plot_t, ptr::null_mut());
+                        LineTo(dc, sx, vol_b);
+                    }
+                }
+                SelectObject(dc, gpen as _);
+                DeleteObject(spen as _);
+
+                let open_lbl = lang.chart_regular_open();
+                let close_lbl = lang.chart_regular_close();
+                let open_w = measure_text_width_gdi(dc, open_lbl, self.fonts.badge);
+                let close_w = measure_text_width_gdi(dc, close_lbl, self.fonts.badge);
+                let lbl_pad = sc(4);
+                let lbl_top = plot_t + sc(2);
+                let lbl_bot = lbl_top + sc(14);
+                // 優先靠虛線右側顯示；若與下條虛線或右邊界衝突則略過或改置左側
+                if rx_open + lbl_pad + open_w <= (rx_close - lbl_pad).min(plot_r) {
+                    let rc = RECT {
+                        left: rx_open + lbl_pad,
+                        top: lbl_top,
+                        right: (rx_open + lbl_pad + open_w + sc(2)).min(plot_r),
+                        bottom: lbl_bot,
+                    };
+                    draw_text_rect(dc, open_lbl, &rc, text_dim, self.fonts.badge, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                }
+                if rx_close + lbl_pad + close_w <= plot_r {
+                    let rc = RECT {
+                        left: rx_close + lbl_pad,
+                        top: lbl_top,
+                        right: (rx_close + lbl_pad + close_w + sc(2)).min(plot_r),
+                        bottom: lbl_bot,
+                    };
+                    draw_text_rect(dc, close_lbl, &rc, text_dim, self.fonts.badge, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                } else if rx_close - lbl_pad - close_w >= rx_open + lbl_pad + open_w + sc(6) {
+                    let rc = RECT {
+                        left: rx_close - lbl_pad - close_w - sc(2),
+                        top: lbl_top,
+                        right: rx_close - lbl_pad,
+                        bottom: lbl_bot,
+                    };
+                    draw_text_rect(dc, close_lbl, &rc, text_dim, self.fonts.badge, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+
             // K/折線與成交量分隔線
             let dpen = CreatePen(PS_SOLID, 1, div_col);
             SelectObject(dc, dpen as _);
@@ -1102,15 +1159,11 @@ impl DetailState {
             DeleteObject(dpen as _);
         }
 
-        // 建立折線點座標與填色多邊形
+        // 建立折線點座標與填色多邊形（依完整開市時間軸映射，盤中自然向右增長）
         let n = chart.points.len();
         let mut pts: Vec<POINT> = Vec::with_capacity(n);
-        for (i, p) in chart.points.iter().enumerate() {
-            let x = if n == 1 {
-                plot_l + plot_w / 2
-            } else {
-                plot_l + ((i as f64 / (n - 1) as f64) * plot_w as f64).round() as i32
-            };
+        for p in &chart.points {
+            let x = ts_to_plot_x(p.ts, axis.start_ts, axis.end_ts, plot_l, plot_w);
             pts.push(POINT { x, y: price_to_y(p.price) });
         }
 
@@ -1211,9 +1264,37 @@ impl DetailState {
                 draw_text_rect(dc, &prev_lbl, &text_rc, amber_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
 
-            // 成交量柱狀圖
+            // 盤中即時最新端點圓點（含淡光暈，強化向右推進感；開盤單點時也確保可見）
+            if (self.is_market_open_for_timer() || n == 1)
+                && let (Some(lp), Some(lpt)) = (pts.last(), chart.points.last())
+            {
+                let is_up = lpt.price >= prev_close;
+                let dot_col = if is_up { up_col } else { down_col };
+                let halo_col = blend_rgb(dot_col, pal.card_bg, 0.28);
+                let r_halo = sc(6);
+                let r_dot = sc(3);
+                let hbr = CreateSolidBrush(halo_col);
+                let hpen = CreatePen(PS_SOLID, 1, halo_col);
+                let dbr = CreateSolidBrush(dot_col);
+                let dpen = CreatePen(PS_SOLID, 1, dot_col);
+                let obr = SelectObject(dc, hbr as _);
+                let opn = SelectObject(dc, hpen as _);
+                Ellipse(dc, lp.x - r_halo, lp.y - r_halo, lp.x + r_halo, lp.y + r_halo);
+                SelectObject(dc, dbr as _);
+                SelectObject(dc, dpen as _);
+                Ellipse(dc, lp.x - r_dot, lp.y - r_dot, lp.x + r_dot, lp.y + r_dot);
+                SelectObject(dc, obr);
+                SelectObject(dc, opn);
+                DeleteObject(hbr as _);
+                DeleteObject(hpen as _);
+                DeleteObject(dbr as _);
+                DeleteObject(dpen as _);
+            }
+
+            // 成交量柱狀圖（依完整開市分鐘數計算固定柱寬，開盤初期不會過寬重疊）
             let vol_h = (vol_b - vol_t).max(4);
-            let bar_w = ((plot_w as f32 / n.max(1) as f32) * 0.65).round().max(1.0) as i32;
+            let expected_bars = ((axis.end_ts - axis.start_ts) / 60).max(1) as f32;
+            let bar_w = ((plot_w as f32 / expected_bars) * 0.72).round().max(1.0) as i32;
             let up_br = CreateSolidBrush(up_col);
             let down_br = CreateSolidBrush(down_col);
             for (i, p) in chart.points.iter().enumerate() {
@@ -1222,10 +1303,12 @@ impl DetailState {
                 }
                 let vh = ((p.volume as f64 / max_vol as f64) * vol_h as f64).round().max(1.0) as i32;
                 let cx = pts[i].x;
+                let left = (cx - bar_w / 2).max(plot_l);
+                let right = (cx + (bar_w - bar_w / 2).max(1)).min(plot_r).max(left + 1);
                 let rc = RECT {
-                    left: cx - bar_w / 2,
+                    left,
                     top: vol_b - vh,
-                    right: cx + (bar_w - bar_w / 2).max(1),
+                    right,
                     bottom: vol_b,
                 };
                 FillRect(dc, &rc, if p.price >= prev_close { up_br } else { down_br });
@@ -1234,36 +1317,49 @@ impl DetailState {
             DeleteObject(down_br as _);
         }
 
-        // 底部時間軸（最多 5 個刻度）
+        // 底部完整開市時間軸刻度（依語意時間點定位，附窄視窗防重疊保護）
         let time_y = vol_b + sc(3);
-        let ticks = 5usize.min(n);
-        if ticks >= 2 {
-            for t in 0..ticks {
-                let idx = (t * (n - 1)) / (ticks - 1);
-                let lbl = self.format_ts_hm(chart.points[idx].ts);
-                let tx = pts[idx].x;
-                let tw = sc(44);
+        let tick_count = axis.ticks.len();
+        if tick_count >= 2 {
+            let min_gap = sc(6);
+            let last_lbl = &axis.ticks[tick_count - 1].1;
+            let last_w = measure_text_width_gdi(dc, last_lbl, self.fonts.small).max(sc(34));
+            let last_left_bound = (plot_r - last_w - min_gap).max(plot_l);
+            let mut prev_right_edge = plot_l - min_gap;
+
+            for (t, (ts, lbl)) in axis.ticks.iter().enumerate() {
+                let lbl_w = measure_text_width_gdi(dc, lbl, self.fonts.small).max(sc(34));
+                let tw = lbl_w + sc(4);
                 let (trc, align) = if t == 0 {
+                    let r = (plot_l + tw).min(plot_r);
+                    prev_right_edge = r;
                     (
-                        RECT { left: plot_l, top: time_y, right: (plot_l + tw).min(plot_r), bottom: time_y + sc(16) },
+                        RECT { left: plot_l, top: time_y, right: r, bottom: time_y + sc(16) },
                         DT_LEFT,
                     )
-                } else if t == ticks - 1 {
+                } else if t == tick_count - 1 {
                     (
                         RECT { left: (plot_r - tw).max(plot_l), top: time_y, right: plot_r, bottom: time_y + sc(16) },
                         DT_RIGHT,
                     )
                 } else {
+                    let tx = ts_to_plot_x(*ts, axis.start_ts, axis.end_ts, plot_l, plot_w);
+                    let l = (tx - tw / 2).max(plot_l);
+                    let r = (l + tw).min(plot_r);
+                    if l < prev_right_edge + min_gap || r > last_left_bound {
+                        continue;
+                    }
+                    prev_right_edge = r;
                     (
-                        RECT { left: (tx - tw / 2).max(plot_l), top: time_y, right: (tx + tw / 2).min(plot_r), bottom: time_y + sc(16) },
+                        RECT { left: l, top: time_y, right: r, bottom: time_y + sc(16) },
                         DT_CENTER,
                     )
                 };
-                draw_text_rect(dc, &lbl, &trc, text_muted, self.fonts.small, align | DT_VCENTER | DT_SINGLELINE);
+                draw_text_rect(dc, lbl, &trc, text_muted, self.fonts.small, align | DT_VCENTER | DT_SINGLELINE);
             }
-        } else if n == 1 {
-            let trc = RECT { left: plot_l, top: time_y, right: plot_l + sc(45), bottom: time_y + sc(16) };
-            draw_text_rect(dc, &self.format_ts_hm(chart.points[0].ts), &trc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        } else if let Some((_, lbl)) = axis.ticks.first() {
+            let trc = RECT { left: plot_l, top: time_y, right: (plot_l + sc(48)).min(plot_r), bottom: time_y + sc(16) };
+            draw_text_rect(dc, lbl, &trc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
 
         // 右下角時區標示（粗體，對齊右側價格／成交量欄，與時間刻度保留安全間距不重疊）
@@ -2432,6 +2528,234 @@ pub fn open_stock_detail_window(
     }
 }
 
+#[derive(Debug, Clone)]
+struct ChartTimeAxis {
+    start_ts: i64,
+    end_ts: i64,
+    ticks: Vec<(i64, String)>,
+    us_regular_bounds: Option<(i64, i64)>,
+}
+
+fn market_tz_offset(market: Market, ts: i64) -> FixedOffset {
+    match market {
+        Market::Tw => FixedOffset::east_opt(8 * 3600).unwrap(),
+        Market::Us => {
+            let utc = DateTime::from_timestamp(ts, 0).unwrap_or_else(Utc::now);
+            us_eastern_offset(utc)
+        }
+    }
+}
+
+fn format_ts_hm_for_market(market: Market, ts: i64) -> String {
+    let Some(utc) = DateTime::from_timestamp(ts, 0) else {
+        return "--:--".to_string();
+    };
+    let offset = market_tz_offset(market, ts);
+    utc.with_timezone(&offset).format("%H:%M").to_string()
+}
+
+fn local_day_hm_ts(ref_ts: i64, offset: FixedOffset, hour: u32, min: u32) -> i64 {
+    let utc = DateTime::from_timestamp(ref_ts, 0).unwrap_or_else(Utc::now);
+    let local_date = utc.with_timezone(&offset).date_naive();
+    local_date
+        .and_hms_opt(hour, min, 0)
+        .and_then(|ndt| offset.from_local_datetime(&ndt).single())
+        .map_or(ref_ts, |dt| dt.timestamp())
+}
+
+fn ts_to_plot_x(ts: i64, start_ts: i64, end_ts: i64, plot_l: i32, plot_w: i32) -> i32 {
+    let span = (end_ts - start_ts).max(1) as f64;
+    let ratio = ((ts - start_ts) as f64 / span).clamp(0.0, 1.0);
+    plot_l + (ratio * plot_w as f64).round() as i32
+}
+
+fn blend_rgb(fg: u32, bg: u32, alpha: f32) -> u32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let fr = (fg & 0xFF) as f32;
+    let fg_c = ((fg >> 8) & 0xFF) as f32;
+    let fb = ((fg >> 16) & 0xFF) as f32;
+    let br = (bg & 0xFF) as f32;
+    let bg_c = ((bg >> 8) & 0xFF) as f32;
+    let bb = ((bg >> 16) & 0xFF) as f32;
+    rgb(
+        (fr * a + br * inv).round() as u8,
+        (fg_c * a + bg_c * inv).round() as u8,
+        (fb * a + bb * inv).round() as u8,
+    )
+}
+
+fn map_x_to_point_index(
+    x: i32,
+    plot_l: i32,
+    plot_w: i32,
+    points: &[crate::quote::IntradayPoint],
+    start_ts: i64,
+    end_ts: i64,
+    tolerance_px: i32,
+) -> Option<usize> {
+    let n = points.len();
+    if n == 0 || plot_w <= 0 {
+        return None;
+    }
+    let first_x = ts_to_plot_x(points[0].ts, start_ts, end_ts, plot_l, plot_w);
+    let last_x = ts_to_plot_x(points[n - 1].ts, start_ts, end_ts, plot_l, plot_w);
+    if x < first_x - tolerance_px || x > last_x + tolerance_px {
+        return None;
+    }
+    if n == 1 {
+        return Some(0);
+    }
+    let span = (end_ts - start_ts).max(1) as f64;
+    let ratio = ((x - plot_l) as f64 / plot_w as f64).clamp(0.0, 1.0);
+    let target_ts = start_ts + (ratio * span).round() as i64;
+    let pos = points.partition_point(|p| p.ts < target_ts);
+    let best_idx = if pos == 0 {
+        0
+    } else if pos >= n {
+        n - 1
+    } else {
+        let d_prev = (target_ts - points[pos - 1].ts).abs();
+        let d_curr = (points[pos].ts - target_ts).abs();
+        if d_prev <= d_curr { pos - 1 } else { pos }
+    };
+    Some(best_idx)
+}
+
+fn resolve_chart_time_axis(
+    market: Market,
+    chart: &IntradayChartData,
+    include_us_extended: bool,
+) -> ChartTimeAxis {
+    let ref_ts = chart
+        .points
+        .last()
+        .or_else(|| chart.points.first())
+        .map_or_else(|| Utc::now().timestamp(), |p| p.ts);
+    let offset = market_tz_offset(market, ref_ts);
+
+    let (fallback_start, fallback_end) = match market {
+        Market::Tw => (
+            local_day_hm_ts(ref_ts, offset, 9, 0),
+            local_day_hm_ts(ref_ts, offset, 13, 30),
+        ),
+        Market::Us if include_us_extended => (
+            local_day_hm_ts(ref_ts, offset, 4, 0),
+            local_day_hm_ts(ref_ts, offset, 20, 0),
+        ),
+        Market::Us => (
+            local_day_hm_ts(ref_ts, offset, 9, 30),
+            local_day_hm_ts(ref_ts, offset, 16, 0),
+        ),
+    };
+
+    let points_overlap = |s: i64, e: i64| -> bool {
+        if s <= 0 || e <= s {
+            return false;
+        }
+        if chart.points.is_empty() {
+            return true;
+        }
+        // 允許 30 分鐘邊界緩衝，並確保至少有實際資料點落在該交易日範圍內
+        chart
+            .points
+            .iter()
+            .any(|p| p.ts >= s - 1800 && p.ts <= e + 1800)
+    };
+
+    let (start_ts, end_ts, us_regular_bounds) = match (market, chart.trading_period) {
+        (Market::Tw, Some(tp)) if points_overlap(tp.reg_start, tp.reg_end) => {
+            (tp.reg_start, tp.reg_end, None)
+        }
+        (Market::Us, Some(tp)) if !include_us_extended && points_overlap(tp.reg_start, tp.reg_end) => {
+            (tp.reg_start, tp.reg_end, None)
+        }
+        (Market::Us, Some(tp)) if include_us_extended => {
+            let (s, e) = if points_overlap(tp.pre_start, tp.post_end) {
+                (tp.pre_start, tp.post_end)
+            } else {
+                (fallback_start, fallback_end)
+            };
+            let reg_s = if tp.reg_start > s && tp.reg_start < e {
+                tp.reg_start
+            } else {
+                local_day_hm_ts(ref_ts, offset, 9, 30)
+            };
+            let reg_e = if tp.reg_end > reg_s && tp.reg_end < e {
+                tp.reg_end
+            } else {
+                local_day_hm_ts(ref_ts, offset, 16, 0)
+            };
+            let bounds = (reg_s > s && reg_e < e && reg_e > reg_s).then_some((reg_s, reg_e));
+            (s, e, bounds)
+        }
+        (Market::Us, None) if include_us_extended => {
+            let reg_s = local_day_hm_ts(ref_ts, offset, 9, 30);
+            let reg_e = local_day_hm_ts(ref_ts, offset, 16, 0);
+            let bounds =
+                (reg_s > fallback_start && reg_e < fallback_end && reg_e > reg_s).then_some((reg_s, reg_e));
+            (fallback_start, fallback_end, bounds)
+        }
+        _ => (fallback_start, fallback_end, None),
+    };
+
+    let span_mins = (end_ts - start_ts) / 60;
+    let tick_timestamps: Vec<i64> = match market {
+        Market::Tw => {
+            if span_mins == 270 {
+                // 09:00 / 10:30 / 12:00 / 13:30（等距 90 分鐘）
+                vec![start_ts, start_ts + 90 * 60, start_ts + 180 * 60, end_ts]
+            } else {
+                let step = (end_ts - start_ts) / 3;
+                vec![start_ts, start_ts + step, start_ts + step * 2, end_ts]
+            }
+        }
+        Market::Us if include_us_extended => {
+            if let Some((reg_s, reg_e)) = us_regular_bounds {
+                let mid_1300 = local_day_hm_ts(ref_ts, offset, 13, 0);
+                if mid_1300 > reg_s + 60 * 60 && mid_1300 < reg_e - 60 * 60 {
+                    vec![start_ts, reg_s, mid_1300, reg_e, end_ts]
+                } else {
+                    vec![start_ts, reg_s, reg_e, end_ts]
+                }
+            } else {
+                let step = (end_ts - start_ts) / 4;
+                vec![start_ts, start_ts + step, start_ts + step * 2, start_ts + step * 3, end_ts]
+            }
+        }
+        Market::Us => {
+            if span_mins == 390 {
+                // 09:30 / 11:00 / 12:30 / 14:00 / 16:00
+                vec![
+                    start_ts,
+                    start_ts + 90 * 60,
+                    start_ts + 180 * 60,
+                    start_ts + 270 * 60,
+                    end_ts,
+                ]
+            } else if span_mins == 210 {
+                // 美股半日市 09:30 / 10:30 / 11:30 / 13:00
+                vec![start_ts, start_ts + 60 * 60, start_ts + 120 * 60, end_ts]
+            } else {
+                let step = (end_ts - start_ts) / 3;
+                vec![start_ts, start_ts + step, start_ts + step * 2, end_ts]
+            }
+        }
+    };
+
+    let ticks = tick_timestamps
+        .into_iter()
+        .map(|ts| (ts, format_ts_hm_for_market(market, ts)))
+        .collect();
+
+    ChartTimeAxis {
+        start_ts,
+        end_ts,
+        ticks,
+        us_regular_bounds,
+    }
+}
+
 fn chart_timezone_label_for(market: Market, last_ts: Option<i64>) -> &'static str {
     match market {
         Market::Tw => "GMT+8",
@@ -2488,6 +2812,171 @@ mod tests {
                         "dpi={dpi} tz={tz}: tz_w={} < measured={}",
                         tz_right - tz_left,
                         w_tz
+                    );
+                }
+            }
+            DeleteDC(dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+        }
+    }
+
+    fn dummy_chart(
+        market: Market,
+        points: Vec<crate::quote::IntradayPoint>,
+        trading_period: Option<crate::market_hours::TradingPeriod>,
+    ) -> IntradayChartData {
+        IntradayChartData {
+            symbol: "TEST".to_string(),
+            display_name: "TEST".to_string(),
+            market,
+            price: points.last().map_or(100.0, |p| p.price),
+            prev_close: 100.0,
+            change: 0.0,
+            change_percent: 0.0,
+            open: Some(100.0),
+            high: Some(101.0),
+            low: Some(99.0),
+            volume: Some(1000),
+            trading_period,
+            points,
+            updated_at: "10:00:00".to_string(),
+            source: "Test",
+        }
+    }
+
+    #[test]
+    fn tw_intraday_axis_full_session_and_stale_period_fallback() {
+        // 2026-06-15 09:00 ~ 09:45 GMT+8 (45 分鐘 = 全場 270 分鐘的 1/6)
+        let t_0900 = DateTime::parse_from_rfc3339("2026-06-15T09:00:00+08:00").unwrap().timestamp();
+        let t_0945 = DateTime::parse_from_rfc3339("2026-06-15T09:45:00+08:00").unwrap().timestamp();
+        let t_1330 = DateTime::parse_from_rfc3339("2026-06-15T13:30:00+08:00").unwrap().timestamp();
+        let pts = vec![
+            crate::quote::IntradayPoint { ts: t_0900, price: 100.0, volume: 100 },
+            crate::quote::IntradayPoint { ts: t_0945, price: 102.0, volume: 200 },
+        ];
+        let tp = crate::market_hours::TradingPeriod {
+            reg_start: t_0900,
+            reg_end: t_1330,
+            ..Default::default()
+        };
+        let chart = dummy_chart(Market::Tw, pts.clone(), Some(tp));
+        let axis = resolve_chart_time_axis(Market::Tw, &chart, false);
+        assert_eq!(axis.start_ts, t_0900);
+        assert_eq!(axis.end_ts, t_1330);
+        assert!(axis.us_regular_bounds.is_none());
+        let labels: Vec<&str> = axis.ticks.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(labels, vec!["09:00", "10:30", "12:00", "13:30"]);
+
+        // 09:45 應位於 plot_l + 600 / 6 = 100（向右增長，不應被拉滿到 600）
+        let x_0945 = ts_to_plot_x(t_0945, axis.start_ts, axis.end_ts, 0, 600);
+        assert_eq!(x_0945, 100);
+
+        // 若 trading_period 已切到隔天，應自動退回 points 所屬交易日的 09:00 ~ 13:30
+        let next_day_tp = crate::market_hours::TradingPeriod {
+            reg_start: t_0900 + 86_400,
+            reg_end: t_1330 + 86_400,
+            ..Default::default()
+        };
+        let chart_stale = dummy_chart(Market::Tw, pts, Some(next_day_tp));
+        let axis_stale = resolve_chart_time_axis(Market::Tw, &chart_stale, false);
+        assert_eq!(axis_stale.start_ts, t_0900);
+        assert_eq!(axis_stale.end_ts, t_1330);
+    }
+
+    #[test]
+    fn us_intraday_axis_regular_halfday_and_extended() {
+        // 2026-07-15 (EDT = GMT-4)
+        let t_0400 = DateTime::parse_from_rfc3339("2026-07-15T04:00:00-04:00").unwrap().timestamp();
+        let t_0930 = DateTime::parse_from_rfc3339("2026-07-15T09:30:00-04:00").unwrap().timestamp();
+        let t_1100 = DateTime::parse_from_rfc3339("2026-07-15T11:00:00-04:00").unwrap().timestamp();
+        let t_1300 = DateTime::parse_from_rfc3339("2026-07-15T13:00:00-04:00").unwrap().timestamp();
+        let t_1600 = DateTime::parse_from_rfc3339("2026-07-15T16:00:00-04:00").unwrap().timestamp();
+        let t_2000 = DateTime::parse_from_rfc3339("2026-07-15T20:00:00-04:00").unwrap().timestamp();
+
+        let tp = crate::market_hours::TradingPeriod {
+            pre_start: t_0400,
+            pre_end: t_0930,
+            reg_start: t_0930,
+            reg_end: t_1600,
+            post_start: t_1600,
+            post_end: t_2000,
+        };
+        let pts = vec![
+            crate::quote::IntradayPoint { ts: t_0930, price: 138.0, volume: 100 },
+            crate::quote::IntradayPoint { ts: t_1100, price: 141.0, volume: 200 },
+        ];
+        let chart = dummy_chart(Market::Us, pts.clone(), Some(tp));
+
+        // 1) 未開啟盤前盤後 -> 09:30 ~ 16:00
+        let axis_reg = resolve_chart_time_axis(Market::Us, &chart, false);
+        assert_eq!(axis_reg.start_ts, t_0930);
+        assert_eq!(axis_reg.end_ts, t_1600);
+        assert!(axis_reg.us_regular_bounds.is_none());
+        let reg_lbls: Vec<&str> = axis_reg.ticks.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(reg_lbls, vec!["09:30", "11:00", "12:30", "14:00", "16:00"]);
+
+        // 2) 開啟盤前盤後 -> 04:00 ~ 20:00 + 正規盤分界 09:30/16:00
+        let axis_ext = resolve_chart_time_axis(Market::Us, &chart, true);
+        assert_eq!(axis_ext.start_ts, t_0400);
+        assert_eq!(axis_ext.end_ts, t_2000);
+        assert_eq!(axis_ext.us_regular_bounds, Some((t_0930, t_1600)));
+        let ext_lbls: Vec<&str> = axis_ext.ticks.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(ext_lbls, vec!["04:00", "09:30", "13:00", "16:00", "20:00"]);
+
+        // 3) 美股半日市（09:30 ~ 13:00）
+        let half_tp = crate::market_hours::TradingPeriod {
+            reg_start: t_0930,
+            reg_end: t_1300,
+            ..Default::default()
+        };
+        let chart_half = dummy_chart(Market::Us, pts, Some(half_tp));
+        let axis_half = resolve_chart_time_axis(Market::Us, &chart_half, false);
+        let half_lbls: Vec<&str> = axis_half.ticks.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(half_lbls, vec!["09:30", "10:30", "11:30", "13:00"]);
+    }
+
+    #[test]
+    fn hover_mapping_ignores_empty_future_region() {
+        let start = 1_000_000i64;
+        let end = start + 270 * 60;
+        let pts = vec![
+            crate::quote::IntradayPoint { ts: start, price: 100.0, volume: 10 },
+            crate::quote::IntradayPoint { ts: start + 30 * 60, price: 101.0, volume: 10 },
+            crate::quote::IntradayPoint { ts: start + 60 * 60, price: 102.0, volume: 10 },
+        ];
+        // plot_w = 540 -> 每 30 分鐘 = 60px，最後一點位於 x = 120
+        assert_eq!(map_x_to_point_index(0, 0, 540, &pts, start, end, 12), Some(0));
+        assert_eq!(map_x_to_point_index(60, 0, 540, &pts, start, end, 12), Some(1));
+        assert_eq!(map_x_to_point_index(120, 0, 540, &pts, start, end, 12), Some(2));
+        // 容許距離內（120 + 10 = 130）仍可查最後一點
+        assert_eq!(map_x_to_point_index(130, 0, 540, &pts, start, end, 12), Some(2));
+        // 未來空白區（x = 300）不應顯示十字準線
+        assert_eq!(map_x_to_point_index(300, 0, 540, &pts, start, end, 12), None);
+    }
+
+    #[test]
+    fn us_extended_session_labels_fit_across_dpi_and_langs() {
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            let dc = CreateCompatibleDC(screen_dc);
+            let langs = [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja];
+            for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
+                let sc = |px: i32| ((px as f64 * dpi as f64) / 96.0).round() as i32;
+                let fonts = DetailFonts::new(dpi);
+                // 對應最小視窗寬度 560 下的繪圖區寬度（約 460）
+                let plot_w = sc(460);
+                let reg_span_w = (plot_w as f64 * (390.0 / 960.0)).round() as i32;
+                let post_span_w = (plot_w as f64 * (240.0 / 960.0)).round() as i32;
+                for &lang in &langs {
+                    let open_w = measure_text_width_gdi(dc, lang.chart_regular_open(), fonts.badge);
+                    let close_w = measure_text_width_gdi(dc, lang.chart_regular_close(), fonts.badge);
+                    assert!(
+                        open_w + sc(8) <= reg_span_w,
+                        "dpi={dpi} lang={lang:?}: regular open label ({open_w}) overflows regular span ({reg_span_w})"
+                    );
+                    assert!(
+                        close_w + sc(8) <= post_span_w,
+                        "dpi={dpi} lang={lang:?}: regular close label ({close_w}) overflows post span ({post_span_w})"
                     );
                 }
             }
