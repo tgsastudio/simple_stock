@@ -40,6 +40,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetWindowLongPtrW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsIconic, IsWindow,
+    IsWindowVisible,
     KillTimer, LoadCursorW, LoadImageW, MINMAXINFO, PostMessageW, RegisterClassW, SIZE_MINIMIZED,
     SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
@@ -2036,6 +2037,21 @@ fn sync_window_title(state_rc: &Rc<RefCell<DetailState>>) {
     }
 }
 
+/// 關閉詳情視窗前先喚回可視且未最小化的母視窗，避免經子對話框（如編輯持股）切換焦點後母視窗被退至背景視窗後方
+fn close_detail_window(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>) {
+    let owner_hwnd = state_rc.borrow().owner_hwnd;
+    unsafe {
+        if !owner_hwnd.is_null()
+            && IsWindow(owner_hwnd) != 0
+            && IsWindowVisible(owner_hwnd) != 0
+            && IsIconic(owner_hwnd) == 0
+        {
+            SetForegroundWindow(owner_hwnd);
+        }
+        DestroyWindow(hwnd);
+    }
+}
+
 unsafe extern "system" fn detail_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -2371,13 +2387,13 @@ unsafe extern "system" fn detail_wndproc(
         }
         WM_KEYDOWN => {
             if wparam == VK_ESCAPE {
-                unsafe { DestroyWindow(hwnd) };
+                close_detail_window(hwnd, &state_rc);
                 return 0;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
-            unsafe { DestroyWindow(hwnd) };
+            close_detail_window(hwnd, &state_rc);
             0
         }
         WM_DESTROY => {
