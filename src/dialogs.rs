@@ -24,6 +24,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -38,23 +39,27 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetDlgItem,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
-    IDC_ARROW, IsDialogMessageW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY,
-    LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSW,
+    CB_SETCURSEL, CBS_DROPDOWNLIST, CallWindowProcW, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
+    GetDlgCtrlID, GetDlgItem, GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, LB_ADDSTRING,
+    LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RemovePropW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENABLE,
+    WM_ERASEBKGND, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSW,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
     WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_DLG_ASYNC: u32 = WM_APP + 10;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const IDCANCEL: i32 = 2;
 const IDOK: i32 = 1;
 const IDNO: i32 = 7;
@@ -308,20 +313,84 @@ fn draw_themed_button_colors(
     }
 }
 
-/// 繪製主題化對話框按鈕（支援停用態 `ODS_DISABLED`、按下態 `ODS_SELECTED` 與鍵盤焦點框 `ODS_FOCUS`）
+fn btn_hover_prop() -> *const u16 {
+    static PROP: OnceLock<Vec<u16>> = OnceLock::new();
+    PROP.get_or_init(|| to_wide("StockTW_BtnHover")).as_ptr()
+}
+
+fn btn_orig_proc_prop() -> *const u16 {
+    static PROP: OnceLock<Vec<u16>> = OnceLock::new();
+    PROP.get_or_init(|| to_wide("StockTW_BtnOrigProc")).as_ptr()
+}
+
+fn is_btn_hovered(hwnd: HWND) -> bool {
+    !hwnd.is_null() && unsafe { !GetPropW(hwnd, btn_hover_prop()).is_null() }
+}
+
+unsafe extern "system" fn ownerdraw_btn_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let orig = GetPropW(hwnd, btn_orig_proc_prop()) as isize;
+        match msg {
+            WM_MOUSEMOVE => {
+                if GetPropW(hwnd, btn_hover_prop()).is_null() {
+                    SetPropW(hwnd, btn_hover_prop(), 1usize as _);
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            WM_MOUSELEAVE => {
+                if !GetPropW(hwnd, btn_hover_prop()).is_null() {
+                    RemovePropW(hwnd, btn_hover_prop());
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            WM_ENABLE => {
+                if wparam == 0 && !GetPropW(hwnd, btn_hover_prop()).is_null() {
+                    RemovePropW(hwnd, btn_hover_prop());
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            WM_NCDESTROY => {
+                RemovePropW(hwnd, btn_hover_prop());
+                RemovePropW(hwnd, btn_orig_proc_prop());
+            }
+            _ => {}
+        }
+        if orig != 0 {
+            let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(orig);
+            CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+/// 繪製主題化對話框按鈕（支援停用態 `ODS_DISABLED`、懸停態、按下態 `ODS_SELECTED` 與鍵盤焦點框 `ODS_FOCUS`）
 #[allow(clippy::too_many_arguments)]
 fn draw_themed_dlg_button(
-    hdc: HDC,
-    rc: RECT,
+    dis: &DRAWITEMSTRUCT,
     label: &str,
     dark: bool,
     primary: bool,
-    item_state: u32,
     font: HFONT,
     dpi: u32,
 ) {
+    let item_state = dis.itemState;
     let disabled = (item_state & ODS_DISABLED) != 0;
     let pressed = (item_state & ODS_SELECTED) != 0;
+    let hovered = !disabled && !pressed && is_btn_hovered(dis.hwndItem);
     let (bg, border, txt) = if disabled {
         if dark {
             (rgb(30, 36, 48), rgb(46, 54, 72), rgb(94, 106, 128))
@@ -330,20 +399,38 @@ fn draw_themed_dlg_button(
         }
     } else if primary {
         (
-            if pressed { rgb(18, 48, 108) } else { rgb(22, 61, 134) },
-            rgb(45, 91, 171),
+            if pressed {
+                rgb(18, 48, 108)
+            } else if hovered {
+                rgb(32, 82, 172)
+            } else {
+                rgb(22, 61, 134)
+            },
+            if hovered { rgb(74, 128, 218) } else { rgb(45, 91, 171) },
             rgb(255, 255, 255),
         )
     } else if dark {
         (
-            if pressed { rgb(32, 39, 52) } else { rgb(42, 50, 66) },
-            rgb(62, 74, 96),
+            if pressed {
+                rgb(32, 39, 52)
+            } else if hovered {
+                rgb(58, 70, 92)
+            } else {
+                rgb(42, 50, 66)
+            },
+            if hovered { rgb(86, 104, 136) } else { rgb(62, 74, 96) },
             rgb(232, 238, 246),
         )
     } else {
         (
-            if pressed { rgb(228, 234, 244) } else { rgb(238, 242, 248) },
-            rgb(192, 204, 222),
+            if pressed {
+                rgb(220, 228, 240)
+            } else if hovered {
+                rgb(226, 234, 246)
+            } else {
+                rgb(238, 242, 248)
+            },
+            if hovered { rgb(146, 166, 198) } else { rgb(192, 204, 222) },
             rgb(32, 42, 58),
         )
     };
@@ -353,7 +440,7 @@ fn draw_themed_dlg_button(
         rgb(37, 99, 235)
     };
     draw_themed_button_colors(
-        hdc, rc, label, dark, bg, border, txt, focus_col, item_state, font, dpi,
+        dis.hDC, dis.rcItem, label, dark, bg, border, txt, focus_col, item_state, font, dpi,
     );
 }
 
@@ -429,6 +516,16 @@ fn create_ctrl(
                 || class.eq_ignore_ascii_case("LISTBOX")
             {
                 apply_ctrl_theme(ctrl, dark, class);
+            }
+            if class.eq_ignore_ascii_case("BUTTON") && (style & 0xF) == BS_OWNERDRAW as u32 {
+                let orig = SetWindowLongPtrW(
+                    ctrl,
+                    GWLP_WNDPROC,
+                    ownerdraw_btn_wndproc as *const () as usize as isize,
+                );
+                if orig != 0 {
+                    SetPropW(ctrl, btn_orig_proc_prop(), orig as _);
+                }
             }
         }
         ctrl
@@ -642,12 +739,10 @@ unsafe extern "system" fn edit_pos_wndproc(
                     _ => return 0,
                 };
                 draw_themed_dlg_button(
-                    dis.hDC,
-                    dis.rcItem,
+                    dis,
                     label,
                     st.dark,
                     id == ID_EP_SAVE,
-                    dis.itemState,
                     st.font,
                     st.dpi,
                 );
@@ -1114,12 +1209,10 @@ unsafe extern "system" fn add_stock_wndproc(
                     _ => return 0,
                 };
                 draw_themed_dlg_button(
-                    dis.hDC,
-                    dis.rcItem,
+                    dis,
                     label,
                     st.dark,
                     id == ID_ADD_DIRECT,
-                    dis.itemState,
                     st.font,
                     st.dpi,
                 );
@@ -1819,6 +1912,7 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
     let is_active = tab_idx == st.active_tab.get();
     let is_disabled = (dis.itemState & ODS_DISABLED) != 0;
     let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
+    let is_hovered = !is_disabled && !is_pressed && is_btn_hovered(dis.hwndItem);
     let is_focused = (dis.itemState & ODS_FOCUS) != 0 && !is_disabled;
     let (bg_col, txt_col, accent_col) = if st.dark {
         (
@@ -1828,6 +1922,8 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
                 rgb(38, 46, 62)
             } else if is_pressed {
                 rgb(32, 39, 52)
+            } else if is_hovered {
+                rgb(32, 40, 54)
             } else {
                 rgb(24, 29, 39)
             },
@@ -1835,6 +1931,8 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
                 rgb(94, 106, 128)
             } else if is_active {
                 rgb(238, 244, 255)
+            } else if is_hovered {
+                rgb(206, 218, 236)
             } else {
                 rgb(154, 166, 188)
             },
@@ -1848,6 +1946,8 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
                 rgb(255, 255, 255)
             } else if is_pressed {
                 rgb(234, 240, 249)
+            } else if is_hovered {
+                rgb(236, 242, 250)
             } else {
                 rgb(246, 248, 252)
             },
@@ -1855,6 +1955,8 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
                 rgb(150, 160, 176)
             } else if is_active {
                 rgb(22, 92, 192)
+            } else if is_hovered {
+                rgb(48, 66, 98)
             } else {
                 rgb(94, 104, 122)
             },
@@ -1940,12 +2042,10 @@ fn draw_settings_tab(st: &SettingsState, dis: &DRAWITEMSTRUCT, tab_idx: usize) {
 
 fn draw_blue_primary_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str) {
     draw_themed_dlg_button(
-        dis.hDC,
-        dis.rcItem,
+        dis,
         label,
         st.dark,
         true,
-        dis.itemState,
         st.tab_font,
         st.dpi,
     );
@@ -1954,6 +2054,7 @@ fn draw_blue_primary_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &st
 fn draw_green_issue_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str) {
     let is_disabled = (dis.itemState & ODS_DISABLED) != 0;
     let is_pressed = (dis.itemState & ODS_SELECTED) != 0;
+    let is_hovered = !is_disabled && !is_pressed && is_btn_hovered(dis.hwndItem);
     let (bg_col, border_col, txt_col) = if is_disabled {
         if st.dark {
             (rgb(30, 36, 48), rgb(46, 54, 72), rgb(94, 106, 128))
@@ -1962,14 +2063,26 @@ fn draw_green_issue_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, label: &str
         }
     } else if st.dark {
         (
-            if is_pressed { rgb(24, 36, 29) } else { rgb(30, 44, 36) },
-            rgb(68, 108, 84),
+            if is_pressed {
+                rgb(24, 36, 29)
+            } else if is_hovered {
+                rgb(40, 60, 48)
+            } else {
+                rgb(30, 44, 36)
+            },
+            if is_hovered { rgb(86, 136, 104) } else { rgb(68, 108, 84) },
             rgb(148, 204, 168),
         )
     } else {
         (
-            if is_pressed { rgb(224, 238, 228) } else { rgb(238, 246, 240) },
-            rgb(154, 194, 168),
+            if is_pressed {
+                rgb(214, 234, 220)
+            } else if is_hovered {
+                rgb(222, 242, 228)
+            } else {
+                rgb(238, 246, 240)
+            },
+            if is_hovered { rgb(118, 172, 138) } else { rgb(154, 194, 168) },
             rgb(48, 104, 68),
         )
     };
@@ -2197,12 +2310,10 @@ unsafe extern "system" fn settings_wndproc(
                     _ => return 0,
                 };
                 draw_themed_dlg_button(
-                    dis.hDC,
-                    dis.rcItem,
+                    dis,
                     label,
                     st.dark,
                     primary,
-                    dis.itemState,
                     st.tab_font,
                     st.dpi,
                 );
@@ -3186,12 +3297,10 @@ unsafe extern "system" fn update_prompt_wndproc(
                     _ => return 0,
                 };
                 draw_themed_dlg_button(
-                    dis.hDC,
-                    dis.rcItem,
+                    dis,
                     label,
                     st.dark,
                     id == ID_UPD_DL,
-                    dis.itemState,
                     st.font,
                     st.dpi,
                 );
@@ -3440,12 +3549,10 @@ unsafe extern "system" fn add_fx_wndproc(
                 };
                 let label = get_hwnd_text(dis.hwndItem);
                 draw_themed_dlg_button(
-                    dis.hDC,
-                    dis.rcItem,
+                    dis,
                     &label,
                     st.dark,
                     primary,
-                    dis.itemState,
                     font,
                     st.dpi,
                 );
@@ -3980,12 +4087,10 @@ unsafe extern "system" fn fx_converter_wndproc(
                     _ => return 0,
                 };
                 draw_themed_dlg_button(
-                    dis.hDC,
-                    dis.rcItem,
+                    dis,
                     label,
                     st.dark,
                     false,
-                    dis.itemState,
                     st.font_sm,
                     st.dpi,
                 );
@@ -4303,12 +4408,10 @@ unsafe extern "system" fn error_detail_wndproc(
                     _ => return 0,
                 };
                 draw_themed_dlg_button(
-                    dis.hDC,
-                    dis.rcItem,
+                    dis,
                     label,
                     st.dark,
                     id == ID_ED_REFRESH,
-                    dis.itemState,
                     st.font,
                     st.dpi,
                 );
@@ -4582,12 +4685,10 @@ fn draw_msg_button(st: &MsgBoxState, dis: &DRAWITEMSTRUCT, primary: bool) {
         _ => st.lang.btn_no(),
     };
     draw_themed_dlg_button(
-        dis.hDC,
-        dis.rcItem,
+        dis,
         label,
         st.dark,
         primary,
-        dis.itemState,
         st.btn_font,
         st.dpi,
     );
