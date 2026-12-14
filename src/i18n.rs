@@ -651,8 +651,11 @@ impl Lang {
         l10n!(self, "收盤行情", "收盘行情", "Closing Summary", "終値サマリー")
     }
 
-    pub fn detail_prev_trading_day_tag(self) -> &'static str {
-        l10n!(self, "（前交易日）", "（前交易日）", "(Prev. Trading Day)", "（前営業日）")
+    pub fn detail_trading_day_tag(self, date_mm_dd: &str) -> String {
+        match self {
+            Lang::En => format!("({date_mm_dd})"),
+            Lang::ZhTw | Lang::ZhCn | Lang::Ja => format!("（{date_mm_dd}）"),
+        }
     }
 
     pub fn detail_position_card(self) -> &'static str {

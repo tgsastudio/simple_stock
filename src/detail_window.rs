@@ -460,6 +460,26 @@ impl DetailState {
         }
     }
 
+    fn closed_trading_day_tag(&self) -> Option<String> {
+        let ts = self
+            .chart
+            .as_ref()
+            .and_then(|c| {
+                c.trading_period
+                    .map(|tp| tp.reg_start)
+                    .filter(|&t| t > 0)
+                    .or_else(|| c.points.last().map(|p| p.ts).filter(|&t| t > 0))
+            })
+            .or_else(|| {
+                self.initial_quote
+                    .as_ref()
+                    .and_then(|q| q.trading_period)
+                    .map(|tp| tp.reg_start)
+                    .filter(|&t| t > 0)
+            })?;
+        format_trading_day_tag(self.lang(), self.item.market, ts)
+    }
+
     fn start_fetch(&mut self) {
         if self.loading && self.fetch_rx.is_some() {
             return;
@@ -1472,28 +1492,30 @@ impl DetailState {
         };
         draw_text_rect(dc, card_title, &title_rc, text_primary, self.fonts.card_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         if !is_open {
-            let title_w = measure_text_width_gdi(dc, card_title, self.fonts.card_title);
-            let tag_x = title_rc.left + title_w + sc(8);
-            if tag_x < title_rc.right {
-                let tag_rc = RECT {
-                    left: tag_x,
-                    top: title_rc.top,
-                    right: title_rc.right,
-                    bottom: title_rc.bottom,
-                };
-                let note_col = if self.config.dark_mode {
-                    rgb(251, 191, 36)
-                } else {
-                    rgb(180, 110, 10)
-                };
-                draw_text_fit(
-                    dc,
-                    lang.detail_prev_trading_day_tag(),
-                    &tag_rc,
-                    note_col,
-                    &[self.fonts.small, self.fonts.badge],
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                );
+            if let Some(tag_text) = self.closed_trading_day_tag() {
+                let title_w = measure_text_width_gdi(dc, card_title, self.fonts.card_title);
+                let tag_x = title_rc.left + title_w + sc(8);
+                if tag_x < title_rc.right {
+                    let tag_rc = RECT {
+                        left: tag_x,
+                        top: title_rc.top,
+                        right: title_rc.right,
+                        bottom: title_rc.bottom,
+                    };
+                    let note_col = if self.config.dark_mode {
+                        rgb(251, 191, 36)
+                    } else {
+                        rgb(180, 110, 10)
+                    };
+                    draw_text_fit(
+                        dc,
+                        &tag_text,
+                        &tag_rc,
+                        note_col,
+                        &[self.fonts.small, self.fonts.badge],
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
             }
         }
 
@@ -2554,6 +2576,16 @@ fn format_ts_hm_for_market(market: Market, ts: i64) -> String {
     utc.with_timezone(&offset).format("%H:%M").to_string()
 }
 
+fn format_trading_day_tag(lang: Lang, market: Market, ts: i64) -> Option<String> {
+    if ts <= 0 {
+        return None;
+    }
+    let utc = DateTime::from_timestamp(ts, 0)?;
+    let offset = market_tz_offset(market, ts);
+    let mm_dd = utc.with_timezone(&offset).format("%m/%d").to_string();
+    Some(lang.detail_trading_day_tag(&mm_dd))
+}
+
 fn local_day_hm_ts(ref_ts: i64, offset: FixedOffset, hour: u32, min: u32) -> i64 {
     let utc = DateTime::from_timestamp(ref_ts, 0).unwrap_or_else(Utc::now);
     let local_date = utc.with_timezone(&offset).date_naive();
@@ -2983,5 +3015,47 @@ mod tests {
             DeleteDC(dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
         }
+    }
+
+    #[test]
+    fn closed_trading_day_tag_formats_market_date_and_langs() {
+        // 台股 2026-12-14 09:00 UTC+8 = 2026-12-14T01:00:00Z
+        let tw_ts = DateTime::parse_from_rfc3339("2026-12-14T01:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            format_trading_day_tag(Lang::ZhTw, Market::Tw, tw_ts).as_deref(),
+            Some("（12/14）")
+        );
+        assert_eq!(
+            format_trading_day_tag(Lang::ZhCn, Market::Tw, tw_ts).as_deref(),
+            Some("（12/14）")
+        );
+        assert_eq!(
+            format_trading_day_tag(Lang::Ja, Market::Tw, tw_ts).as_deref(),
+            Some("（12/14）")
+        );
+        assert_eq!(
+            format_trading_day_tag(Lang::En, Market::Tw, tw_ts).as_deref(),
+            Some("(12/14)")
+        );
+
+        // 美股冬令 2026-12-11 16:00 EST = 2026-12-11T21:00:00Z
+        // 若以 UTC+8 看是 12/12 05:00，但以美東時間應為 12/11
+        let us_ts = DateTime::parse_from_rfc3339("2026-12-11T21:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            format_trading_day_tag(Lang::ZhTw, Market::Us, us_ts).as_deref(),
+            Some("（12/11）")
+        );
+        assert_eq!(
+            format_trading_day_tag(Lang::En, Market::Us, us_ts).as_deref(),
+            Some("(12/11)")
+        );
+
+        // 無效時間戳應回傳 None
+        assert_eq!(format_trading_day_tag(Lang::ZhTw, Market::Tw, 0), None);
+        assert_eq!(format_trading_day_tag(Lang::ZhTw, Market::Tw, -1), None);
     }
 }
