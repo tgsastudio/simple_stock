@@ -2,7 +2,7 @@
 //! 特點：
 //! - 零 OpenGL 驅動與零內嵌字型緩衝，專用記憶體僅約 6–12 MB（降幅 >90%）
 //! - 雙緩衝（Double Buffering）GDI 繪製，視覺配色、卡片層次與圓角對齊原 egui 設計
-//! - 完整支援懸停回饋、手型游標、細緻捲軸、三種視窗模式、拖曳排序、持股收益與螢幕邊界保護
+//! - 完整支援懸停回饋、手型游標、細緻捲軸、標準／浮動雙視窗模式、拖曳排序、持股收益與螢幕邊界保護
 
 use crate::config::{
     AppConfig, ConfigLoadIssue, FxPair, Market, MarketFilter, StockItem, ViewMode, WindowRect,

@@ -2485,10 +2485,12 @@ unsafe extern "system" fn detail_wndproc(
                         st.last_market_open = is_open;
                     }
                     let should_fetch = !st.minimized && is_open;
+                    // 前次抓取仍在進行時 start_fetch 會直接返回，不算「已啟動新抓取」，須照常重繪
+                    let was_busy = st.loading && st.fetch_rx.is_some();
                     if should_fetch {
                         st.start_fetch();
                     }
-                    (rx_repaint, rx_title, changed, should_fetch)
+                    (rx_repaint, rx_title, changed, should_fetch && !was_busy)
                 };
                 if changed || rx_title {
                     sync_window_title(&state_rc);
