@@ -2409,6 +2409,9 @@ unsafe extern "system" fn detail_wndproc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_GETMINMAXINFO => {
+            if lparam == 0 {
+                return 0;
+            }
             let (_, _, wa_w, wa_h) = monitor_work_area(hwnd);
             let (min_x, min_y) = {
                 let st = state_rc.borrow();
@@ -2665,9 +2668,12 @@ unsafe extern "system" fn detail_wndproc(
                         if sym.is_empty() {
                             None
                         } else {
+                            let encoded = crate::quote::url_encode_component(&sym);
                             Some(match st.item.market {
-                                Market::Tw => format!("https://www.cnyes.com/twstock/{sym}"),
-                                Market::Us => format!("https://invest.cnyes.com/usstock/detail/{sym}"),
+                                Market::Tw => format!("https://www.cnyes.com/twstock/{encoded}"),
+                                Market::Us => {
+                                    format!("https://invest.cnyes.com/usstock/detail/{encoded}")
+                                }
                             })
                         }
                     };

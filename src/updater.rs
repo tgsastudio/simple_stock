@@ -2,7 +2,7 @@
 //! 連線查詢 `tgsastudio/simple_stock` 最新 Release 版本並與目前版本比對。
 
 use crate::i18n::UpdateError;
-use crate::quote::build_agent;
+use crate::quote::{MAX_JSON_RESPONSE_BYTES, build_agent, read_json_limited};
 use crate::win32_util::open_url_in_browser;
 use serde_json::Value;
 
@@ -20,6 +20,8 @@ pub const GITHUB_RELEASES_WEB_URL: &str = "https://github.com/tgsastudio/simple_
 /// GitHub Wiki 網頁（供 Store 版「前往網站」與「問題回報」按鈕開啟）
 pub const GITHUB_WIKI_URL: &str = "https://github.com/tgsastudio/simple_stock/wiki";
 const GITHUB_REPO_URL_PREFIX: &str = "https://github.com/tgsastudio/simple_stock/";
+const GITHUB_RELEASE_DOWNLOAD_URL_PREFIX: &str =
+    "https://github.com/tgsastudio/simple_stock/releases/download/";
 
 fn should_force_store_from_env(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_some_and(|v| v == "1")
@@ -98,7 +100,7 @@ fn parse_github_release_json(body: &Value, current_version: &str) -> UpdateCheck
     let mut download_url = body
         .get("html_url")
         .and_then(|v| v.as_str())
-        .filter(|u| u.starts_with(GITHUB_REPO_URL_PREFIX))
+        .filter(|u| u.starts_with(GITHUB_REPO_URL_PREFIX) && !u.contains(".."))
         .unwrap_or(GITHUB_RELEASES_WEB_URL)
         .to_string();
 
@@ -109,7 +111,8 @@ fn parse_github_release_json(body: &Value, current_version: &str) -> UpdateCheck
                 asset.get("browser_download_url").and_then(|v| v.as_str()),
             )
                 && name.to_ascii_lowercase().ends_with(".exe")
-                && url.starts_with(GITHUB_REPO_URL_PREFIX)
+                && url.starts_with(GITHUB_RELEASE_DOWNLOAD_URL_PREFIX)
+                && !url.contains("..")
             {
                 download_url = url.to_string();
                 break;
@@ -149,7 +152,8 @@ pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, Upd
         }
     };
 
-    let body: Value = resp.into_json().map_err(|_| UpdateError::InvalidResponse)?;
+    let body: Value =
+        read_json_limited(resp, MAX_JSON_RESPONSE_BYTES).map_err(|_| UpdateError::InvalidResponse)?;
     Ok(parse_github_release_json(&body, current_version))
 }
 
@@ -284,5 +288,40 @@ mod tests {
         let res3 = parse_github_release_json(&blank_tag, "1.4.3");
         assert_eq!(res3.latest_version, "1.4.3");
         assert!(!res3.has_update);
+
+        // Non-/releases/download/ .exe URL (e.g. blob/main) must be rejected
+        let blob_exe = serde_json::json!({
+            "tag_name": "v1.5.0",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0",
+            "assets": [
+                { "name": "foo.exe", "browser_download_url": "https://github.com/tgsastudio/simple_stock/blob/main/foo.exe" }
+            ]
+        });
+        let res4 = parse_github_release_json(&blob_exe, "1.4.3");
+        assert_eq!(
+            res4.download_url,
+            "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0"
+        );
+
+        // Path traversal ("..") in browser_download_url or html_url must be rejected
+        let traversal_asset = serde_json::json!({
+            "tag_name": "v1.5.0",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0",
+            "assets": [
+                { "name": "foo.exe", "browser_download_url": "https://github.com/tgsastudio/simple_stock/releases/download/../../evil/foo.exe" }
+            ]
+        });
+        let res5 = parse_github_release_json(&traversal_asset, "1.4.3");
+        assert_eq!(
+            res5.download_url,
+            "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0"
+        );
+
+        let traversal_html = serde_json::json!({
+            "tag_name": "v1.5.0",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/../evil"
+        });
+        let res6 = parse_github_release_json(&traversal_html, "1.4.3");
+        assert_eq!(res6.download_url, GITHUB_RELEASES_WEB_URL);
     }
 }

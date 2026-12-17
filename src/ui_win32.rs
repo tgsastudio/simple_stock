@@ -3031,6 +3031,9 @@ unsafe extern "system" fn main_wndproc(
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppState> };
     if ptr.is_null() {
         if msg == WM_GETMINMAXINFO {
+            if lparam == 0 {
+                return 0;
+            }
             let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
             let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
             let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
@@ -3262,6 +3265,9 @@ unsafe extern "system" fn main_wndproc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_GETMINMAXINFO => {
+            if lparam == 0 {
+                return 0;
+            }
             let (min_x, min_y) = {
                 let st = cell.borrow();
                 match st.config.view_mode {

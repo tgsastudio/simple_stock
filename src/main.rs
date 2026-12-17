@@ -88,7 +88,21 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn harden_dll_search_path() {
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+    }
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "windows")]
+    harden_dll_search_path();
     let Some(_app_mutex) = acquire_single_instance() else {
         return;
     };

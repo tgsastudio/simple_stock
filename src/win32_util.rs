@@ -124,8 +124,11 @@ pub fn is_allowed_external_url(url: &str) -> bool {
     if authority.is_empty() {
         return false;
     }
-    !url.chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+    !url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '<' | '>' | '@' | '\\')
+    })
 }
 
 /// 使用預設瀏覽器或系統協定開啟指定網址；回傳 `true` 表示 `ShellExecuteW` 成功派送
@@ -626,6 +629,8 @@ mod tests {
         assert!(!is_allowed_external_url("https://example.com/\"q\""));
         assert!(!is_allowed_external_url("https://example.com/'q'"));
         assert!(!is_allowed_external_url("https://example.com/<tag>"));
+        assert!(!is_allowed_external_url("https://trusted.com@evil.com"));
+        assert!(!is_allowed_external_url("https://example.com\\path"));
     }
 
     #[test]

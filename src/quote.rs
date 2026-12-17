@@ -67,8 +67,37 @@ pub struct IntradayChartData {
     pub source: &'static str,
 }
 
+pub(crate) const MAX_JSON_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_json_from_reader<R: std::io::Read>(
+    reader: R,
+    max_bytes: u64,
+) -> Result<Value, std::io::Error> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("response body exceeds {} bytes limit", max_bytes),
+        ));
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+pub(crate) fn read_json_limited(
+    resp: ureq::Response,
+    max_bytes: u64,
+) -> Result<Value, std::io::Error> {
+    read_json_from_reader(resp.into_reader(), max_bytes)
+}
+
 fn create_agent() -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
+        .redirects(3)
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(8))
         .timeout_write(Duration::from_secs(6))
@@ -118,7 +147,7 @@ fn pick_non_empty_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn url_encode_component(s: &str) -> String {
+pub(crate) fn url_encode_component(s: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -163,11 +192,17 @@ fn now_hms() -> String {
 
 /// 過濾股票代碼，僅保留合法代碼字元（英數字與 `.` `-` `_` `^`），防止 URL 參數注入
 pub fn sanitize_symbol(raw: &str) -> String {
-    raw.trim()
+    let clean: String = raw
+        .trim()
         .to_uppercase()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '^'))
-        .collect()
+        .collect();
+    if clean == "." || clean == ".." {
+        String::new()
+    } else {
+        clean
+    }
 }
 
 fn is_timeout_error(t: &ureq::Transport) -> bool {
@@ -295,8 +330,9 @@ pub fn fetch_tw_batch_with_cancel(
             if code.is_empty() {
                 continue;
             }
-            channels.push(format!("tse_{code}.tw"));
-            channels.push(format!("otc_{code}.tw"));
+            let encoded = url_encode_component(code);
+            channels.push(format!("tse_{encoded}.tw"));
+            channels.push(format!("otc_{encoded}.tw"));
         }
         if channels.is_empty() {
             continue;
@@ -313,7 +349,7 @@ pub fn fetch_tw_batch_with_cancel(
             .set("Cache-Control", "no-cache")
             .call()
         {
-            Ok(resp) => match resp.into_json::<Value>() {
+            Ok(resp) => match read_json_limited(resp, MAX_JSON_RESPONSE_BYTES) {
                 Ok(body) => {
                     let updated_at = now_hms();
                     let rt_ok = body.get("rtcode").and_then(|v| v.as_str()) == Some("0000");
@@ -530,7 +566,8 @@ fn fetch_cnyes_tw_batch(
             }
             let entry = by_code.entry(code.to_string()).or_default();
             if entry.is_empty() {
-                syms.push(format!("TWS:{code}:STOCK"));
+                let encoded = url_encode_component(code);
+                syms.push(format!("TWS:{encoded}:STOCK"));
             }
             entry.push(item);
         }
@@ -556,7 +593,7 @@ fn fetch_cnyes_tw_batch(
             }
         };
 
-        let body: Value = match resp.into_json() {
+        let body: Value = match read_json_limited(resp, MAX_JSON_RESPONSE_BYTES) {
             Ok(b) => b,
             Err(e) => {
                 last_err = Some(
@@ -696,7 +733,7 @@ fn fetch_yahoo_raw_and_quote(
             ureq_err_to_quote_error(e, Some("Yahoo"), Some(yahoo_symbol.to_string()), false)
         })?;
 
-    let body: Value = resp.into_json().map_err(|e| {
+    let body: Value = read_json_limited(resp, MAX_JSON_RESPONSE_BYTES).map_err(|e| {
         QuoteError::new(QuoteErrorKind::InvalidResponse)
             .with_source("Yahoo")
             .with_target(yahoo_symbol)
@@ -868,7 +905,7 @@ fn fetch_cnyes_intraday_chart(
         .set("Cache-Control", "no-cache")
         .call()
         .map_err(|e| ureq_err_to_quote_error(e, Some("Cnyes"), Some(code.to_string()), false))?;
-    let body: Value = resp.into_json().map_err(|e| {
+    let body: Value = read_json_limited(resp, MAX_JSON_RESPONSE_BYTES).map_err(|e| {
         QuoteError::new(QuoteErrorKind::InvalidResponse)
             .with_source("Cnyes")
             .with_target(code)
@@ -1108,7 +1145,7 @@ pub fn fetch_market_trading_period(agent: &ureq::Agent, yahoo_symbol: &str) -> O
         "https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?interval=1d&range=1d"
     );
     let resp = agent.get(&url).call().ok()?;
-    let body: Value = resp.into_json().ok()?;
+    let body: Value = read_json_limited(resp, MAX_JSON_RESPONSE_BYTES).ok()?;
     let meta = body.pointer("/chart/result/0/meta")?;
     parse_trading_period(meta)
 }
@@ -1239,7 +1276,7 @@ pub fn search_symbols(query: &str) -> Result<Vec<SearchResult>, QuoteError> {
         .get(&url)
         .call()
         .map_err(|e| ureq_err_to_quote_error(e, Some("Yahoo"), None, true))?;
-    let body: Value = resp.into_json().map_err(|e| {
+    let body: Value = read_json_limited(resp, MAX_JSON_RESPONSE_BYTES).map_err(|e| {
         QuoteError::new(QuoteErrorKind::SearchParse)
             .with_source("Yahoo")
             .with_detail(e.to_string())
@@ -1405,7 +1442,7 @@ fn fetch_fx_single(agent: &ureq::Agent, pair: &FxPair) -> Result<FxQuoteData, Qu
         .set("Cache-Control", "no-cache")
         .call()
         .map_err(|e| ureq_err_to_quote_error(e, Some("FX"), Some(pair.key()), false))?;
-    let body: Value = resp.into_json().map_err(|e| {
+    let body: Value = read_json_limited(resp, MAX_JSON_RESPONSE_BYTES).map_err(|e| {
         QuoteError::new(QuoteErrorKind::InvalidResponse)
             .with_source("FX")
             .with_target(pair.key())
@@ -1831,5 +1868,26 @@ mod tests {
         assert!(should_short_circuit_batch(&QuoteError::new(QuoteErrorKind::NetworkTimeout)));
         assert!(should_short_circuit_batch(&QuoteError::new(QuoteErrorKind::NetworkConnect)));
         assert!(!should_short_circuit_batch(&QuoteError::new(QuoteErrorKind::HttpStatus(404))));
+        assert_eq!(sanitize_symbol("."), "");
+        assert_eq!(sanitize_symbol(".."), "");
+        assert_eq!(sanitize_symbol(" .. "), "");
+    }
+
+    #[test]
+    fn test_read_json_from_reader_enforces_limit() {
+        let valid = br#"{"ok":true}"#;
+        let parsed = read_json_from_reader(&valid[..], 64).expect("under limit should succeed");
+        assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        let exact_limit = valid.len() as u64;
+        let parsed_exact =
+            read_json_from_reader(&valid[..], exact_limit).expect("exact limit should succeed");
+        assert_eq!(parsed_exact.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        let over_limit = exact_limit - 1;
+        let err = read_json_from_reader(&valid[..], over_limit)
+            .expect_err("1 byte over limit should fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds"));
     }
 }
