@@ -1076,7 +1076,9 @@ pub fn fetch_intraday_chart(
 
 /// 解析 Yahoo Finance `meta.currentTradingPeriod`
 pub fn parse_trading_period(meta: &Value) -> Option<TradingPeriod> {
-    let ctp = meta.get("currentTradingPeriod")?;
+    let ctp = meta
+        .get("currentTradingPeriod")
+        .filter(|v| v.is_object())?;
     let bounds = |key: &str| -> (i64, i64) {
         let obj = ctp.get(key);
         let s = obj.and_then(|o| o.get("start")).and_then(|v| v.as_i64()).unwrap_or(0);

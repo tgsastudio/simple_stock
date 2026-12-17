@@ -27,6 +27,56 @@ fn find_rc_exe() -> Option<PathBuf> {
     None
 }
 
+fn find_windres() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "windres.exe"
+    } else {
+        "windres"
+    };
+    // 1. Check PATH
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    // 2. WinGet installation path (sorted descending to prefer newest)
+    if cfg!(windows) {
+        if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+            let winget_packages = Path::new(&local_app_data).join(r"Microsoft\WinGet\Packages");
+            if let Ok(entries) = fs::read_dir(winget_packages) {
+                let mut dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("BrechtSanders.WinLibs"))
+                    .map(|e| e.path())
+                    .collect();
+                dirs.sort();
+                for dir in dirs.into_iter().rev() {
+                    let candidate = dir.join("mingw64").join("bin").join(exe_name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        // 3. Common installation paths
+        let candidates = [
+            r"C:\mingw64\bin\windres.exe",
+            r"C:\msys64\mingw64\bin\windres.exe",
+            r"C:\Program Files\mingw64\bin\windres.exe",
+        ];
+        for p in candidates {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/icon.ico");
@@ -52,7 +102,19 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=simple_stock=/MANIFEST:NO");
     } else {
         let res_obj = Path::new(&out_dir).join("app_icon.o");
-        let status = Command::new("windres")
+        let fallback = if cfg!(windows) { "windres.exe" } else { "windres" };
+        let windres = find_windres().unwrap_or_else(|| PathBuf::from(fallback));
+        let mut cmd = Command::new(&windres);
+        // windres 內部會呼叫 gcc 作為預處理器，確保其所在目錄在子行程 PATH 中
+        if let Some(bin_dir) = windres.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let current_path = env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![bin_dir.to_path_buf()];
+            paths.extend(env::split_paths(&current_path));
+            if let Ok(joined) = env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+        let status = cmd
             .args([
                 "assets/app.rc",
                 "-O",

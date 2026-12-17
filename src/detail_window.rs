@@ -43,8 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible,
     KillTimer, LoadCursorW, LoadImageW, MINMAXINFO, PostMessageW, RegisterClassW, SIZE_MINIMIZED,
     SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE,
     WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
@@ -357,6 +356,35 @@ struct PlotGeom {
     vol_t: i32,
     vol_b: i32,
     axis_w: i32,
+}
+
+/// `paint_chart_data` 拆分為多個輔助繪製函式後共用的繪圖狀態（版面、配色與已計算的價格／成交量範圍）
+struct ChartPaintCtx<'a> {
+    chart: &'a IntradayChartData,
+    geom: PlotGeom,
+    pal: ChartPalette,
+    dark: bool,
+    axis: &'a ChartTimeAxis,
+    line_h: i32,
+    plot_w: i32,
+    max_p: f64,
+    range: f64,
+    has_prev_close: bool,
+    ref_close: Option<f64>,
+    max_vol: u64,
+}
+
+impl ChartPaintCtx<'_> {
+    /// 價格轉繪圖區 Y 座標（依價格區間線性映射）
+    fn price_to_y(&self, p: f64) -> i32 {
+        let ratio = ((self.max_p - p) / self.range).clamp(0.0, 1.0);
+        self.geom.plot_t + (ratio * self.line_h as f64).round() as i32
+    }
+
+    /// 相對昨收（或開盤參考價）判斷是否屬於上漲（紅／綠依使用者設定於呼叫端處理）
+    fn is_price_up(&self, p: f64) -> bool {
+        self.ref_close.map_or(true, |r| p >= r)
+    }
 }
 
 struct DetailState {
@@ -1137,34 +1165,6 @@ impl DetailState {
         pal: &ChartPalette,
         dark: bool,
     ) {
-        let PlotGeom {
-            plot_l,
-            plot_r,
-            plot_t,
-            line_b,
-            vol_t,
-            vol_b,
-            axis_w,
-        } = *geom;
-        let ChartPalette {
-            grid_col,
-            div_col,
-            text_muted,
-            text_dim,
-            amber_col,
-            up_col,
-            down_col,
-            up_fill,
-            down_fill,
-            ..
-        } = *pal;
-        let sc = |px: i32| self.sc(px);
-        let lang = self.lang();
-        let dec = self.price_decimals();
-        let line_h = (line_b - plot_t).max(1);
-        let plot_w = (plot_r - plot_l).max(1);
-        let axis = resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
-
         let (min_p, max_p, has_prev_close) = chart_price_bounds(chart, prev_close);
         let ref_close = if has_prev_close {
             Some(prev_close)
@@ -1179,7 +1179,6 @@ impl DetailState {
                         .filter(|o| o.is_finite() && *o > 0.0)
                 })
         };
-        let is_price_up = |p: f64| -> bool { ref_close.map_or(true, |r| p >= r) };
         let max_vol = chart
             .points
             .iter()
@@ -1188,12 +1187,71 @@ impl DetailState {
             .max()
             .unwrap_or(1)
             .max(1);
-        let range = (max_p - min_p).max(0.0001);
-
-        let price_to_y = |p: f64| -> i32 {
-            let ratio = ((max_p - p) / range).clamp(0.0, 1.0);
-            plot_t + (ratio * line_h as f64).round() as i32
+        let axis = resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
+        let ctx = ChartPaintCtx {
+            chart,
+            geom: *geom,
+            pal: *pal,
+            dark,
+            axis: &axis,
+            line_h: (geom.line_b - geom.plot_t).max(1),
+            plot_w: (geom.plot_r - geom.plot_l).max(1),
+            max_p,
+            range: (max_p - min_p).max(0.0001),
+            has_prev_close,
+            ref_close,
+            max_vol,
         };
+
+        // 建立折線點座標與填色多邊形（依完整開市時間軸映射，盤中自然向右增長，先過濾非有限數點位）
+        let valid_pts: Vec<(usize, POINT, &crate::quote::IntradayPoint)> = chart
+            .points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.price.is_finite())
+            .map(|(orig_idx, p)| {
+                let x = ts_to_plot_x(p.ts, axis.start_ts, axis.end_ts, geom.plot_l, ctx.plot_w);
+                (orig_idx, POINT { x, y: ctx.price_to_y(p.price) }, p)
+            })
+            .collect();
+        let prev_y = if has_prev_close { ctx.price_to_y(prev_close) } else { geom.line_b };
+
+        // 水平網格、右側價格軸、正規開收盤標記與底部時間軸刻度
+        self.draw_grid_and_axes(dc, &ctx);
+        // 走勢折線與昨收上下分界填色（含昨收虛線標籤與盤中最新端點圓點）
+        self.draw_price_polyline_and_fill(dc, &ctx, prev_close, &valid_pts, prev_y);
+        // 成交量副圖柱狀
+        self.draw_volume_bars(dc, &ctx, &valid_pts);
+        // 十字準線與右側價格膠囊
+        self.draw_crosshair_readout(dc, &ctx, &valid_pts);
+    }
+
+    /// 繪製水平網格、右側價格軸、成交量分隔線與底部時間軸刻度（含右下角時區標示）
+    fn draw_grid_and_axes(&self, dc: HDC, ctx: &ChartPaintCtx) {
+        let PlotGeom {
+            plot_l,
+            plot_r,
+            plot_t,
+            line_b,
+            vol_t,
+            vol_b,
+            axis_w,
+        } = ctx.geom;
+        let ChartPalette {
+            grid_col,
+            div_col,
+            text_muted,
+            text_dim,
+            ..
+        } = ctx.pal;
+        let sc = |px: i32| self.sc(px);
+        let lang = self.lang();
+        let dec = self.price_decimals();
+        let line_h = ctx.line_h;
+        let plot_w = ctx.plot_w;
+        let axis = ctx.axis;
+        let max_p = ctx.max_p;
+        let range = ctx.range;
 
         unsafe {
             // 水平網格與右側價格軸
@@ -1219,62 +1277,17 @@ impl DetailState {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
             }
+            SelectObject(dc, old_pen);
+            DeleteObject(gpen as _);
+        }
 
-            // 美股開啟盤前盤後時，以細淡垂直虛線與小標區隔正規開盤（09:30）與正規收盤（16:00）
-            if let Some((reg_s, reg_e)) = axis.us_regular_bounds {
-                let sep_col = if dark { rgb(62, 74, 96) } else { rgb(203, 213, 225) };
-                let spen = CreatePen(PS_DOT, 1, sep_col);
-                SelectObject(dc, spen as _);
-                let rx_open = ts_to_plot_x(reg_s, axis.start_ts, axis.end_ts, plot_l, plot_w);
-                let rx_close = ts_to_plot_x(reg_e, axis.start_ts, axis.end_ts, plot_l, plot_w);
-                for sx in [rx_open, rx_close] {
-                    if sx > plot_l + sc(4) && sx < plot_r - sc(4) {
-                        MoveToEx(dc, sx, plot_t, ptr::null_mut());
-                        LineTo(dc, sx, vol_b);
-                    }
-                }
-                SelectObject(dc, gpen as _);
-                DeleteObject(spen as _);
+        // 美股開啟盤前盤後時，以細淡垂直虛線與小標區隔正規開盤（09:30）與正規收盤（16:00）
+        self.draw_regular_session_markers(dc, ctx);
 
-                let open_lbl = lang.chart_regular_open();
-                let close_lbl = lang.chart_regular_close();
-                let open_w = measure_text_width_gdi(dc, open_lbl, self.fonts.badge);
-                let close_w = measure_text_width_gdi(dc, close_lbl, self.fonts.badge);
-                let lbl_pad = sc(4);
-                let lbl_top = plot_t + sc(2);
-                let lbl_bot = lbl_top + sc(14);
-                // 優先靠虛線右側顯示；若與下條虛線或右邊界衝突則略過或改置左側
-                if rx_open + lbl_pad + open_w <= (rx_close - lbl_pad).min(plot_r) {
-                    let rc = RECT {
-                        left: rx_open + lbl_pad,
-                        top: lbl_top,
-                        right: (rx_open + lbl_pad + open_w + sc(2)).min(plot_r),
-                        bottom: lbl_bot,
-                    };
-                    draw_text_rect(dc, open_lbl, &rc, text_dim, self.fonts.badge, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                }
-                if rx_close + lbl_pad + close_w <= plot_r {
-                    let rc = RECT {
-                        left: rx_close + lbl_pad,
-                        top: lbl_top,
-                        right: (rx_close + lbl_pad + close_w + sc(2)).min(plot_r),
-                        bottom: lbl_bot,
-                    };
-                    draw_text_rect(dc, close_lbl, &rc, text_dim, self.fonts.badge, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                } else if rx_close - lbl_pad - close_w >= rx_open + lbl_pad + open_w + sc(6) {
-                    let rc = RECT {
-                        left: rx_close - lbl_pad - close_w - sc(2),
-                        top: lbl_top,
-                        right: rx_close - lbl_pad,
-                        bottom: lbl_bot,
-                    };
-                    draw_text_rect(dc, close_lbl, &rc, text_dim, self.fonts.badge, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-                }
-            }
-
+        unsafe {
             // K/折線與成交量分隔線
             let dpen = CreatePen(PS_SOLID, 1, div_col);
-            SelectObject(dc, dpen as _);
+            let old_pen = SelectObject(dc, dpen as _);
             MoveToEx(dc, plot_l, line_b + sc(4), ptr::null_mut());
             LineTo(dc, plot_r, line_b + sc(4));
             let vol_lbl_rc = RECT {
@@ -1286,31 +1299,181 @@ impl DetailState {
             draw_text_rect(dc, lang.chart_volume(), &vol_lbl_rc, text_dim, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             SelectObject(dc, old_pen);
-            DeleteObject(gpen as _);
             DeleteObject(dpen as _);
         }
 
-        // 建立折線點座標與填色多邊形（依完整開市時間軸映射，盤中自然向右增長，先過濾非有限數點位）
-        let valid_pts: Vec<(usize, POINT, &crate::quote::IntradayPoint)> = chart
-            .points
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.price.is_finite())
-            .map(|(orig_idx, p)| {
-                let x = ts_to_plot_x(p.ts, axis.start_ts, axis.end_ts, plot_l, plot_w);
-                (orig_idx, POINT { x, y: price_to_y(p.price) }, p)
-            })
-            .collect();
-        let n = valid_pts.len();
-        let pts: Vec<POINT> = valid_pts.iter().map(|(_, pt, _)| *pt).collect();
+        // 底部完整開市時間軸刻度（依語意時間點定位，附窄視窗防重疊保護）
+        let time_y = vol_b + sc(3);
+        let tick_count = axis.ticks.len();
+        if tick_count >= 2 {
+            let min_gap = sc(6);
+            let last_lbl = &axis.ticks[tick_count - 1].1;
+            let last_w = measure_text_width_gdi(dc, last_lbl, self.fonts.small).max(sc(34));
+            let last_left_bound = (plot_r - last_w - min_gap).max(plot_l);
+            let mut prev_right_edge = plot_l - min_gap;
 
-        let prev_y = if has_prev_close { price_to_y(prev_close) } else { line_b };
+            for (t, (ts, lbl)) in axis.ticks.iter().enumerate() {
+                let lbl_w = measure_text_width_gdi(dc, lbl, self.fonts.small).max(sc(34));
+                let tw = lbl_w + sc(4);
+                let (trc, align) = if t == 0 {
+                    let r = (plot_l + tw).min(plot_r);
+                    prev_right_edge = r;
+                    (
+                        RECT { left: plot_l, top: time_y, right: r, bottom: time_y + sc(16) },
+                        DT_LEFT,
+                    )
+                } else if t == tick_count - 1 {
+                    (
+                        RECT { left: (plot_r - tw).max(plot_l), top: time_y, right: plot_r, bottom: time_y + sc(16) },
+                        DT_RIGHT,
+                    )
+                } else {
+                    let tx = ts_to_plot_x(*ts, axis.start_ts, axis.end_ts, plot_l, plot_w);
+                    let l = (tx - tw / 2).max(plot_l);
+                    let r = (l + tw).min(plot_r);
+                    if l < prev_right_edge + min_gap || r > last_left_bound {
+                        continue;
+                    }
+                    prev_right_edge = r;
+                    (
+                        RECT { left: l, top: time_y, right: r, bottom: time_y + sc(16) },
+                        DT_CENTER,
+                    )
+                };
+                draw_text_rect(dc, lbl, &trc, text_muted, self.fonts.small, align | DT_VCENTER | DT_SINGLELINE);
+            }
+        } else if let Some((_, lbl)) = axis.ticks.first() {
+            let trc = RECT { left: plot_l, top: time_y, right: (plot_l + sc(48)).min(plot_r), bottom: time_y + sc(16) };
+            draw_text_rect(dc, lbl, &trc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        // 右下角時區標示（粗體，對齊右側價格／成交量欄，與時間刻度保留安全間距不重疊）
+        let tz_lbl = self.chart_timezone_label(ctx.chart);
+        let tz_rc = RECT {
+            left: plot_r + sc(6),
+            top: time_y,
+            right: plot_r + axis_w,
+            bottom: time_y + sc(16),
+        };
+        draw_text_fit(
+            dc,
+            tz_lbl,
+            &tz_rc,
+            text_muted,
+            &[self.fonts.small_bold, self.fonts.badge],
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+
+    /// 美股開啟盤前盤後時，以細淡垂直虛線與小標區隔正規開盤（09:30）與正規收盤（16:00）
+    fn draw_regular_session_markers(&self, dc: HDC, ctx: &ChartPaintCtx) {
+        let PlotGeom {
+            plot_l,
+            plot_r,
+            plot_t,
+            vol_b,
+            ..
+        } = ctx.geom;
+        let ChartPalette { text_dim, .. } = ctx.pal;
+        let sc = |px: i32| self.sc(px);
+        let lang = self.lang();
+        let plot_w = ctx.plot_w;
+        let axis = ctx.axis;
+        let dark = ctx.dark;
+
+        let Some((reg_s, reg_e)) = axis.us_regular_bounds else {
+            return;
+        };
+        let sep_col = if dark { rgb(62, 74, 96) } else { rgb(203, 213, 225) };
+        let rx_open = ts_to_plot_x(reg_s, axis.start_ts, axis.end_ts, plot_l, plot_w);
+        let rx_close = ts_to_plot_x(reg_e, axis.start_ts, axis.end_ts, plot_l, plot_w);
+        unsafe {
+            let spen = CreatePen(PS_DOT, 1, sep_col);
+            let old_pen = SelectObject(dc, spen as _);
+            for sx in [rx_open, rx_close] {
+                if sx > plot_l + sc(4) && sx < plot_r - sc(4) {
+                    MoveToEx(dc, sx, plot_t, ptr::null_mut());
+                    LineTo(dc, sx, vol_b);
+                }
+            }
+            SelectObject(dc, old_pen);
+            DeleteObject(spen as _);
+        }
+
+        let open_lbl = lang.chart_regular_open();
+        let close_lbl = lang.chart_regular_close();
+        let open_w = measure_text_width_gdi(dc, open_lbl, self.fonts.badge);
+        let close_w = measure_text_width_gdi(dc, close_lbl, self.fonts.badge);
+        let lbl_pad = sc(4);
+        let lbl_top = plot_t + sc(2);
+        let lbl_bot = lbl_top + sc(14);
+        // 優先靠虛線右側顯示；若與下條虛線或右邊界衝突則略過或改置左側
+        if rx_open + lbl_pad + open_w <= (rx_close - lbl_pad).min(plot_r) {
+            let rc = RECT {
+                left: rx_open + lbl_pad,
+                top: lbl_top,
+                right: (rx_open + lbl_pad + open_w + sc(2)).min(plot_r),
+                bottom: lbl_bot,
+            };
+            draw_text_rect(dc, open_lbl, &rc, text_dim, self.fonts.badge, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        if rx_close + lbl_pad + close_w <= plot_r {
+            let rc = RECT {
+                left: rx_close + lbl_pad,
+                top: lbl_top,
+                right: (rx_close + lbl_pad + close_w + sc(2)).min(plot_r),
+                bottom: lbl_bot,
+            };
+            draw_text_rect(dc, close_lbl, &rc, text_dim, self.fonts.badge, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        } else if rx_close - lbl_pad - close_w >= rx_open + lbl_pad + open_w + sc(6) {
+            let rc = RECT {
+                left: rx_close - lbl_pad - close_w - sc(2),
+                top: lbl_top,
+                right: rx_close - lbl_pad,
+                bottom: lbl_bot,
+            };
+            draw_text_rect(dc, close_lbl, &rc, text_dim, self.fonts.badge, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    /// 繪製走勢折線與昨收上下分界填色（含昨收虛線標籤與盤中最新端點圓點）
+    fn draw_price_polyline_and_fill(
+        &self,
+        dc: HDC,
+        ctx: &ChartPaintCtx,
+        prev_close: f64,
+        valid_pts: &[(usize, POINT, &crate::quote::IntradayPoint)],
+        prev_y: i32,
+    ) {
+        let PlotGeom {
+            plot_l,
+            plot_r,
+            plot_t,
+            line_b,
+            ..
+        } = ctx.geom;
+        let ChartPalette {
+            amber_col,
+            up_col,
+            down_col,
+            up_fill,
+            down_fill,
+            ..
+        } = ctx.pal;
+        let sc = |px: i32| self.sc(px);
+        let lang = self.lang();
+        let dec = self.price_decimals();
+        let dark = ctx.dark;
+        let has_prev_close = ctx.has_prev_close;
+
+        let n = valid_pts.len();
         let mut poly_pts: Vec<POINT> = Vec::with_capacity(n + 2);
-        poly_pts.extend_from_slice(&pts);
-        if let (Some(last), Some(first)) = (pts.last(), pts.first()) {
+        poly_pts.extend(valid_pts.iter().map(|(_, pt, _)| *pt));
+        if let (Some(&first), Some(&last)) = (poly_pts.first(), poly_pts.last()) {
             poly_pts.push(POINT { x: last.x, y: prev_y });
             poly_pts.push(POINT { x: first.x, y: prev_y });
         }
+        let pts = &poly_pts[..n];
 
         let stroke_w = sc(2).max(2);
         unsafe {
@@ -1405,9 +1568,9 @@ impl DetailState {
             if (self.is_market_open_for_timer() || n == 1)
                 && let Some((_, lp, lpt)) = valid_pts.last()
             {
-                let is_up = is_price_up(lpt.price);
+                let is_up = ctx.is_price_up(lpt.price);
                 let dot_col = if is_up { up_col } else { down_col };
-                let halo_col = blend_rgb(dot_col, pal.card_bg, 0.28);
+                let halo_col = blend_rgb(dot_col, ctx.pal.card_bg, 0.28);
                 let r_halo = sc(6);
                 let r_dot = sc(3);
                 let hbr = CreateSolidBrush(halo_col);
@@ -1427,14 +1590,36 @@ impl DetailState {
                 DeleteObject(dbr as _);
                 DeleteObject(dpen as _);
             }
+        }
+    }
 
-            // 成交量柱狀圖（依完整開市分鐘數計算固定柱寬，開盤初期不會過寬重疊）
-            let vol_h = (vol_b - vol_t).max(4);
-            let expected_bars = ((axis.end_ts - axis.start_ts) / 60).max(1) as f32;
-            let bar_w = ((plot_w as f32 / expected_bars) * 0.72).round().max(1.0) as i32;
+    /// 繪製成交量柱狀圖（依完整開市分鐘數計算固定柱寬，開盤初期不會過寬重疊）
+    fn draw_volume_bars(
+        &self,
+        dc: HDC,
+        ctx: &ChartPaintCtx,
+        valid_pts: &[(usize, POINT, &crate::quote::IntradayPoint)],
+    ) {
+        let PlotGeom {
+            plot_l,
+            plot_r,
+            vol_t,
+            vol_b,
+            ..
+        } = ctx.geom;
+        let ChartPalette { up_col, down_col, .. } = ctx.pal;
+        let plot_w = ctx.plot_w;
+        let axis = ctx.axis;
+        let max_vol = ctx.max_vol;
+
+        // 成交量柱狀圖（依完整開市分鐘數計算固定柱寬，開盤初期不會過寬重疊）
+        let vol_h = (vol_b - vol_t).max(4);
+        let expected_bars = ((axis.end_ts - axis.start_ts) / 60).max(1) as f32;
+        let bar_w = ((plot_w as f32 / expected_bars) * 0.72).round().max(1.0) as i32;
+        unsafe {
             let up_br = CreateSolidBrush(up_col);
             let down_br = CreateSolidBrush(down_col);
-            for (_, pt, p) in &valid_pts {
+            for (_, pt, p) in valid_pts {
                 if p.volume == 0 {
                     continue;
                 }
@@ -1448,131 +1633,91 @@ impl DetailState {
                     right,
                     bottom: vol_b,
                 };
-                FillRect(dc, &rc, if is_price_up(p.price) { up_br } else { down_br });
+                FillRect(dc, &rc, if ctx.is_price_up(p.price) { up_br } else { down_br });
             }
             DeleteObject(up_br as _);
             DeleteObject(down_br as _);
         }
+    }
 
-        // 底部完整開市時間軸刻度（依語意時間點定位，附窄視窗防重疊保護）
-        let time_y = vol_b + sc(3);
-        let tick_count = axis.ticks.len();
-        if tick_count >= 2 {
-            let min_gap = sc(6);
-            let last_lbl = &axis.ticks[tick_count - 1].1;
-            let last_w = measure_text_width_gdi(dc, last_lbl, self.fonts.small).max(sc(34));
-            let last_left_bound = (plot_r - last_w - min_gap).max(plot_l);
-            let mut prev_right_edge = plot_l - min_gap;
-
-            for (t, (ts, lbl)) in axis.ticks.iter().enumerate() {
-                let lbl_w = measure_text_width_gdi(dc, lbl, self.fonts.small).max(sc(34));
-                let tw = lbl_w + sc(4);
-                let (trc, align) = if t == 0 {
-                    let r = (plot_l + tw).min(plot_r);
-                    prev_right_edge = r;
-                    (
-                        RECT { left: plot_l, top: time_y, right: r, bottom: time_y + sc(16) },
-                        DT_LEFT,
-                    )
-                } else if t == tick_count - 1 {
-                    (
-                        RECT { left: (plot_r - tw).max(plot_l), top: time_y, right: plot_r, bottom: time_y + sc(16) },
-                        DT_RIGHT,
-                    )
-                } else {
-                    let tx = ts_to_plot_x(*ts, axis.start_ts, axis.end_ts, plot_l, plot_w);
-                    let l = (tx - tw / 2).max(plot_l);
-                    let r = (l + tw).min(plot_r);
-                    if l < prev_right_edge + min_gap || r > last_left_bound {
-                        continue;
-                    }
-                    prev_right_edge = r;
-                    (
-                        RECT { left: l, top: time_y, right: r, bottom: time_y + sc(16) },
-                        DT_CENTER,
-                    )
-                };
-                draw_text_rect(dc, lbl, &trc, text_muted, self.fonts.small, align | DT_VCENTER | DT_SINGLELINE);
-            }
-        } else if let Some((_, lbl)) = axis.ticks.first() {
-            let trc = RECT { left: plot_l, top: time_y, right: (plot_l + sc(48)).min(plot_r), bottom: time_y + sc(16) };
-            draw_text_rect(dc, lbl, &trc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        }
-
-        // 右下角時區標示（粗體，對齊右側價格／成交量欄，與時間刻度保留安全間距不重疊）
-        let tz_lbl = self.chart_timezone_label(chart);
-        let tz_rc = RECT {
-            left: plot_r + sc(6),
-            top: time_y,
-            right: plot_r + axis_w,
-            bottom: time_y + sc(16),
-        };
-        draw_text_fit(
-            dc,
-            tz_lbl,
-            &tz_rc,
-            text_muted,
-            &[self.fonts.small_bold, self.fonts.badge],
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
+    /// 繪製十字準線、圓點標記與右側價格膠囊
+    fn draw_crosshair_readout(
+        &self,
+        dc: HDC,
+        ctx: &ChartPaintCtx,
+        valid_pts: &[(usize, POINT, &crate::quote::IntradayPoint)],
+    ) {
+        let PlotGeom {
+            plot_l,
+            plot_r,
+            plot_t,
+            vol_b,
+            axis_w,
+            ..
+        } = ctx.geom;
+        let ChartPalette { up_col, down_col, .. } = ctx.pal;
+        let sc = |px: i32| self.sc(px);
+        let dec = self.price_decimals();
+        let dark = ctx.dark;
 
         // 十字準線繪製
         if let Some(hidx) = self.hover_point_idx
-            && let Some((_, hp, pt)) = valid_pts.iter().find(|(orig_idx, _, _)| *orig_idx == hidx) {
-                let is_up = is_price_up(pt.price);
-                let dot_col = if is_up { up_col } else { down_col };
-                let cross_col = if dark { rgb(148, 163, 184) } else { rgb(100, 116, 139) };
-                unsafe {
-                    let cpen = CreatePen(PS_DOT, 1, cross_col);
-                    let opn = SelectObject(dc, cpen as _);
-                    MoveToEx(dc, hp.x, plot_t, ptr::null_mut());
-                    LineTo(dc, hp.x, vol_b);
-                    MoveToEx(dc, plot_l, hp.y, ptr::null_mut());
-                    LineTo(dc, plot_r, hp.y);
-                    SelectObject(dc, opn);
-                    DeleteObject(cpen as _);
+            && let Some((_, hp, pt)) = valid_pts.iter().find(|(orig_idx, _, _)| *orig_idx == hidx)
+        {
+            let is_up = ctx.is_price_up(pt.price);
+            let dot_col = if is_up { up_col } else { down_col };
+            let cross_col = if dark { rgb(148, 163, 184) } else { rgb(100, 116, 139) };
+            unsafe {
+                let cpen = CreatePen(PS_DOT, 1, cross_col);
+                let opn = SelectObject(dc, cpen as _);
+                MoveToEx(dc, hp.x, plot_t, ptr::null_mut());
+                LineTo(dc, hp.x, vol_b);
+                MoveToEx(dc, plot_l, hp.y, ptr::null_mut());
+                LineTo(dc, plot_r, hp.y);
+                SelectObject(dc, opn);
+                DeleteObject(cpen as _);
 
-                    // 圓點標記
-                    let r_outer = sc(5);
-                    let r_inner = sc(3);
-                    let wbr = CreateSolidBrush(rgb(255, 255, 255));
-                    let dbr = CreateSolidBrush(dot_col);
-                    let np = CreatePen(PS_SOLID, 1, dot_col);
-                    let obr = SelectObject(dc, wbr as _);
-                    let opn2 = SelectObject(dc, np as _);
-                    Ellipse(dc, hp.x - r_outer, hp.y - r_outer, hp.x + r_outer, hp.y + r_outer);
-                    SelectObject(dc, dbr as _);
-                    Ellipse(dc, hp.x - r_inner, hp.y - r_inner, hp.x + r_inner, hp.y + r_inner);
-                    SelectObject(dc, obr);
-                    SelectObject(dc, opn2);
-                    DeleteObject(wbr as _);
-                    DeleteObject(dbr as _);
-                    DeleteObject(np as _);
-                }
-
-                // 右側價格膠囊
-                let pill_bg = if is_up == self.is_red_up() {
-                    if dark { rgb(127, 29, 29) } else { rgb(220, 38, 38) }
-                } else {
-                    if dark { rgb(20, 83, 45) } else { rgb(22, 163, 74) }
-                };
-                let prc = RECT {
-                    left: plot_r + sc(4),
-                    top: hp.y - sc(10),
-                    right: plot_r + axis_w + sc(4),
-                    bottom: hp.y + sc(10),
-                };
-                draw_pill(
-                    dc,
-                    &prc,
-                    sc(4),
-                    pill_bg,
-                    dot_col,
-                    &format_number(pt.price, dec),
-                    rgb(255, 255, 255),
-                    self.fonts.small_bold,
-                );
+                // 圓點標記
+                let r_outer = sc(5);
+                let r_inner = sc(3);
+                let wbr = CreateSolidBrush(rgb(255, 255, 255));
+                let dbr = CreateSolidBrush(dot_col);
+                let np = CreatePen(PS_SOLID, 1, dot_col);
+                let obr = SelectObject(dc, wbr as _);
+                let opn2 = SelectObject(dc, np as _);
+                Ellipse(dc, hp.x - r_outer, hp.y - r_outer, hp.x + r_outer, hp.y + r_outer);
+                SelectObject(dc, dbr as _);
+                Ellipse(dc, hp.x - r_inner, hp.y - r_inner, hp.x + r_inner, hp.y + r_inner);
+                SelectObject(dc, obr);
+                SelectObject(dc, opn2);
+                DeleteObject(wbr as _);
+                DeleteObject(dbr as _);
+                DeleteObject(np as _);
             }
+
+            // 右側價格膠囊
+            let pill_bg = if is_up == self.is_red_up() {
+                if dark { rgb(127, 29, 29) } else { rgb(220, 38, 38) }
+            } else {
+                if dark { rgb(20, 83, 45) } else { rgb(22, 163, 74) }
+            };
+            let prc = RECT {
+                left: plot_r + sc(4),
+                top: hp.y - sc(10),
+                right: plot_r + axis_w + sc(4),
+                bottom: hp.y + sc(10),
+            };
+            draw_pill(
+                dc,
+                &prc,
+                sc(4),
+                pill_bg,
+                dot_col,
+                &format_number(pt.price, dec),
+                rgb(255, 255, 255),
+                self.fonts.small_bold,
+            );
+        }
     }
 
     fn paint_market_card(
@@ -2243,6 +2388,17 @@ unsafe extern "system" fn detail_wndproc(
     if ptr_val == 0 {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+
+    // WM_NCDESTROY 是視窗銷毀前最後一條訊息：取回並釋放 GWLP_USERDATA 中持有的 Rc。
+    // 必須在遞增引用計數前處理，否則會多留下一份永遠不會被釋放的引用。
+    if msg == WM_NCDESTROY {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Rc::from_raw(ptr_val as *const RefCell<DetailState>));
+        }
+        return 0;
+    }
+
     let raw = ptr_val as *const RefCell<DetailState>;
     // 遞增 Rc 引用計數，確保整個訊息派送期間 DetailState 不被提早釋放
     let state_rc: Rc<RefCell<DetailState>> = unsafe {
@@ -2552,7 +2708,6 @@ unsafe extern "system" fn detail_wndproc(
                 st.alive.store(false, Ordering::Release);
                 unsafe {
                     KillTimer(hwnd, TIMER_REFRESH_ID);
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 }
                 {
                     let mut guard = open_windows_registry()
@@ -2562,9 +2717,6 @@ unsafe extern "system" fn detail_wndproc(
                 }
                 st.backbuf.destroy();
                 st.fonts.destroy();
-            }
-            unsafe {
-                drop(Rc::from_raw(raw));
             }
             0
         }

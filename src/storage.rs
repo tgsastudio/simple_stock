@@ -203,6 +203,54 @@ fn is_transient_win_io_error(err: &std::io::Error) -> bool {
         || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
+/// 以 `MoveFileExW` + `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` 進行原子性取代，
+/// 確保目標檔舊內容被完整覆蓋且異動已寫入磁碟（`fs::rename` 不保證 flush）。
+#[cfg(target_os = "windows")]
+fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let from_w: Vec<u16> = from
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to_w: Vec<u16> = to
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let ok = unsafe {
+        MoveFileExW(
+            from_w.as_ptr(),
+            to_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
 pub fn write_encrypted(path: &Path, plaintext: &[u8]) -> Result<(), SaveError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| SaveError::CreateDirFailed(e.to_string()))?;
@@ -221,7 +269,7 @@ pub fn write_encrypted(path: &Path, plaintext: &[u8]) -> Result<(), SaveError> {
     }
 
     for attempt in 0..=3 {
-        match fs::rename(&tmp_path, path) {
+        match replace_file_atomic(&tmp_path, path) {
             Ok(()) => return Ok(()),
             Err(e) if attempt < 3 && is_transient_win_io_error(&e) => {
                 thread::sleep(Duration::from_millis(30));
