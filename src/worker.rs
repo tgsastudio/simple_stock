@@ -333,11 +333,11 @@ pub struct WorkerCommandSender {
 }
 
 impl WorkerCommandSender {
-    pub fn send(&self, cmd: WorkerCommand) -> Result<(), mpsc::SendError<WorkerCommand>> {
+    pub fn send(&self, cmd: WorkerCommand) -> Result<(), Box<mpsc::SendError<WorkerCommand>>> {
         if matches!(cmd, WorkerCommand::Shutdown) {
             self.shutdown.store(true, Ordering::Release);
         }
-        self.inner.send(cmd)
+        self.inner.send(cmd).map_err(Box::new)
     }
 }
 
@@ -804,9 +804,11 @@ mod tests {
 
     #[test]
     fn manual_mode_schedule_change_resets_active_initial_done_and_config_gen() {
-        let mut cfg = AppConfig::default();
-        cfg.refresh_mode = crate::config::RefreshMode::Manual;
-        cfg.market_filter = MarketFilter::UsOnly;
+        let cfg = AppConfig {
+            refresh_mode: crate::config::RefreshMode::Manual,
+            market_filter: MarketFilter::UsOnly,
+            ..Default::default()
+        };
         let mut st = WorkerState::new(cfg.clone());
         st.us_initial_done = true;
         st.tw_initial_done = true;

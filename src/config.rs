@@ -171,6 +171,8 @@ impl ColorScheme {
     }
 }
 
+// 保留 *Only 命名以維持既有設定檔 serde 相容性
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MarketFilter {
     #[serde(alias = "All")]
@@ -631,14 +633,16 @@ mod tests {
         assert!(!FxPair::new("USD", "USD").is_valid());
         assert!(FxPair::new(" usd ", "twd").is_valid());
 
-        let mut cfg = AppConfig::default();
-        cfg.fx_watchlist = vec![
-            FxPair { base: " usd ".into(), quote: "twd".into() },
-            FxPair { base: "USD".into(), quote: "TWD".into() }, // 重複
-            FxPair { base: "US1D".into(), quote: "TWD".into() }, // 無效
-            FxPair { base: "JPY".into(), quote: "JPY".into() }, // 同幣別
-            FxPair { base: "jpy".into(), quote: "twd".into() },
-        ];
+        let mut cfg = AppConfig {
+            fx_watchlist: vec![
+                FxPair { base: " usd ".into(), quote: "twd".into() },
+                FxPair { base: "USD".into(), quote: "TWD".into() }, // 重複
+                FxPair { base: "US1D".into(), quote: "TWD".into() }, // 無效
+                FxPair { base: "JPY".into(), quote: "JPY".into() }, // 同幣別
+                FxPair { base: "jpy".into(), quote: "twd".into() },
+            ],
+            ..Default::default()
+        };
         cfg.sanitize_fx_watchlist();
         assert_eq!(cfg.fx_watchlist.len(), 2);
         assert_eq!(cfg.fx_watchlist[0].key(), "USD/TWD");
@@ -755,20 +759,22 @@ mod tests {
 
     #[test]
     fn sanitize_clamps_values_and_trims_watchlist() {
-        let mut cfg = AppConfig::default();
-        cfg.opacity = f32::NAN;
-        cfg.loss_alert_pct = f64::INFINITY;
-        cfg.watchlist = vec![StockItem {
-            symbol: "  2330 ".into(),
-            name: " 台積電  ".into(),
-            market: Market::Tw,
-            shares: 0.0,
-            avg_cost: 0.0,
-        }];
-        cfg.fx_watchlist = vec![
-            FxPair { base: " usd ".into(), quote: "twd".into() },
-            FxPair { base: "BAD1".into(), quote: "TWD".into() },
-        ];
+        let mut cfg = AppConfig {
+            opacity: f32::NAN,
+            loss_alert_pct: f64::INFINITY,
+            watchlist: vec![StockItem {
+                symbol: "  2330 ".into(),
+                name: " 台積電  ".into(),
+                market: Market::Tw,
+                shares: 0.0,
+                avg_cost: 0.0,
+            }],
+            fx_watchlist: vec![
+                FxPair { base: " usd ".into(), quote: "twd".into() },
+                FxPair { base: "BAD1".into(), quote: "TWD".into() },
+            ],
+            ..Default::default()
+        };
         cfg.sanitize();
         assert!((cfg.opacity - 0.92).abs() < f32::EPSILON);
         assert_eq!(cfg.loss_alert_pct, 0.0);
@@ -867,8 +873,10 @@ mod tests {
         assert!(dir.join("config.dat.bak").exists());
 
         // 3. Guard when skip_save_on_unbacked is set: try_save_to_path must not wipe existing file
-        let mut protected = AppConfig::default();
-        protected.skip_save_on_unbacked = true;
+        let protected = AppConfig {
+            skip_save_on_unbacked: true,
+            ..Default::default()
+        };
         assert!(protected.try_save_to_path(&dat_path).is_err());
         assert_eq!(fs::read(&dat_path).unwrap(), b"not-valid-dpapi");
 

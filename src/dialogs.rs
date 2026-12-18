@@ -294,7 +294,7 @@ fn draw_themed_button_colors(
                 let focus_rad = (rad - sc(dpi, 1)).max(2);
                 let fpen = CreatePen(PS_DOT, 1, focus_col);
                 let old_fp = SelectObject(hdc, fpen as _);
-                let old_fb = SelectObject(hdc, GetStockObject(NULL_BRUSH as i32) as _);
+                let old_fb = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
                 SetBkMode(hdc, TRANSPARENT as i32);
                 RoundRect(
                     hdc,
@@ -489,6 +489,7 @@ fn set_checked(hwnd: HWND, id: i32, checked: bool) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_ctrl(
     parent: HWND,
     dpi: u32,
@@ -704,6 +705,12 @@ const ID_EP_SAVE: i32 = 104;
 const ID_EP_CLEAR: i32 = 105;
 const ID_EP_CANCEL: i32 = 106;
 
+type SaveResult = Result<(), (Lang, String)>;
+type SavePositionFn<'a> = RefCell<Box<dyn FnMut(f64, f64) -> SaveResult + 'a>>;
+type SaveItemFn<'a, T> = RefCell<Box<dyn FnMut(&T) -> SaveResult + 'a>>;
+type SearchRx = RefCell<Option<Receiver<Result<Vec<SearchResult>, QuoteError>>>>;
+type VerifyRx = RefCell<Option<Receiver<(StockItem, Result<String, QuoteError>)>>>;
+
 struct EditPosState<'a> {
     item: StockItem,
     current_price: Option<f64>,
@@ -717,7 +724,7 @@ struct EditPosState<'a> {
     /// 初始持股數量與成本字串（用於判斷是否有未儲存的變更）
     shares_init: String,
     cost_init: String,
-    save_fn: RefCell<Box<dyn FnMut(f64, f64) -> Result<(), (Lang, String)> + 'a>>,
+    save_fn: SavePositionFn<'a>,
 }
 
 impl EditPosState<'_> {
@@ -1157,12 +1164,12 @@ struct AddStockState<'a> {
     existing_keys: Vec<String>,
     added: RefCell<Vec<StockItem>>,
     results: RefCell<Vec<SearchResult>>,
-    search_rx: RefCell<Option<Receiver<Result<Vec<SearchResult>, QuoteError>>>>,
-    verify_rx: RefCell<Option<Receiver<(StockItem, Result<String, QuoteError>)>>>,
+    search_rx: SearchRx,
+    verify_rx: VerifyRx,
     status_is_error: Cell<bool>,
     done: AtomicBool,
     alive: Arc<AtomicBool>,
-    save_fn: RefCell<Box<dyn FnMut(&StockItem) -> Result<(), (Lang, String)> + 'a>>,
+    save_fn: SaveItemFn<'a, StockItem>,
 }
 
 fn add_stock_has_unsaved_position(hwnd: HWND) -> bool {
@@ -1896,7 +1903,7 @@ struct SettingsState<'a> {
     alive: Arc<AtomicBool>,
     update_rx: RefCell<Option<Receiver<Result<UpdateCheckResult, UpdateError>>>>,
     download_url: RefCell<Option<String>>,
-    save_fn: RefCell<Box<dyn FnMut(&AppConfig) -> Result<(), (Lang, String)> + 'a>>,
+    save_fn: SaveItemFn<'a, AppConfig>,
 }
 
 fn switch_settings_tab(dlg: HWND, st: &SettingsState<'_>, tab: usize) {
@@ -2084,7 +2091,7 @@ fn draw_settings_tab(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, tab_idx: usiz
                 };
                 let fpen = CreatePen(PS_DOT, 1, focus_col);
                 let old_fp = SelectObject(hdc, fpen as _);
-                let old_fb = SelectObject(hdc, GetStockObject(NULL_BRUSH as i32) as _);
+                let old_fb = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
                 SetBkMode(hdc, TRANSPARENT as i32);
                 RoundRect(
                     hdc,
@@ -2490,9 +2497,8 @@ unsafe extern "system" fn settings_wndproc(
                 if let Some(url) = url_opt {
                     open_url_in_browser(&url);
                 }
-            } else if id == ID_SET_WEBSITE {
-                open_url_in_browser(GITHUB_WIKI_URL);
-            } else if id == ID_SET_REPORT_ISSUE {
+            } else if id == ID_SET_WEBSITE || id == ID_SET_REPORT_ISSUE {
+                // 兩者皆刻意導向 GitHub Wiki
                 open_url_in_browser(GITHUB_WIKI_URL);
             } else if id == ID_SET_SAVE || id == IDOK {
                 let modes = RefreshMode::all();
@@ -3604,7 +3610,7 @@ struct AddFxState<'a> {
     existing_keys: Vec<String>,
     result: RefCell<Option<FxPair>>,
     done: AtomicBool,
-    save_fn: RefCell<Box<dyn FnMut(&FxPair) -> Result<(), (Lang, String)> + 'a>>,
+    save_fn: SaveItemFn<'a, FxPair>,
 }
 
 fn combo_sel_index(hwnd: HWND, id: i32) -> usize {

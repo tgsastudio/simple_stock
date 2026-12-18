@@ -2505,7 +2505,7 @@ unsafe fn draw_focus_ring(hdc: HDC, r: &RECT, color: u32, radius: i32, width: i3
     unsafe {
         let pen = CreatePen(PS_SOLID, width, color);
         let old_p = SelectObject(hdc, pen as _);
-        let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH as i32) as _);
+        let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
         RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
         SelectObject(hdc, old_b);
         SelectObject(hdc, old_p);

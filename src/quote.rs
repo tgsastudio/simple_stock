@@ -1009,8 +1009,8 @@ fn parse_cnyes_intraday_from_body(
     let n = timestamps.len().min(closes.len());
     let mut points = Vec::with_capacity(n);
     let mut earliest_open: Option<(i64, f64)> = None;
-    for i in 0..n {
-        let ts = match timestamps[i].as_i64() {
+    for (i, ts_val) in timestamps.iter().enumerate().take(n) {
+        let ts = match ts_val.as_i64() {
             Some(t) if t > 0 => t,
             _ => continue,
         };

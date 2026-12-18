@@ -392,8 +392,8 @@ pub fn load_app_icon() -> isize {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON};
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
-    // 1 = 第一個 ICON 資源；0x0000_8040 = LR_DEFAULTSIZE | LR_SHARED
-    unsafe { LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 0, 0, 0x0000_8040) as isize }
+    // 1 = 第一個 ICON 資源；0x0000_8040 = LR_DEFAULTSIZE | LR_SHARED（注意不可用 ptr::dangling::<u16>()，其值為對齊數 2）
+    unsafe { LoadImageW(hinst, std::ptr::without_provenance(1), IMAGE_ICON, 0, 0, 0x0000_8040) as isize }
 }
 
 /// 將數值格式化為帶千分位逗號的字串

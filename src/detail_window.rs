@@ -383,7 +383,7 @@ impl ChartPaintCtx<'_> {
 
     /// 相對昨收（或開盤參考價）判斷是否屬於上漲（紅／綠依使用者設定於呼叫端處理）
     fn is_price_up(&self, p: f64) -> bool {
-        self.ref_close.map_or(true, |r| p >= r)
+        self.ref_close.is_none_or(|r| p >= r)
     }
 }
 
@@ -1753,31 +1753,31 @@ impl DetailState {
             lang.detail_market_card_closed()
         };
         draw_text_rect(dc, card_title, &title_rc, text_primary, self.fonts.card_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        if !is_open {
-            if let Some(tag_text) = self.closed_trading_day_tag() {
-                let title_w = measure_text_width_gdi(dc, card_title, self.fonts.card_title);
-                let tag_x = title_rc.left + title_w + sc(8);
-                if tag_x < title_rc.right {
-                    let tag_rc = RECT {
-                        left: tag_x,
-                        top: title_rc.top,
-                        right: title_rc.right,
-                        bottom: title_rc.bottom,
-                    };
-                    let note_col = if self.config.dark_mode {
-                        rgb(251, 191, 36)
-                    } else {
-                        rgb(180, 110, 10)
-                    };
-                    draw_text_fit(
-                        dc,
-                        &tag_text,
-                        &tag_rc,
-                        note_col,
-                        &[self.fonts.small, self.fonts.badge],
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    );
-                }
+        if !is_open
+            && let Some(tag_text) = self.closed_trading_day_tag()
+        {
+            let title_w = measure_text_width_gdi(dc, card_title, self.fonts.card_title);
+            let tag_x = title_rc.left + title_w + sc(8);
+            if tag_x < title_rc.right {
+                let tag_rc = RECT {
+                    left: tag_x,
+                    top: title_rc.top,
+                    right: title_rc.right,
+                    bottom: title_rc.bottom,
+                };
+                let note_col = if self.config.dark_mode {
+                    rgb(251, 191, 36)
+                } else {
+                    rgb(180, 110, 10)
+                };
+                draw_text_fit(
+                    dc,
+                    &tag_text,
+                    &tag_rc,
+                    note_col,
+                    &[self.fonts.small, self.fonts.badge],
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
             }
         }
 
