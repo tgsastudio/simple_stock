@@ -1,0 +1,682 @@
+//! DPI 感知 + 深淺色主題原生 Win32 對話框模組
+//! 包含三個與主視窗視覺一致的輕量原生對話框（零 OpenGL 開銷）：
+//! 1. 編輯持股對話框（持有數量 / 持有成本 / 即時總成本與收益預覽）
+//! 2. 新增自選股對話框（代碼輸入 / 市場切換 / 線上非同步搜尋 / 持股成本選填）
+//! 3. 設定對話框（刷新頻率 / 省電開關 / 語系 / 配色 / 透明度 / 深淺色 / 置頂 / GitHub 檢查更新）
+
+use crate::config::{
+    AppConfig, ColorScheme, FxPair, LanguageSetting, Market, RefreshMode, StockItem,
+};
+use crate::gdi_util::scale_px;
+use crate::i18n::{Lang, QuoteError, QuoteErrorKind, UpdateError, resolve_lang};
+use crate::quote::{
+    FxQuoteData, SearchResult, format_fx_rate, fx_decimals, guess_market, search_symbols,
+    verify_stock_symbol,
+};
+use crate::updater::{
+    GITHUB_WIKI_URL, UpdateCheckResult, check_for_updates, is_microsoft_store_package,
+    open_store_update_page,
+};
+use crate::win32_util::{
+    apply_dark_title_bar, copy_to_clipboard, font_bold, font_regular, font_semibold, format_number,
+    format_shares, is_autostart_supported, is_windows_autostart_enabled, measure_text_width_gdi,
+    monitor_work_area, open_url_in_browser, rgb, set_windows_autostart, to_wide,
+    virtual_screen_bounds,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateCompatibleDC, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FillRect, GetDC, GetStockObject, HBRUSH, HDC, HFONT, InvalidateRect,
+    NULL_BRUSH, OPAQUE, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, IsWindowEnabled, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CBS_DROPDOWNLIST, CallWindowProcW, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
+    GetDlgCtrlID, GetDlgItem, GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, IsWindow,
+    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY, LoadCursorW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RemovePropW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
+    WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+
+const WM_APP_DLG_ASYNC: u32 = WM_APP + 10;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const DM_GETDEFID: u32 = 0x0400;
+const DC_HASDEFID: usize = 0x534B;
+const IDCANCEL: i32 = 2;
+const IDOK: i32 = 1;
+const IDNO: i32 = 7;
+const IDYES: i32 = 6;
+const BST_UNCHECKED: usize = 0;
+const BST_CHECKED: usize = 1;
+const EN_CHANGE: u16 = 0x0300;
+const LBN_DBLCLK: u16 = 2;
+const LBN_SELCHANGE: u16 = 1;
+const SS_PATHELLIPSIS: u32 = 0x0000_8000;
+const SS_ENDELLIPSIS: u32 = 0x0000_4000;
+const SS_NOPREFIX: u32 = 0x0000_0080;
+const BS_MULTILINE: u32 = 0x0000_2000;
+const ES_MULTILINE_STYLE: u32 = 0x0004;
+const ES_AUTOVSCROLL: u32 = 0x0040;
+const ES_READONLY_STYLE: u32 = 0x0800;
+const WS_HSCROLL: u32 = 0x0010_0000;
+const LB_SETHORIZONTALEXTENT: u32 = 0x0194;
+const EM_SETMARGINS_MSG: u32 = 0x00D3;
+const EC_LEFTMARGIN_FLAG: usize = 0x0001;
+const EC_RIGHTMARGIN_FLAG: usize = 0x0002;
+
+/// 套用 Windows 10/11 原生深色控制項主題（按鈕、下拉選單與捲軸）
+fn apply_ctrl_theme(ctrl: HWND, dark: bool, class: &str) {
+    #[link(name = "uxtheme")]
+    unsafe extern "system" {
+        fn SetWindowTheme(
+            hwnd: HWND,
+            psz_sub_app_name: *const u16,
+            psz_sub_id_list: *const u16,
+        ) -> i32;
+    }
+    if ctrl.is_null() {
+        return;
+    }
+    let theme_name = if dark {
+        if class.eq_ignore_ascii_case("COMBOBOX") {
+            "DarkMode_CFD"
+        } else {
+            "DarkMode_Explorer"
+        }
+    } else {
+        "Explorer"
+    };
+    let w = to_wide(theme_name);
+    unsafe {
+        SetWindowTheme(ctrl, w.as_ptr(), ptr::null());
+    }
+}
+
+fn dlg_bg_color(dark: bool) -> u32 {
+    if dark {
+        rgb(24, 29, 39)
+    } else {
+        rgb(246, 248, 252)
+    }
+}
+
+/// 對話框深淺色主題畫刷快取
+struct DlgTheme {
+    bg_col: u32,
+    edit_bg: u32,
+    text_col: u32,
+    bg_brush: HBRUSH,
+    edit_brush: HBRUSH,
+}
+
+impl DlgTheme {
+    fn new(dark: bool) -> Self {
+        let bg_col = dlg_bg_color(dark);
+        let (edit_bg, text_col) = if dark {
+            (rgb(35, 42, 56), rgb(232, 238, 246))
+        } else {
+            (rgb(255, 255, 255), rgb(24, 28, 36))
+        };
+        unsafe {
+            Self {
+                bg_col,
+                edit_bg,
+                text_col,
+                bg_brush: CreateSolidBrush(bg_col),
+                edit_brush: CreateSolidBrush(edit_bg),
+            }
+        }
+    }
+
+    fn handle_color_msg(&self, hwnd: HWND, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
+        unsafe {
+            match msg {
+                WM_ERASEBKGND => {
+                    let hdc = wparam as HDC;
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    FillRect(hdc, &rc, self.bg_brush);
+                    Some(1)
+                }
+                WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                    let hdc = wparam as HDC;
+                    SetTextColor(hdc, self.text_col);
+                    SetBkColor(hdc, self.bg_col);
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                    Some(self.bg_brush as LRESULT)
+                }
+                WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                    let hdc = wparam as HDC;
+                    SetTextColor(hdc, self.text_col);
+                    SetBkColor(hdc, self.edit_bg);
+                    Some(self.edit_brush as LRESULT)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn destroy(&mut self) {
+        unsafe {
+            if !self.bg_brush.is_null() {
+                DeleteObject(self.bg_brush as _);
+                self.bg_brush = ptr::null_mut();
+            }
+            if !self.edit_brush.is_null() {
+                DeleteObject(self.edit_brush as _);
+                self.edit_brush = ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl Drop for DlgTheme {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+fn dpi_of(parent: HWND) -> u32 {
+    if parent.is_null() {
+        96
+    } else {
+        unsafe { GetDpiForWindow(parent).max(96) }
+    }
+}
+
+fn sc(dpi: u32, px: i32) -> i32 {
+    scale_px(dpi, px)
+}
+
+/// 依邏輯客戶區尺寸與對話框視窗樣式，透過 `AdjustWindowRectExForDpi` 精確計算外框像素尺寸
+fn dlg_outer_size(dpi: u32, client_w_l: i32, client_h_l: i32) -> (i32, i32) {
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: sc(dpi, client_w_l),
+        bottom: sc(dpi, client_h_l),
+    };
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &mut wr,
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            0,
+            WS_EX_DLGMODALFRAME,
+            dpi,
+        );
+    }
+    (wr.right - wr.left, wr.bottom - wr.top)
+}
+
+fn get_hwnd_text(ctrl: HWND) -> String {
+    unsafe {
+        if ctrl.is_null() {
+            return String::new();
+        }
+        let len = GetWindowTextLengthW(ctrl);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(ctrl, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+    }
+}
+
+fn get_ctrl_text(hwnd: HWND, id: i32) -> String {
+    unsafe { get_hwnd_text(GetDlgItem(hwnd, id)) }
+}
+
+fn set_ctrl_enabled(hwnd: HWND, id: i32, enabled: bool) {
+    unsafe {
+        let ctrl = GetDlgItem(hwnd, id);
+        if !ctrl.is_null() {
+            EnableWindow(ctrl, if enabled { 1 } else { 0 });
+            InvalidateRect(ctrl, ptr::null(), 0);
+        }
+    }
+}
+
+/// 共用自繪圓角按鈕繪製核心（先以母對話框底色填滿圓角邊角，再繪圓角外框與可選鍵盤焦點框）
+#[allow(clippy::too_many_arguments)]
+fn draw_themed_button_colors(
+    hdc: HDC,
+    rc: RECT,
+    label: &str,
+    dark: bool,
+    bg_col: u32,
+    border_col: u32,
+    txt_col: u32,
+    focus_col: u32,
+    item_state: u32,
+    font: HFONT,
+    dpi: u32,
+) {
+    unsafe {
+        let dlg_br = CreateSolidBrush(dlg_bg_color(dark));
+        FillRect(hdc, &rc, dlg_br);
+        DeleteObject(dlg_br as _);
+
+        let rad = sc(dpi, 5).max(3);
+        let br = CreateSolidBrush(bg_col);
+        let pen = CreatePen(PS_SOLID, 1, border_col);
+        let old_br = SelectObject(hdc, br as _);
+        let old_pen = SelectObject(hdc, pen as _);
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_br);
+        DeleteObject(pen as _);
+        DeleteObject(br as _);
+
+        if (item_state & ODS_FOCUS) != 0 && (item_state & ODS_DISABLED) == 0 {
+            let inset = sc(dpi, 3).max(2);
+            if rc.right - rc.left > inset * 2 + 2 && rc.bottom - rc.top > inset * 2 + 2 {
+                let focus_rad = (rad - sc(dpi, 1)).max(2);
+                let fpen = CreatePen(PS_DOT, 1, focus_col);
+                let old_fp = SelectObject(hdc, fpen as _);
+                let old_fb = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
+                SetBkMode(hdc, TRANSPARENT as i32);
+                RoundRect(
+                    hdc,
+                    rc.left + inset,
+                    rc.top + inset,
+                    rc.right - inset,
+                    rc.bottom - inset,
+                    focus_rad,
+                    focus_rad,
+                );
+                SelectObject(hdc, old_fb);
+                SelectObject(hdc, old_fp);
+                DeleteObject(fpen as _);
+            }
+        }
+
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, txt_col);
+        let old_f = SelectObject(hdc, font as _);
+        let w = to_wide(label);
+        let mut tr = rc;
+        DrawTextW(
+            hdc,
+            w.as_ptr(),
+            (w.len().saturating_sub(1)) as i32,
+            &mut tr,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_f);
+    }
+}
+
+fn btn_hover_prop() -> *const u16 {
+    static PROP: OnceLock<Vec<u16>> = OnceLock::new();
+    PROP.get_or_init(|| to_wide("StockTW_BtnHover")).as_ptr()
+}
+
+fn btn_orig_proc_prop() -> *const u16 {
+    static PROP: OnceLock<Vec<u16>> = OnceLock::new();
+    PROP.get_or_init(|| to_wide("StockTW_BtnOrigProc")).as_ptr()
+}
+
+fn is_btn_hovered(hwnd: HWND) -> bool {
+    !hwnd.is_null() && unsafe { !GetPropW(hwnd, btn_hover_prop()).is_null() }
+}
+
+unsafe extern "system" fn ownerdraw_btn_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let orig = GetPropW(hwnd, btn_orig_proc_prop()) as isize;
+        match msg {
+            WM_MOUSEMOVE => {
+                if GetPropW(hwnd, btn_hover_prop()).is_null() {
+                    SetPropW(hwnd, btn_hover_prop(), 1usize as _);
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            WM_MOUSELEAVE => {
+                if !GetPropW(hwnd, btn_hover_prop()).is_null() {
+                    RemovePropW(hwnd, btn_hover_prop());
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            WM_ENABLE => {
+                if wparam == 0 && !GetPropW(hwnd, btn_hover_prop()).is_null() {
+                    RemovePropW(hwnd, btn_hover_prop());
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            WM_NCDESTROY => {
+                RemovePropW(hwnd, btn_hover_prop());
+                RemovePropW(hwnd, btn_orig_proc_prop());
+            }
+            _ => {}
+        }
+        if orig != 0 {
+            let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(orig);
+            CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+/// 繪製主題化對話框按鈕（支援停用態 `ODS_DISABLED`、懸停態、按下態 `ODS_SELECTED` 與鍵盤焦點框 `ODS_FOCUS`）
+#[allow(clippy::too_many_arguments)]
+fn draw_themed_dlg_button(
+    dis: &DRAWITEMSTRUCT,
+    label: &str,
+    dark: bool,
+    primary: bool,
+    font: HFONT,
+    dpi: u32,
+) {
+    let item_state = dis.itemState;
+    let disabled = (item_state & ODS_DISABLED) != 0;
+    let pressed = (item_state & ODS_SELECTED) != 0;
+    let hovered = !disabled && !pressed && is_btn_hovered(dis.hwndItem);
+    let (bg, border, txt) = if disabled {
+        if dark {
+            (rgb(30, 36, 48), rgb(46, 54, 72), rgb(94, 106, 128))
+        } else {
+            (rgb(234, 238, 244), rgb(208, 214, 224), rgb(150, 160, 176))
+        }
+    } else if primary {
+        (
+            if pressed {
+                rgb(18, 48, 108)
+            } else if hovered {
+                rgb(32, 82, 172)
+            } else {
+                rgb(22, 61, 134)
+            },
+            if hovered {
+                rgb(74, 128, 218)
+            } else {
+                rgb(45, 91, 171)
+            },
+            rgb(255, 255, 255),
+        )
+    } else if dark {
+        (
+            if pressed {
+                rgb(32, 39, 52)
+            } else if hovered {
+                rgb(58, 70, 92)
+            } else {
+                rgb(42, 50, 66)
+            },
+            if hovered {
+                rgb(86, 104, 136)
+            } else {
+                rgb(62, 74, 96)
+            },
+            rgb(232, 238, 246),
+        )
+    } else {
+        (
+            if pressed {
+                rgb(220, 228, 240)
+            } else if hovered {
+                rgb(226, 234, 246)
+            } else {
+                rgb(238, 242, 248)
+            },
+            if hovered {
+                rgb(146, 166, 198)
+            } else {
+                rgb(192, 204, 222)
+            },
+            rgb(32, 42, 58),
+        )
+    };
+    let focus_col = if dark || primary {
+        rgb(147, 197, 253)
+    } else {
+        rgb(37, 99, 235)
+    };
+    draw_themed_button_colors(
+        dis.hDC, dis.rcItem, label, dark, bg, border, txt, focus_col, item_state, font, dpi,
+    );
+}
+
+fn set_ctrl_text(hwnd: HWND, id: i32, text: &str) {
+    unsafe {
+        let ctrl = GetDlgItem(hwnd, id);
+        if !ctrl.is_null() {
+            let w = to_wide(text);
+            SetWindowTextW(ctrl, w.as_ptr());
+        }
+    }
+}
+
+fn is_checked(hwnd: HWND, id: i32) -> bool {
+    unsafe {
+        let ctrl = GetDlgItem(hwnd, id);
+        !ctrl.is_null() && SendMessageW(ctrl, BM_GETCHECK, 0, 0) as usize == BST_CHECKED
+    }
+}
+
+fn set_checked(hwnd: HWND, id: i32, checked: bool) {
+    unsafe {
+        let ctrl = GetDlgItem(hwnd, id);
+        if !ctrl.is_null() {
+            SendMessageW(
+                ctrl,
+                BM_SETCHECK,
+                if checked { BST_CHECKED } else { BST_UNCHECKED },
+                0,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_ctrl(
+    parent: HWND,
+    dpi: u32,
+    dark: bool,
+    class: &str,
+    text: &str,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: i32,
+    font: HFONT,
+) -> HWND {
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let wc = to_wide(class);
+        let wt = to_wide(text);
+        let ctrl = CreateWindowExW(
+            0,
+            wc.as_ptr(),
+            wt.as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            sc(dpi, x),
+            sc(dpi, y),
+            sc(dpi, w),
+            sc(dpi, h),
+            parent,
+            id as isize as HMENU,
+            hinst,
+            ptr::null(),
+        );
+        if !ctrl.is_null() {
+            if !font.is_null() {
+                SendMessageW(ctrl, WM_SETFONT, font as usize, 1);
+            }
+            if class.eq_ignore_ascii_case("BUTTON")
+                || class.eq_ignore_ascii_case("COMBOBOX")
+                || class.eq_ignore_ascii_case("LISTBOX")
+            {
+                apply_ctrl_theme(ctrl, dark, class);
+            }
+            if class.eq_ignore_ascii_case("BUTTON") && (style & 0xF) == BS_OWNERDRAW as u32 {
+                let orig = SetWindowLongPtrW(
+                    ctrl,
+                    GWLP_WNDPROC,
+                    ownerdraw_btn_wndproc as *const () as usize as isize,
+                );
+                if orig != 0 {
+                    SetPropW(ctrl, btn_orig_proc_prop(), orig as _);
+                }
+            }
+        }
+        ctrl
+    }
+}
+
+/// 套用應用程式正式圖示到視窗（WNDCLASS.hIcon 已設，這裡再補 WM_SETICON 以相容 Win11）。
+fn set_dlg_icon(dlg: HWND) {
+    let icon = crate::win32_util::load_app_icon();
+    if icon != 0 && !dlg.is_null() {
+        unsafe {
+            SendMessageW(dlg, WM_SETICON, 0, icon as LPARAM);
+            SendMessageW(dlg, WM_SETICON, 1, icon as LPARAM);
+        }
+    }
+}
+
+fn center_pos(parent: HWND, dlg_w: i32, dlg_h: i32) -> (i32, i32) {
+    unsafe {
+        let (vx, vy, vw, vh) = virtual_screen_bounds();
+        let mut r = RECT {
+            left: vx + 100,
+            top: vy + 100,
+            right: vx + 580,
+            bottom: vy + 600,
+        };
+        if !parent.is_null() {
+            GetWindowRect(parent, &mut r);
+        }
+        let min_x = vx + 10;
+        let max_x = (vx + vw - dlg_w - 10).max(min_x);
+        let min_y = vy + 10;
+        let max_y = (vy + vh - dlg_h - 10).max(min_y);
+        let cx = (r.left + ((r.right - r.left) - dlg_w) / 2).clamp(min_x, max_x);
+        let cy = (r.top + ((r.bottom - r.top) - dlg_h) / 2).clamp(min_y, max_y);
+        (cx, cy)
+    }
+}
+
+mod add_stock;
+mod edit_position;
+mod fx;
+mod msgbox;
+mod settings;
+mod validation;
+
+pub use add_stock::open_add_stock_dialog;
+pub use edit_position::{open_edit_position_dialog, open_edit_position_dialog_with_save};
+pub use fx::{open_add_fx_dialog, open_fx_converter_dialog};
+pub use msgbox::{
+    MsgKind, MsgResult, open_error_detail_dialog, open_update_prompt_dialog, show_themed_message,
+};
+pub use settings::open_settings_dialog;
+use validation::{
+    is_valid_stock_symbol_format, parse_optional_nonneg_decimal, validate_decimal_field,
+};
+
+fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
+    unsafe {
+        let parent_was_enabled = !parent.is_null() && IsWindowEnabled(parent) != 0;
+        if parent_was_enabled {
+            EnableWindow(parent, 0);
+        }
+        ShowWindow(dlg, SW_SHOW);
+        SetForegroundWindow(dlg);
+
+        let mut msg: MSG = std::mem::zeroed();
+        let mut quit_code: Option<i32> = None;
+        while !done_flag.load(Ordering::Acquire) && IsWindow(dlg) != 0 {
+            let gm = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+            if gm <= 0 {
+                if gm == 0 {
+                    quit_code = Some(msg.wParam as i32);
+                }
+                break;
+            }
+            if IsDialogMessageW(dlg, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        if parent_was_enabled && IsWindow(parent) != 0 {
+            EnableWindow(parent, 1);
+            SetForegroundWindow(parent);
+        }
+        if IsWindow(dlg) != 0 {
+            DestroyWindow(dlg);
+        }
+        if let Some(code) = quit_code {
+            PostQuitMessage(code);
+        }
+    }
+}
+
+/// 交易式存檔失敗提示（保持既有對話框與使用者輸入不關閉）
+pub fn show_save_failed_alert(hwnd: HWND, dark: bool, lang: Lang, err: &str) {
+    show_themed_message(
+        hwnd,
+        "Stock TW",
+        &lang.save_failed_msg(err),
+        MsgKind::Warn,
+        dark,
+        lang,
+    );
+}
+
+/// 有未儲存變更時，於關閉前跳出主題確認框；回傳 `true` 表示使用者確認捨棄（是）
+fn confirm_discard_changes(hwnd: HWND, lang: Lang, dark: bool, title: &str) -> bool {
+    show_themed_message(
+        hwnd,
+        title,
+        lang.unsaved_changes_body(),
+        MsgKind::Confirm,
+        dark,
+        lang,
+    ) == MsgResult::Yes
+}
+
+type SaveResult = Result<(), (Lang, String)>;
+type SavePositionFn<'a> = RefCell<Box<dyn FnMut(f64, f64) -> SaveResult + 'a>>;
+type SaveItemFn<'a, T> = RefCell<Box<dyn FnMut(&T) -> SaveResult + 'a>>;
+type SearchRx = RefCell<Option<Receiver<Result<Vec<SearchResult>, QuoteError>>>>;
+type VerifyRx = RefCell<Option<Receiver<(StockItem, Result<String, QuoteError>)>>>;

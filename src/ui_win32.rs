@@ -16,6 +16,7 @@ use crate::dialogs::{
     open_error_detail_dialog, open_fx_converter_dialog, open_settings_dialog,
     open_update_prompt_dialog, show_save_failed_alert,
 };
+use crate::gdi_util::{BackBuffer, scale_px};
 use crate::i18n::{Lang, QuoteError, UpdateError, resolve_lang};
 use crate::market_hours::{TradingPeriod, UsPhase, resolve_tw_open, resolve_us_phase};
 use crate::quote::{FxQuoteData, QuoteData, format_fx_change, format_fx_rate};
@@ -24,8 +25,8 @@ use crate::updater::{
 };
 use crate::win32_util::{
     apply_dark_title_bar, draw_text_fit, font_bold, font_regular, font_semibold,
-    format_compact_amount, format_number, format_shares, measure_text_width_gdi, monitor_work_area,
-    open_url_in_browser, rgb, set_prevent_sleep, to_wide, virtual_screen_bounds,
+    format_compact_amount, format_number, format_shares, load_app_icon, measure_text_width_gdi,
+    monitor_work_area, open_url_in_browser, rgb, set_prevent_sleep, to_wide, virtual_screen_bounds,
 };
 use crate::worker::{QuoteWorker, WM_APP_WORKER_EVENT, WorkerCommand, WorkerEvent, WorkerStatus};
 use chrono::{Local, Utc};
@@ -37,12 +38,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
-    CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    FillRect, GetStockObject, HDC, HFONT, IntersectClipRect, InvalidateRect, LineTo, MoveToEx,
-    NULL_BRUSH, PAINTSTRUCT, PS_SOLID, RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject,
-    SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    BeginPaint, BitBlt, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DT_CALCRECT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject, HDC, HFONT,
+    IntersectClipRect, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, PAINTSTRUCT, PS_SOLID,
+    RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -58,15 +59,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
     HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, IMAGE_ICON, IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW, LoadImageW,
-    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENABLE,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    IDC_SIZENWSE, IDC_SIZEWE, IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW, MF_SEPARATOR, MF_STRING,
+    MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW,
+    SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENABLE, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
+    WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const WM_APP_AUTO_UPDATE: u32 = WM_APP + 2;
@@ -357,6 +358,7 @@ struct AppState {
     update_rx: Option<Receiver<Result<UpdateCheckResult, UpdateError>>>,
     pending_auto_update: Option<(String, String)>,
     fonts: FontSet,
+    backbuf: BackBuffer,
 
     // 捲動、懸停與拖曳排序狀態
     scroll_y: i32,
@@ -439,7 +441,7 @@ impl AppState {
 
     /// 邏輯像素換算為實體 DPI 像素
     fn sc(&self, px: i32) -> i32 {
-        ((px as f32) * (self.fonts.dpi as f32) / 96.0).round() as i32
+        scale_px(self.fonts.dpi, px)
     }
 
     fn card_height(&self, is_compact: bool, has_pnl: bool) -> i32 {
@@ -729,19 +731,12 @@ impl AppState {
             let width = (rc.right - rc.left).max(1);
             let height = (rc.bottom - rc.top).max(1);
 
-            let mem_dc = CreateCompatibleDC(hdc);
-            let mem_bmp = CreateCompatibleBitmap(hdc, width, height);
-            if mem_dc.is_null() || mem_bmp.is_null() {
-                if !mem_bmp.is_null() {
-                    DeleteObject(mem_bmp as _);
-                }
-                if !mem_dc.is_null() {
-                    DeleteDC(mem_dc);
-                }
+            self.backbuf.ensure(hdc, width, height);
+            let mem_dc = self.backbuf.dc();
+            if mem_dc.is_null() {
                 EndPaint(self.hwnd, &ps);
                 return;
             }
-            let old_bmp = SelectObject(mem_dc, mem_bmp as _);
             SetBkMode(mem_dc, TRANSPARENT as i32);
 
             // 沿用既有命中清單容量，於繪製結束後一次寫回
@@ -880,9 +875,6 @@ impl AppState {
             self.hits = hits;
 
             BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(mem_bmp as _);
-            DeleteDC(mem_dc);
             EndPaint(self.hwnd, &ps);
         }
     }
@@ -3547,6 +3539,7 @@ unsafe extern "system" fn main_wndproc(
                 if new_dpi != st.fonts.dpi {
                     st.fonts.destroy();
                     st.fonts = FontSet::new(new_dpi);
+                    st.backbuf.destroy();
                 }
             }
             if lparam != 0 {
@@ -3578,7 +3571,9 @@ unsafe extern "system" fn main_wndproc(
                         let _ = w.tx.send(WorkerCommand::SetMinimized(is_min));
                     }
                 }
-                if !is_min {
+                if is_min {
+                    st.backbuf.destroy();
+                } else {
                     st.capture_geometry();
                 }
             }
@@ -3974,6 +3969,7 @@ unsafe extern "system" fn main_wndproc(
                     let _ = w.tx.send(WorkerCommand::Shutdown);
                 }
                 st.fonts.destroy();
+                st.backbuf.destroy();
             }
             unsafe {
                 PostQuitMessage(0);
@@ -3998,9 +3994,7 @@ pub fn run_win32_app() {
 
         let hinst = GetModuleHandleW(ptr::null());
         let cls_name = to_wide("StockTW_MainWindow_v2");
-        // 注意：此處的 1 是「第一個圖示資源 ID」，並非指標；勿改成 ptr::dangling（其位址為對齊值 2 會載錯資源）
-        #[allow(clippy::manual_dangling_ptr)]
-        let app_icon = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 0, 0, 0x0000_8040);
+        let app_icon = load_app_icon();
 
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
@@ -4048,9 +4042,9 @@ pub fn run_win32_app() {
 
         // 明確指派小圖示（標題列左上角）與大圖示（工作列／Alt+Tab）。
         // 僅設定 WNDCLASSW.hIcon 在部分 Windows 11 版本不會繪製標題列圖示，需以 WM_SETICON 補上。
-        if !app_icon.is_null() {
-            SendMessageW(hwnd, WM_SETICON, 0, app_icon as isize);
-            SendMessageW(hwnd, WM_SETICON, 1, app_icon as isize);
+        if app_icon != 0 {
+            SendMessageW(hwnd, WM_SETICON, 0, app_icon);
+            SendMessageW(hwnd, WM_SETICON, 1, app_icon);
         }
 
         let dpi = GetDpiForWindow(hwnd).max(96);
@@ -4070,6 +4064,7 @@ pub fn run_win32_app() {
             update_rx: None,
             pending_auto_update: None,
             fonts,
+            backbuf: BackBuffer::empty(),
             scroll_y: 0,
             max_scroll: 0,
             hits: Vec::new(),

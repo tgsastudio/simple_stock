@@ -5,6 +5,7 @@
 
 use crate::config::{AppConfig, Market, StockItem};
 use crate::dialogs::open_edit_position_dialog;
+use crate::gdi_util::BackBuffer;
 use crate::i18n::{Lang, QuoteError, resolve_lang};
 use crate::market_hours::{
     TradingPeriod, UsPhase, current_market_status, current_market_status_at, us_eastern_offset,
@@ -14,7 +15,7 @@ use crate::quote::{
 };
 use crate::win32_util::{
     apply_dark_title_bar, draw_text_fit, font_bold, font_regular, font_semibold,
-    format_compact_amount, format_compact_volume, format_number, format_shares,
+    format_compact_amount, format_compact_volume, format_number, format_shares, load_app_icon,
     measure_text_width_gdi, monitor_work_area, open_url_in_browser, rgb, to_wide,
 };
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
@@ -27,12 +28,11 @@ use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT,
-    PS_DOT, PS_SOLID, Polygon, Polyline, RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, BitBlt, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject,
+    DrawTextW, Ellipse, EndPaint, FillRect, HDC, HFONT, IntersectClipRect, InvalidateRect, LineTo,
+    MoveToEx, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, Polyline, RestoreDC, RoundRect, SRCCOPY,
+    SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -41,13 +41,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetWindowLongPtrW, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsIconic, IsWindow,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadImageW, MINMAXINFO, PostMessageW, RegisterClassW,
-    SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    GetClientRect, GetWindowLongPtrW, IDC_ARROW, IDC_HAND, IsIconic, IsWindow, IsWindowVisible,
+    KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, RegisterClassW, SIZE_MINIMIZED, SW_RESTORE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 /// 通知主視窗：在詳情視窗內編輯了持股資訊（由 `take_pending_pos_saves()` 取出待套用項目）
@@ -254,80 +253,6 @@ impl DetailFonts {
 }
 
 impl Drop for DetailFonts {
-    fn drop(&mut self) {
-        self.destroy();
-    }
-}
-
-struct BackBuffer {
-    dc: HDC,
-    bmp: HBITMAP,
-    old_bmp: HGDIOBJ,
-    w: i32,
-    h: i32,
-}
-
-impl BackBuffer {
-    fn empty() -> Self {
-        Self {
-            dc: ptr::null_mut(),
-            bmp: ptr::null_mut(),
-            old_bmp: ptr::null_mut(),
-            w: 0,
-            h: 0,
-        }
-    }
-
-    fn ensure(&mut self, hdc: HDC, w: i32, h: i32) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        if !self.dc.is_null() && !self.bmp.is_null() && self.w == w && self.h == h {
-            return;
-        }
-        self.destroy();
-        unsafe {
-            let mem_dc = CreateCompatibleDC(hdc);
-            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-            if !mem_dc.is_null() && !mem_bmp.is_null() {
-                let old_bmp = SelectObject(mem_dc, mem_bmp as _);
-                self.dc = mem_dc;
-                self.bmp = mem_bmp;
-                self.old_bmp = old_bmp;
-                self.w = w;
-                self.h = h;
-            } else {
-                if !mem_bmp.is_null() {
-                    DeleteObject(mem_bmp as _);
-                }
-                if !mem_dc.is_null() {
-                    DeleteDC(mem_dc);
-                }
-            }
-        }
-    }
-
-    fn destroy(&mut self) {
-        unsafe {
-            if !self.dc.is_null() && !self.old_bmp.is_null() {
-                SelectObject(self.dc, self.old_bmp);
-                self.old_bmp = ptr::null_mut();
-            }
-            if !self.bmp.is_null() {
-                DeleteObject(self.bmp as _);
-                self.bmp = ptr::null_mut();
-            }
-            if !self.dc.is_null() {
-                DeleteDC(self.dc);
-                self.dc = ptr::null_mut();
-            }
-        }
-        self.w = 0;
-        self.h = 0;
-    }
-}
-
-impl Drop for BackBuffer {
     fn drop(&mut self) {
         self.destroy();
     }
@@ -719,8 +644,8 @@ impl DetailState {
 
     fn paint(&mut self, hdc: HDC, w: i32, h: i32) {
         self.backbuf.ensure(hdc, w, h);
-        let dc = if !self.backbuf.dc.is_null() {
-            self.backbuf.dc
+        let dc = if !self.backbuf.dc().is_null() {
+            self.backbuf.dc()
         } else {
             hdc
         };
@@ -1448,9 +1373,9 @@ impl DetailState {
         }
 
         // 輸出雙緩衝至視窗
-        if !self.backbuf.dc.is_null() {
+        if !self.backbuf.dc().is_null() {
             unsafe {
-                BitBlt(hdc, 0, 0, w, h, self.backbuf.dc, 0, 0, SRCCOPY);
+                BitBlt(hdc, 0, 0, w, h, self.backbuf.dc(), 0, 0, SRCCOPY);
             }
         }
     }
@@ -3300,9 +3225,7 @@ pub fn open_stock_detail_window(
     unsafe {
         let hinst = GetModuleHandleW(ptr::null());
         let cls_name = to_wide("StockTW_DetailWindow_v1");
-        // 注意：此處的 1 是「第一個圖示資源 ID」，並非指標；勿改成 ptr::dangling（其位址為對齊值 2 會載錯資源）
-        #[allow(clippy::manual_dangling_ptr)]
-        let app_icon = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 0, 0, 0x0000_8040);
+        let app_icon = load_app_icon();
 
         REGISTER_DETAIL_CLASS.call_once(|| {
             let wc = WNDCLASSW {
@@ -3357,7 +3280,7 @@ pub fn open_stock_detail_window(
             return;
         }
 
-        if !app_icon.is_null() {
+        if app_icon != 0 {
             windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
                 hwnd,
                 WM_SETICON,
@@ -3773,7 +3696,7 @@ fn chart_timezone_label_for(market: Market, last_ts: Option<i64>) -> &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+    use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC};
 
     #[test]
     fn chart_timezone_label_matches_market_and_us_dst() {

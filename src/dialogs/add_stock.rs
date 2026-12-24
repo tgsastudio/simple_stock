@@ -1,0 +1,836 @@
+use super::*;
+
+// ============================================================================
+// 2. 新增自選股對話框（支援直接加入與背景線上搜尋）
+// ============================================================================
+
+const ID_ADD_SYM: i32 = 201;
+const ID_ADD_SEARCH: i32 = 202;
+const ID_ADD_MARKET: i32 = 203;
+const ID_ADD_SHARES: i32 = 205;
+const ID_ADD_COST: i32 = 206;
+const ID_ADD_DIRECT: i32 = 207;
+const ID_ADD_LIST: i32 = 208;
+const ID_ADD_STATUS: i32 = 209;
+const ID_ADD_CLOSE: i32 = 210;
+
+struct AddStockState<'a> {
+    lang: Lang,
+    dark: bool,
+    dpi: u32,
+    theme: DlgTheme,
+    font: HFONT,
+    existing_keys: Vec<String>,
+    added: RefCell<Vec<StockItem>>,
+    results: RefCell<Vec<SearchResult>>,
+    search_rx: SearchRx,
+    verify_rx: VerifyRx,
+    status_is_error: Cell<bool>,
+    done: AtomicBool,
+    alive: Arc<AtomicBool>,
+    save_fn: SaveItemFn<'a, StockItem>,
+}
+
+fn add_stock_has_unsaved_position(hwnd: HWND) -> bool {
+    [ID_ADD_SHARES, ID_ADD_COST].iter().any(|&id| {
+        let raw = get_ctrl_text(hwnd, id);
+        if raw.trim().is_empty() {
+            return false;
+        }
+        match parse_optional_nonneg_decimal(&raw) {
+            Ok(v) => v != 0.0,
+            Err(()) => true,
+        }
+    })
+}
+
+fn read_add_position(hwnd: HWND, st: &AddStockState<'_>) -> Option<(f64, f64)> {
+    let Some(shares) =
+        validate_decimal_field(hwnd, ID_ADD_SHARES, st.lang, st.dark, st.lang.add_title())
+    else {
+        st.status_is_error.set(true);
+        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_number_msg());
+        return None;
+    };
+    let Some(avg_cost) =
+        validate_decimal_field(hwnd, ID_ADD_COST, st.lang, st.dark, st.lang.add_title())
+    else {
+        st.status_is_error.set(true);
+        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_number_msg());
+        return None;
+    };
+    if (shares > 0.0) != (avg_cost > 0.0) {
+        let msg = st.lang.invalid_partial_position_msg();
+        st.status_is_error.set(true);
+        set_ctrl_text(hwnd, ID_ADD_STATUS, msg);
+        show_themed_message(
+            hwnd,
+            st.lang.add_title(),
+            msg,
+            MsgKind::Warn,
+            st.dark,
+            st.lang,
+        );
+        let focus_id = if shares == 0.0 {
+            ID_ADD_SHARES
+        } else {
+            ID_ADD_COST
+        };
+        unsafe {
+            SetFocus(GetDlgItem(hwnd, focus_id));
+        }
+        return None;
+    }
+    Some((shares, avg_cost))
+}
+
+fn try_push_stock(hwnd: HWND, st: &AddStockState<'_>, item: StockItem) {
+    let key = item.key();
+    if st.existing_keys.iter().any(|k| k == &key) {
+        st.status_is_error.set(true);
+        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.add_err_duplicate());
+        show_themed_message(
+            hwnd,
+            st.lang.add_title(),
+            st.lang.add_err_duplicate(),
+            MsgKind::Warn,
+            st.dark,
+            st.lang,
+        );
+        return;
+    }
+    let save_res = {
+        let mut cb = st.save_fn.borrow_mut();
+        cb(&item)
+    };
+    if let Err((lang, err)) = save_res {
+        st.status_is_error.set(false);
+        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.search_results_header());
+        show_save_failed_alert(hwnd, st.dark, lang, &err);
+        return;
+    }
+    st.status_is_error.set(false);
+    st.added.borrow_mut().push(item);
+    st.done.store(true, Ordering::Release);
+}
+
+unsafe extern "system" fn add_stock_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AddStockState<'_> };
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &*ptr };
+
+    if msg == WM_CTLCOLORSTATIC && lparam != 0 {
+        let ctrl_id = unsafe { GetDlgCtrlID(lparam as HWND) };
+        if ctrl_id == ID_ADD_STATUS && st.status_is_error.get() {
+            let hdc = wparam as HDC;
+            let err_col = if st.dark {
+                rgb(248, 113, 113)
+            } else {
+                rgb(200, 30, 30)
+            };
+            unsafe {
+                SetTextColor(hdc, err_col);
+                SetBkColor(hdc, st.theme.bg_col);
+                SetBkMode(hdc, TRANSPARENT as i32);
+            }
+            return st.theme.bg_brush as LRESULT;
+        }
+    }
+
+    if let Some(res) = st.theme.handle_color_msg(hwnd, msg, wparam) {
+        return res;
+    }
+
+    match msg {
+        DM_GETDEFID => ((DC_HASDEFID << 16) | (ID_ADD_DIRECT as usize)) as LRESULT,
+        WM_DRAWITEM => {
+            if lparam != 0 {
+                let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                let id = dis.CtlID as i32;
+                let label = match id {
+                    ID_ADD_SEARCH => st.lang.btn_search(),
+                    ID_ADD_DIRECT => st.lang.btn_add_direct(),
+                    ID_ADD_CLOSE => st.lang.btn_close(),
+                    _ => return 0,
+                };
+                draw_themed_dlg_button(dis, label, st.dark, id == ID_ADD_DIRECT, st.font, st.dpi);
+                return 1;
+            }
+            0
+        }
+        WM_APP_DLG_ASYNC => {
+            if wparam == 1 {
+                let mut disconnected = false;
+                let recv_verify = {
+                    let mut rx_opt = st.verify_rx.borrow_mut();
+                    if let Some(rx) = rx_opt.as_ref() {
+                        match rx.try_recv() {
+                            Ok(res) => {
+                                *rx_opt = None;
+                                Some(res)
+                            }
+                            Err(TryRecvError::Empty) => None,
+                            Err(TryRecvError::Disconnected) => {
+                                *rx_opt = None;
+                                disconnected = true;
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if disconnected {
+                    set_ctrl_enabled(hwnd, ID_ADD_DIRECT, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_SEARCH, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_LIST, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_SYM, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_MARKET, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_SHARES, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_COST, true);
+                    st.status_is_error.set(true);
+                    set_ctrl_text(
+                        hwnd,
+                        ID_ADD_STATUS,
+                        &QuoteError::new(QuoteErrorKind::NetworkConnect).summary(st.lang),
+                    );
+                }
+                if let Some((mut item, verify_res)) = recv_verify {
+                    set_ctrl_enabled(hwnd, ID_ADD_DIRECT, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_SEARCH, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_LIST, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_SYM, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_MARKET, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_SHARES, true);
+                    set_ctrl_enabled(hwnd, ID_ADD_COST, true);
+                    match verify_res {
+                        Ok(real_name) => {
+                            item.name = real_name;
+                            try_push_stock(hwnd, st, item);
+                        }
+                        Err(qe) => {
+                            st.status_is_error.set(true);
+                            if qe.is_network_error() {
+                                let msg = qe.summary(st.lang);
+                                set_ctrl_text(hwnd, ID_ADD_STATUS, &msg);
+                                show_themed_message(
+                                    hwnd,
+                                    st.lang.add_title(),
+                                    &msg,
+                                    MsgKind::Warn,
+                                    st.dark,
+                                    st.lang,
+                                );
+                            } else {
+                                set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.symbol_not_found());
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
+            let mut search_disconnected = false;
+            let recv_res = {
+                let mut rx_opt = st.search_rx.borrow_mut();
+                if let Some(rx) = rx_opt.as_ref() {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            *rx_opt = None;
+                            Some(res)
+                        }
+                        Err(TryRecvError::Empty) => None,
+                        Err(TryRecvError::Disconnected) => {
+                            *rx_opt = None;
+                            search_disconnected = true;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if search_disconnected {
+                set_ctrl_enabled(hwnd, ID_ADD_SEARCH, true);
+                set_ctrl_enabled(hwnd, ID_ADD_DIRECT, true);
+                set_ctrl_enabled(hwnd, ID_ADD_LIST, true);
+                st.status_is_error.set(true);
+                set_ctrl_text(
+                    hwnd,
+                    ID_ADD_STATUS,
+                    &QuoteError::new(QuoteErrorKind::SearchConnect).summary(st.lang),
+                );
+            }
+            if let Some(res) = recv_res {
+                set_ctrl_enabled(hwnd, ID_ADD_SEARCH, true);
+                set_ctrl_enabled(hwnd, ID_ADD_DIRECT, true);
+                set_ctrl_enabled(hwnd, ID_ADD_LIST, true);
+                let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
+                unsafe {
+                    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+                    SendMessageW(lb, LB_SETHORIZONTALEXTENT, 0, 0);
+                }
+                match res {
+                    Ok(list) => {
+                        let is_empty = list.is_empty();
+                        st.status_is_error.set(is_empty);
+                        let mut max_w: i32 = 0;
+                        let hdc = if !is_empty {
+                            unsafe { CreateCompatibleDC(ptr::null_mut()) }
+                        } else {
+                            ptr::null_mut()
+                        };
+                        let list_font = if !hdc.is_null() {
+                            font_regular(sc(st.dpi, 13))
+                        } else {
+                            ptr::null_mut()
+                        };
+                        for r in &list {
+                            let line = format!(
+                                "[{}] {} - {} ({})",
+                                r.market.badge(),
+                                r.symbol,
+                                r.name,
+                                r.exchange
+                            );
+                            if !hdc.is_null() && !list_font.is_null() {
+                                let w_px = measure_text_width_gdi(hdc, &line, list_font);
+                                if w_px > max_w {
+                                    max_w = w_px;
+                                }
+                            }
+                            let w = to_wide(&line);
+                            unsafe {
+                                SendMessageW(lb, LB_ADDSTRING, 0, w.as_ptr() as isize);
+                            }
+                        }
+                        if !list_font.is_null() {
+                            unsafe {
+                                DeleteObject(list_font as _);
+                            }
+                        }
+                        if !hdc.is_null() {
+                            unsafe {
+                                DeleteDC(hdc);
+                            }
+                        }
+                        let extent = if is_empty || max_w <= 0 {
+                            0
+                        } else {
+                            (max_w + sc(st.dpi, 24)) as usize
+                        };
+                        unsafe {
+                            SendMessageW(lb, LB_SETHORIZONTALEXTENT, extent, 0);
+                        }
+                        *st.results.borrow_mut() = list;
+                        set_ctrl_text(
+                            hwnd,
+                            ID_ADD_STATUS,
+                            if is_empty {
+                                st.lang.search_no_results()
+                            } else {
+                                st.lang.search_results_header()
+                            },
+                        );
+                    }
+                    Err(qe) => {
+                        st.status_is_error.set(true);
+                        set_ctrl_text(hwnd, ID_ADD_STATUS, &qe.summary(st.lang));
+                    }
+                }
+            }
+            0
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as i32;
+            let code = ((wparam >> 16) & 0xFFFF) as u16;
+            if id == ID_ADD_SYM && code == EN_CHANGE {
+                if st.status_is_error.get() {
+                    st.status_is_error.set(false);
+                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.search_results_header());
+                }
+                let sym = get_ctrl_text(hwnd, ID_ADD_SYM);
+                if !sym.trim().is_empty() {
+                    let cb = unsafe { GetDlgItem(hwnd, ID_ADD_MARKET) };
+                    let idx = if guess_market(&sym) == Market::Tw {
+                        0
+                    } else {
+                        1
+                    };
+                    unsafe {
+                        SendMessageW(cb, CB_SETCURSEL, idx, 0);
+                    }
+                }
+            } else if id == ID_ADD_SEARCH {
+                if st.search_rx.borrow().is_some() || st.verify_rx.borrow().is_some() {
+                    return 0;
+                }
+                let query = get_ctrl_text(hwnd, ID_ADD_SYM).trim().to_string();
+                if query.is_empty() {
+                    st.status_is_error.set(true);
+                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_symbol_format_msg());
+                    unsafe {
+                        SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
+                    }
+                    return 0;
+                }
+                st.status_is_error.set(false);
+                set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.searching());
+                set_ctrl_enabled(hwnd, ID_ADD_SEARCH, false);
+                set_ctrl_enabled(hwnd, ID_ADD_DIRECT, false);
+                set_ctrl_enabled(hwnd, ID_ADD_LIST, false);
+                let (tx, rx) = mpsc::channel();
+                *st.search_rx.borrow_mut() = Some(rx);
+                let hwnd_num = hwnd as usize;
+                let alive = st.alive.clone();
+                thread::spawn(move || {
+                    let r = search_symbols(&query);
+                    if alive.load(Ordering::Acquire) {
+                        let _ = tx.send(r);
+                        unsafe {
+                            PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 0, 0);
+                        }
+                    }
+                });
+            } else if id == ID_ADD_DIRECT || id == IDOK {
+                if st.search_rx.borrow().is_some() || st.verify_rx.borrow().is_some() {
+                    return 0;
+                }
+                let sym = get_ctrl_text(hwnd, ID_ADD_SYM).trim().to_uppercase();
+                if sym.is_empty() {
+                    st.status_is_error.set(true);
+                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_symbol_format_msg());
+                    show_themed_message(
+                        hwnd,
+                        st.lang.add_title(),
+                        st.lang.invalid_symbol_format_msg(),
+                        MsgKind::Warn,
+                        st.dark,
+                        st.lang,
+                    );
+                    unsafe {
+                        SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
+                    }
+                    return 0;
+                }
+                let cb = unsafe { GetDlgItem(hwnd, ID_ADD_MARKET) };
+                let mkt = if unsafe { SendMessageW(cb, CB_GETCURSEL, 0, 0) } == 0 {
+                    Market::Tw
+                } else {
+                    Market::Us
+                };
+                if !is_valid_stock_symbol_format(&sym, mkt) {
+                    st.status_is_error.set(true);
+                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_symbol_format_msg());
+                    show_themed_message(
+                        hwnd,
+                        st.lang.add_title(),
+                        st.lang.invalid_symbol_format_msg(),
+                        MsgKind::Warn,
+                        st.dark,
+                        st.lang,
+                    );
+                    unsafe {
+                        SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
+                    }
+                    return 0;
+                }
+                let Some((shares, avg_cost)) = read_add_position(hwnd, st) else {
+                    return 0;
+                };
+                let matched_name = {
+                    let results = st.results.borrow();
+                    results
+                        .iter()
+                        .find(|r| r.market == mkt && r.symbol.eq_ignore_ascii_case(&sym))
+                        .map(|r| r.name.clone())
+                };
+                let item = StockItem {
+                    symbol: sym.clone(),
+                    name: matched_name.clone().unwrap_or_else(|| sym.clone()),
+                    market: mkt,
+                    shares,
+                    avg_cost,
+                };
+                if st.existing_keys.iter().any(|k| k == &item.key()) || matched_name.is_some() {
+                    try_push_stock(hwnd, st, item);
+                } else {
+                    st.status_is_error.set(false);
+                    set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.verifying_symbol());
+                    set_ctrl_enabled(hwnd, ID_ADD_DIRECT, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_SEARCH, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_LIST, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_SYM, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_MARKET, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_SHARES, false);
+                    set_ctrl_enabled(hwnd, ID_ADD_COST, false);
+                    let (tx, rx) = mpsc::channel();
+                    *st.verify_rx.borrow_mut() = Some(rx);
+                    let hwnd_num = hwnd as usize;
+                    let alive = st.alive.clone();
+                    thread::spawn(move || {
+                        let res = verify_stock_symbol(&sym, mkt);
+                        if alive.load(Ordering::Acquire) {
+                            let _ = tx.send((item, res));
+                            unsafe {
+                                PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 1, 0);
+                            }
+                        }
+                    });
+                }
+            } else if id == ID_ADD_LIST && (code == LBN_DBLCLK || code == LBN_SELCHANGE) {
+                if code == LBN_DBLCLK && st.verify_rx.borrow().is_some() {
+                    return 0;
+                }
+                let lb = unsafe { GetDlgItem(hwnd, ID_ADD_LIST) };
+                let sel = unsafe { SendMessageW(lb, LB_GETCURSEL, 0, 0) };
+                let picked = if sel >= 0 {
+                    st.results.borrow().get(sel as usize).cloned()
+                } else {
+                    None
+                };
+                if let Some(r) = picked {
+                    if code == LBN_DBLCLK {
+                        let Some((shares, avg_cost)) = read_add_position(hwnd, st) else {
+                            return 0;
+                        };
+                        let item = StockItem {
+                            symbol: r.symbol,
+                            name: r.name,
+                            market: r.market,
+                            shares,
+                            avg_cost,
+                        };
+                        try_push_stock(hwnd, st, item);
+                    } else {
+                        set_ctrl_text(hwnd, ID_ADD_SYM, &r.symbol);
+                        let cb = unsafe { GetDlgItem(hwnd, ID_ADD_MARKET) };
+                        let idx = if r.market == Market::Tw { 0 } else { 1 };
+                        unsafe {
+                            SendMessageW(cb, CB_SETCURSEL, idx, 0);
+                        }
+                    }
+                }
+            } else if id == ID_ADD_CLOSE || id == IDCANCEL {
+                if add_stock_has_unsaved_position(hwnd)
+                    && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.add_title())
+                {
+                    return 0;
+                }
+                st.done.store(true, Ordering::Release);
+            }
+            0
+        }
+        WM_CLOSE => {
+            if add_stock_has_unsaved_position(hwnd)
+                && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.add_title())
+            {
+                return 0;
+            }
+            st.done.store(true, Ordering::Release);
+            0
+        }
+        WM_DESTROY => {
+            st.alive.store(false, Ordering::Release);
+            st.done.store(true, Ordering::Release);
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// 開啟「新增自選股」對話框（透過 `save_fn` 交易式寫入；失敗時彈出警示並保留使用者輸入）
+pub fn open_add_stock_dialog<F>(parent: HWND, cfg: &AppConfig, save_fn: F) -> Vec<StockItem>
+where
+    F: FnMut(&StockItem) -> Result<(), (Lang, String)>,
+{
+    let lang = resolve_lang(cfg.language);
+    let dpi = dpi_of(parent);
+    let cls_name = to_wide("StockTW_AddStockDlg_v2");
+    let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+
+    unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(add_stock_wndproc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hIcon: crate::win32_util::load_app_icon() as _,
+            lpszClassName: cls_name.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+    }
+
+    let (dlg_w, dlg_h) = dlg_outer_size(dpi, 442, 346);
+    let (px, py) = center_pos(parent, dlg_w, dlg_h);
+    let title = to_wide(lang.add_title());
+
+    let dlg = unsafe {
+        CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            cls_name.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            px,
+            py,
+            dlg_w,
+            dlg_h,
+            parent,
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        )
+    };
+    set_dlg_icon(dlg);
+    if dlg.is_null() {
+        return Vec::new();
+    }
+    apply_dark_title_bar(dlg, cfg.dark_mode);
+    let dark = cfg.dark_mode;
+    let font = font_regular(sc(dpi, 13));
+    let small_font = font_regular(sc(dpi, 12));
+
+    // 頂部輸入提示
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.add_prompt(),
+        SS_NOPREFIX,
+        18,
+        14,
+        408,
+        20,
+        0,
+        small_font,
+    );
+
+    // 代碼輸入 + 線上搜尋按鈕
+    let ed_sym = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        18,
+        38,
+        290,
+        25,
+        ID_ADD_SYM,
+        font,
+    );
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.btn_search(),
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        316,
+        37,
+        108,
+        27,
+        ID_ADD_SEARCH,
+        font,
+    );
+
+    // 市場選擇（與下方欄位統一對齊 x=112）
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_market(),
+        SS_NOPREFIX,
+        18,
+        78,
+        90,
+        22,
+        0,
+        font,
+    );
+    let cb_mkt = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+        112,
+        75,
+        136,
+        120,
+        ID_ADD_MARKET,
+        font,
+    );
+    unsafe {
+        let w1 = to_wide(lang.market_tw());
+        let w2 = to_wide(lang.market_us());
+        SendMessageW(cb_mkt, CB_ADDSTRING, 0, w1.as_ptr() as isize);
+        SendMessageW(cb_mkt, CB_ADDSTRING, 0, w2.as_ptr() as isize);
+        SendMessageW(cb_mkt, CB_SETCURSEL, 0, 0);
+    }
+
+    // 持有數量與持有成本（選填，整齊雙欄對齊）
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_shares(),
+        SS_NOPREFIX,
+        18,
+        112,
+        90,
+        22,
+        0,
+        font,
+    );
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "EDIT",
+        "0",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        112,
+        109,
+        104,
+        25,
+        ID_ADD_SHARES,
+        font,
+    );
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_avg_cost(),
+        SS_NOPREFIX,
+        230,
+        112,
+        82,
+        22,
+        0,
+        font,
+    );
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "EDIT",
+        "0",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        316,
+        109,
+        108,
+        25,
+        ID_ADD_COST,
+        font,
+    );
+
+    // 線上搜尋結果列表（加大高度，雙擊直接加入）
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.search_results_header(),
+        SS_NOPREFIX,
+        18,
+        144,
+        406,
+        34,
+        ID_ADD_STATUS,
+        small_font,
+    );
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "LISTBOX",
+        "",
+        WS_BORDER | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | LBS_NOTIFY as u32,
+        18,
+        180,
+        406,
+        112,
+        ID_ADD_LIST,
+        font,
+    );
+
+    // 底部操作按鈕（右對齊精巧比例）
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.btn_add_direct(),
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        214,
+        304,
+        118,
+        27,
+        ID_ADD_DIRECT,
+        font,
+    );
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.btn_close(),
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        340,
+        304,
+        84,
+        27,
+        ID_ADD_CLOSE,
+        font,
+    );
+
+    let mut state = Box::new(AddStockState {
+        lang,
+        dark,
+        dpi,
+        theme: DlgTheme::new(cfg.dark_mode),
+        font,
+        existing_keys: cfg.watchlist.iter().map(|s| s.key()).collect(),
+        added: RefCell::new(Vec::new()),
+        results: RefCell::new(Vec::new()),
+        search_rx: RefCell::new(None),
+        verify_rx: RefCell::new(None),
+        status_is_error: Cell::new(false),
+        done: AtomicBool::new(false),
+        alive: Arc::new(AtomicBool::new(true)),
+        save_fn: RefCell::new(Box::new(save_fn)),
+    });
+
+    unsafe {
+        SetWindowLongPtrW(
+            dlg,
+            GWLP_USERDATA,
+            (&*state as *const AddStockState<'_>) as isize,
+        );
+        SetFocus(ed_sym);
+    }
+
+    run_modal_loop(parent, dlg, &state.done);
+    state.theme.destroy();
+    unsafe {
+        DeleteObject(font as _);
+        DeleteObject(small_font as _);
+    }
+    state.added.into_inner()
+}

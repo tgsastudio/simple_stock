@@ -97,7 +97,7 @@ pub(crate) fn read_json_limited(
 
 fn create_agent() -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
-        .redirects(3)
+        .redirects(0)
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(8))
         .timeout_write(Duration::from_secs(6))
@@ -1532,6 +1532,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires live network"]
     fn test_live_tw_and_us_quotes() {
         let agent = build_agent();
         let tw_item = StockItem {
@@ -1840,9 +1841,14 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_stock_symbol_rejects_empty_and_nonexistent() {
+    fn test_verify_stock_symbol_rejects_empty() {
         assert!(verify_stock_symbol("", Market::Tw).is_err());
         assert!(verify_stock_symbol("   ", Market::Us).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires live network"]
+    fn test_live_verify_stock_symbol() {
         assert!(verify_stock_symbol("999999", Market::Tw).is_err());
         let ok_tw = verify_stock_symbol("2330", Market::Tw).expect("2330 should verify");
         assert!(!ok_tw.is_empty());

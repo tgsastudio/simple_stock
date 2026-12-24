@@ -7,6 +7,7 @@
 mod config;
 mod detail_window;
 mod dialogs;
+mod gdi_util;
 mod i18n;
 mod market_hours;
 mod quote;

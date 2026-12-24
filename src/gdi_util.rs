@@ -1,0 +1,94 @@
+//! 共用 Win32 GDI 雙緩衝與 DPI 縮放工具
+
+use std::ptr;
+
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ,
+    SelectObject,
+};
+
+/// 邏輯像素換算為實體 DPI 像素（基準 96 DPI）
+#[inline]
+pub fn scale_px(dpi: u32, px: i32) -> i32 {
+    ((px as f32) * (dpi as f32) / 96.0).round() as i32
+}
+
+/// 可重用的 Win32 GDI 離屏雙緩衝（避免每次 `WM_PAINT` 重新配置 DC 與 Bitmap）
+pub struct BackBuffer {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    w: i32,
+    h: i32,
+}
+
+impl BackBuffer {
+    pub fn empty() -> Self {
+        Self {
+            dc: ptr::null_mut(),
+            bmp: ptr::null_mut(),
+            old_bmp: ptr::null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+
+    #[inline]
+    pub fn dc(&self) -> HDC {
+        self.dc
+    }
+
+    pub fn ensure(&mut self, hdc: HDC, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if !self.dc.is_null() && !self.bmp.is_null() && self.w == w && self.h == h {
+            return;
+        }
+        self.destroy();
+        unsafe {
+            let mem_dc = CreateCompatibleDC(hdc);
+            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+            if !mem_dc.is_null() && !mem_bmp.is_null() {
+                let old_bmp = SelectObject(mem_dc, mem_bmp as _);
+                self.dc = mem_dc;
+                self.bmp = mem_bmp;
+                self.old_bmp = old_bmp;
+                self.w = w;
+                self.h = h;
+            } else {
+                if !mem_bmp.is_null() {
+                    DeleteObject(mem_bmp as _);
+                }
+                if !mem_dc.is_null() {
+                    DeleteDC(mem_dc);
+                }
+            }
+        }
+    }
+
+    pub fn destroy(&mut self) {
+        unsafe {
+            if !self.dc.is_null() && !self.old_bmp.is_null() {
+                SelectObject(self.dc, self.old_bmp);
+                self.old_bmp = ptr::null_mut();
+            }
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp as _);
+                self.bmp = ptr::null_mut();
+            }
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+                self.dc = ptr::null_mut();
+            }
+        }
+        self.w = 0;
+        self.h = 0;
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
