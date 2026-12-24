@@ -33,11 +33,11 @@ const ID_SET_REPORT_ISSUE: i32 = 329;
 
 const OPACITY_STEPS: [f32; 8] = [1.0, 0.92, 0.85, 0.75, 0.65, 0.50, 0.35, 0.25];
 
-const ABOUT_CLIENT_H: i32 = 416;
 const ABOUT_MID_DIV_Y: i32 = 174;
 const ABOUT_AUTHOR_LBL_Y: i32 = 182;
 const ABOUT_AUTHOR_EDIT_Y: i32 = 204;
-const ABOUT_AUTHOR_EDIT_H: i32 = 56;
+const ABOUT_AUTHOR_EDIT_W: i32 = 408;
+const ABOUT_AUTHOR_MIN_IDEAL_H: i32 = 56;
 const ABOUT_FAQ_EDIT_H: i32 = 68;
 const ABOUT_MIN_AUTHOR_H: i32 = 20;
 const ABOUT_MIN_FAQ_H: i32 = 24;
@@ -49,7 +49,7 @@ const ABOUT_BTN_GAP: i32 = 10;
 const ABOUT_BTN_H: i32 = 26;
 const ABOUT_BOT_MARGIN: i32 = 14;
 const ABOUT_AUTHOR_EDIT_STYLE: u32 =
-    WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_AUTOVSCROLL | ES_READONLY_STYLE | WS_TABSTOP;
+    WS_BORDER | ES_MULTILINE_STYLE | ES_AUTOVSCROLL | ES_READONLY_STYLE | WS_TABSTOP;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AboutTabLayout {
@@ -58,6 +58,7 @@ struct AboutTabLayout {
     client_h_l: i32,
     author_y_l: i32,
     author_h_l: i32,
+    author_needs_scroll: bool,
     faq_lbl_y_l: i32,
     faq_y_l: i32,
     faq_h_l: i32,
@@ -65,16 +66,64 @@ struct AboutTabLayout {
     btn_y_l: i32,
 }
 
-/// 依 DPI 與螢幕工作區高度計算「關於」分頁配置；若預設外框超過 `wa_h - sc(dpi, 16)`，
-/// 等比例壓縮「作者的話」與「常見問題」高度，確保底部操作按鈕完整落在工作區內。
-fn compute_about_tab_layout(dpi: u32, work_area_h: i32) -> AboutTabLayout {
-    let (outer_w, default_outer_h) = dlg_outer_size(dpi, 444, ABOUT_CLIENT_H);
+/// 依語系與 DPI 以 Win32 GDI 動態量測「作者的話」完整顯示且無垂直卷軸所需的邏輯高度
+pub(super) fn measure_about_author_height_l(lang: Lang, dpi: u32) -> i32 {
+    let scale = dpi as f32 / 96.0;
+    let pad_x = sc(dpi, 8);
+    let text_w = (sc(dpi, ABOUT_AUTHOR_EDIT_W) - pad_x * 2 - 4).max(sc(dpi, 120));
+    let text_h_px = unsafe {
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        if dc.is_null() {
+            return ABOUT_AUTHOR_MIN_IDEAL_H;
+        }
+        let f = font_regular_for_lang(lang, sc(dpi, 12));
+        let old = SelectObject(dc, f as _);
+        let w = to_wide(lang.about_author_body());
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: text_w,
+            bottom: 0,
+        };
+        DrawTextW(
+            dc,
+            w.as_ptr(),
+            -1,
+            &mut rc,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+        DeleteObject(f as _);
+        DeleteDC(dc);
+        rc.bottom.max(0)
+    };
+    // 加上上下 5l 內距 + 邊框與行尾微幅餘裕（共 16l），確保 EDIT 無需捲動即可完整呈現
+    let text_h_l = (text_h_px as f32 / scale).ceil() as i32;
+    (text_h_l + 16).max(ABOUT_AUTHOR_MIN_IDEAL_H)
+}
+
+/// 依 DPI、螢幕工作區高度與「作者的話」理想高度計算「關於」分頁配置：
+/// 若預設外框超過 `wa_h - sc(dpi, 16)`，優先壓縮本即可捲動的「常見問題」高度，
+/// 仍不足時再壓縮「作者的話」並自動啟用垂直卷軸，確保底部操作按鈕完整落在工作區內。
+fn compute_about_tab_layout(dpi: u32, work_area_h: i32, ideal_author_h_l: i32) -> AboutTabLayout {
+    let ideal_author_h_l = ideal_author_h_l.max(ABOUT_MIN_AUTHOR_H);
+    let default_client_h_l = ABOUT_AUTHOR_EDIT_Y
+        + ideal_author_h_l
+        + ABOUT_SEC_GAP
+        + ABOUT_LBL_H
+        + ABOUT_LBL_GAP
+        + ABOUT_FAQ_EDIT_H
+        + ABOUT_BOT_DIV_GAP
+        + ABOUT_BTN_GAP
+        + ABOUT_BTN_H
+        + ABOUT_BOT_MARGIN;
+    let (outer_w, default_outer_h) = dlg_outer_size(dpi, 444, default_client_h_l);
     let max_outer_h = work_area_h - sc(dpi, 16);
     let excess_px = (default_outer_h - max_outer_h).max(0);
 
-    let avail_author = ABOUT_AUTHOR_EDIT_H - ABOUT_MIN_AUTHOR_H;
     let avail_faq = ABOUT_FAQ_EDIT_H - ABOUT_MIN_FAQ_H;
-    let total_avail = avail_author + avail_faq;
+    let avail_author = ideal_author_h_l - ABOUT_MIN_AUTHOR_H;
+    let total_avail = avail_faq + avail_author;
 
     let shrink_l = if excess_px > 0 && total_avail > 0 {
         let scale = dpi as f32 / 96.0;
@@ -83,12 +132,11 @@ fn compute_about_tab_layout(dpi: u32, work_area_h: i32) -> AboutTabLayout {
         0
     };
 
-    let shrink_author =
-        ((shrink_l * avail_author + total_avail / 2) / total_avail).min(avail_author);
-    let shrink_faq = (shrink_l - shrink_author).min(avail_faq);
+    // 優先壓縮「常見問題」（原本即可捲動），維持「作者的話」完整無卷軸；超矮螢幕才壓縮「作者的話」
+    let shrink_faq = shrink_l.min(avail_faq);
     let shrink_author = (shrink_l - shrink_faq).min(avail_author);
 
-    let author_h_l = ABOUT_AUTHOR_EDIT_H - shrink_author;
+    let author_h_l = ideal_author_h_l - shrink_author;
     let faq_h_l = ABOUT_FAQ_EDIT_H - shrink_faq;
     let faq_lbl_y_l = ABOUT_AUTHOR_EDIT_Y + author_h_l + ABOUT_SEC_GAP;
     let faq_y_l = faq_lbl_y_l + ABOUT_LBL_H + ABOUT_LBL_GAP;
@@ -103,6 +151,7 @@ fn compute_about_tab_layout(dpi: u32, work_area_h: i32) -> AboutTabLayout {
         client_h_l,
         author_y_l: ABOUT_AUTHOR_EDIT_Y,
         author_h_l,
+        author_needs_scroll: author_h_l < ideal_author_h_l,
         faq_lbl_y_l,
         faq_y_l,
         faq_h_l,
@@ -148,7 +197,8 @@ fn switch_settings_tab(dlg: HWND, st: &SettingsState<'_>, tab: usize) {
     unsafe {
         let (wa_x, wa_y, wa_w, wa_h) = monitor_work_area(dlg);
         let (target_h, btn_y) = if tab == 3 {
-            let layout = compute_about_tab_layout(st.dpi, wa_h);
+            let ideal_author_h_l = measure_about_author_height_l(st.lang, st.dpi);
+            let layout = compute_about_tab_layout(st.dpi, wa_h, ideal_author_h_l);
             st.bot_div_y.set(sc(st.dpi, layout.bot_div_y_l));
             let author_edit = GetDlgItem(dlg, ID_SET_ABOUT_AUTHOR);
             if !author_edit.is_null() {
@@ -157,10 +207,16 @@ fn switch_settings_tab(dlg: HWND, st: &SettingsState<'_>, tab: usize) {
                     ptr::null_mut(),
                     sc(st.dpi, 18),
                     sc(st.dpi, layout.author_y_l),
-                    sc(st.dpi, 408),
+                    sc(st.dpi, ABOUT_AUTHOR_EDIT_W),
                     sc(st.dpi, layout.author_h_l),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                ShowScrollBar(
+                    author_edit,
+                    SB_VERT,
+                    if layout.author_needs_scroll { 1 } else { 0 },
+                );
+                apply_multiline_edit_padding(author_edit, st.dpi);
             }
             let faq_lbl = GetDlgItem(dlg, ID_SET_ABOUT_FAQ_LBL);
             if !faq_lbl.is_null() {
@@ -169,7 +225,7 @@ fn switch_settings_tab(dlg: HWND, st: &SettingsState<'_>, tab: usize) {
                     ptr::null_mut(),
                     sc(st.dpi, 18),
                     sc(st.dpi, layout.faq_lbl_y_l),
-                    sc(st.dpi, 408),
+                    sc(st.dpi, ABOUT_AUTHOR_EDIT_W),
                     sc(st.dpi, ABOUT_LBL_H),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
@@ -181,10 +237,11 @@ fn switch_settings_tab(dlg: HWND, st: &SettingsState<'_>, tab: usize) {
                     ptr::null_mut(),
                     sc(st.dpi, 18),
                     sc(st.dpi, layout.faq_y_l),
-                    sc(st.dpi, 408),
+                    sc(st.dpi, ABOUT_AUTHOR_EDIT_W),
                     sc(st.dpi, layout.faq_h_l),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                apply_multiline_edit_padding(faq_edit, st.dpi);
             }
             (layout.outer_h, sc(st.dpi, layout.btn_y_l))
         } else {
@@ -1239,11 +1296,11 @@ where
         dark,
         "STATIC",
         lang.label_loss_alert(),
-        SS_NOPREFIX,
+        SS_NOPREFIX | SS_CENTERIMAGE,
         18,
-        133,
+        130,
         150,
-        22,
+        24,
         0,
         font,
     ));
@@ -1275,11 +1332,11 @@ where
         dark,
         "STATIC",
         lang.loss_alert_hint(),
-        SS_NOPREFIX,
+        SS_NOPREFIX | SS_CENTERIMAGE,
         252,
-        133,
+        130,
         110,
-        22,
+        24,
         0,
         small_font,
     ));
@@ -1511,7 +1568,8 @@ where
         small_font,
     ));
 
-    // 作者的話區塊
+    // 作者的話區塊（依語系與 DPI 動態加高至無卷軸，極矮螢幕才由 switch_settings_tab 降級開卷軸）
+    let init_author_h = measure_about_author_height_l(lang, dpi);
     tab_ctrls[3].push(create_ctrl(
         dlg,
         dpi,
@@ -1521,7 +1579,7 @@ where
         SS_NOPREFIX,
         18,
         ABOUT_AUTHOR_LBL_Y,
-        408,
+        ABOUT_AUTHOR_EDIT_W,
         ABOUT_LBL_H,
         ID_SET_ABOUT_AUTHOR_LBL,
         font_semi,
@@ -1535,25 +1593,16 @@ where
         ABOUT_AUTHOR_EDIT_STYLE,
         18,
         ABOUT_AUTHOR_EDIT_Y,
-        408,
-        ABOUT_AUTHOR_EDIT_H,
+        ABOUT_AUTHOR_EDIT_W,
+        init_author_h,
         ID_SET_ABOUT_AUTHOR,
         small_font,
     );
-    let margin_px = sc(dpi, 8) as usize;
-    let margins = (margin_px << 16) | (margin_px & 0xFFFF);
-    unsafe {
-        SendMessageW(
-            author_edit,
-            EM_SETMARGINS_MSG,
-            EC_LEFTMARGIN_FLAG | EC_RIGHTMARGIN_FLAG,
-            margins as LPARAM,
-        );
-    }
+    apply_multiline_edit_padding(author_edit, dpi);
     tab_ctrls[3].push(author_edit);
 
     // 常見問題區塊（可垂直捲動）
-    let init_faq_lbl_y = ABOUT_AUTHOR_EDIT_Y + ABOUT_AUTHOR_EDIT_H + ABOUT_SEC_GAP;
+    let init_faq_lbl_y = ABOUT_AUTHOR_EDIT_Y + init_author_h + ABOUT_SEC_GAP;
     tab_ctrls[3].push(create_ctrl(
         dlg,
         dpi,
@@ -1563,7 +1612,7 @@ where
         SS_NOPREFIX,
         18,
         init_faq_lbl_y,
-        408,
+        ABOUT_AUTHOR_EDIT_W,
         ABOUT_LBL_H,
         ID_SET_ABOUT_FAQ_LBL,
         font_semi,
@@ -1577,19 +1626,12 @@ where
         WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_READONLY_STYLE | WS_TABSTOP,
         18,
         init_faq_lbl_y + ABOUT_LBL_H + ABOUT_LBL_GAP,
-        408,
+        ABOUT_AUTHOR_EDIT_W,
         ABOUT_FAQ_EDIT_H,
         ID_SET_ABOUT_FAQ,
         small_font,
     );
-    unsafe {
-        SendMessageW(
-            faq_edit,
-            EM_SETMARGINS_MSG,
-            EC_LEFTMARGIN_FLAG | EC_RIGHTMARGIN_FLAG,
-            margins as LPARAM,
-        );
-    }
+    apply_multiline_edit_padding(faq_edit, dpi);
     tab_ctrls[3].push(faq_edit);
 
     // 底部操作按鈕（跨分頁固定顯示）
@@ -1696,27 +1738,29 @@ mod tests {
 
     #[test]
     fn about_tab_fits_192dpi_work_area_and_clamps_compact_screens() {
-        // 192 DPI (200%) @ 1080p 工作區 984px：預設邏輯高度 <= 416、外框總高 <= 960（實際 < 920）
-        let layout_192 = compute_about_tab_layout(192, 984);
-        assert!(
-            layout_192.client_h_l <= 416,
-            "192 DPI 關於分頁邏輯高度應 <= 416，實際 {}",
-            layout_192.client_h_l
-        );
-        assert!(
-            layout_192.outer_h <= 960,
-            "192 DPI 外框高度應 <= 960px，實際 {}",
-            layout_192.outer_h
-        );
-        assert!(
-            layout_192.outer_h < 920,
-            "192 DPI 外框高度應 < 920px 留有餘裕，實際 {}",
-            layout_192.outer_h
-        );
-        assert!(layout_192.btn_y_l + ABOUT_BTN_H < layout_192.client_h_l);
+        // 192 DPI (200%) @ 1080p 工作區 984px：4 語系皆須完整顯示「作者的話」無卷軸且不超出工作區
+        for lang in [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
+            let ideal_h = measure_about_author_height_l(lang, 192);
+            let layout_192 = compute_about_tab_layout(192, 984, ideal_h);
+            assert!(
+                layout_192.outer_h <= 984 - sc(192, 16),
+                "192 DPI {:?} 外框高度應 <= 952px，實際 {}",
+                lang,
+                layout_192.outer_h
+            );
+            assert!(
+                !layout_192.author_needs_scroll,
+                "192 DPI {:?} 作者的話應完整顯示無卷軸 (ideal={}, actual={})",
+                lang, ideal_h, layout_192.author_h_l
+            );
+            assert_eq!(layout_192.author_h_l, ideal_h);
+            assert!(layout_192.faq_h_l >= ABOUT_MIN_FAQ_H);
+            assert!(layout_192.btn_y_l + ABOUT_BTN_H < layout_192.client_h_l);
+        }
 
         // 240 DPI (250%) @ 1080p 工作區 984px：須觸發動態壓縮並使外框 <= wa_h - sc(240, 16)
-        let layout_240 = compute_about_tab_layout(240, 984);
+        let ideal_240 = measure_about_author_height_l(Lang::ZhTw, 240);
+        let layout_240 = compute_about_tab_layout(240, 984, ideal_240);
         assert!(
             layout_240.outer_h <= 984 - sc(240, 16),
             "240 DPI 應壓縮至工作區安全高度內: outer_h={} > {}",
@@ -1730,18 +1774,29 @@ mod tests {
         assert!(layout_240.faq_y_l + layout_240.faq_h_l < layout_240.bot_div_y_l);
         assert!(layout_240.bot_div_y_l < layout_240.btn_y_l);
         assert!(layout_240.btn_y_l + ABOUT_BTN_H < layout_240.client_h_l);
+        assert_eq!(
+            layout_240.author_needs_scroll,
+            layout_240.author_h_l < ideal_240
+        );
 
         // 168 DPI (175%) @ 768p 矮工作區 720px：須觸發動態壓縮並保留完整按鈕空間
-        let layout_168 = compute_about_tab_layout(168, 720);
+        let ideal_168 = measure_about_author_height_l(Lang::En, 168);
+        let layout_168 = compute_about_tab_layout(168, 720, ideal_168);
         assert!(
             layout_168.outer_h <= 720 - sc(168, 16),
             "168 DPI 矮螢幕應壓縮至工作區安全高度內: outer_h={} > {}",
             layout_168.outer_h,
             720 - sc(168, 16)
         );
+        assert!(layout_168.author_needs_scroll);
         assert!(layout_168.btn_y_l + ABOUT_BTN_H < layout_168.client_h_l);
 
-        // P1-12：作者的話唯讀多行編輯框須含 WS_TABSTOP 供純鍵盤焦點進入捲動
+        // P1-12：作者的話唯讀多行編輯框預設無 WS_VSCROLL，且維持 WS_TABSTOP 供純鍵盤焦點進入
+        assert_eq!(
+            ABOUT_AUTHOR_EDIT_STYLE & WS_VSCROLL,
+            0,
+            "ID_SET_ABOUT_AUTHOR 預設不應帶 WS_VSCROLL"
+        );
         assert_ne!(
             ABOUT_AUTHOR_EDIT_STYLE & WS_TABSTOP,
             0,

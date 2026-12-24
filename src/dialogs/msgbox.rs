@@ -367,16 +367,7 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         0,
         font_sm,
     );
-    let margin_px = sc(dpi, 8) as usize;
-    let margins = (margin_px << 16) | (margin_px & 0xFFFF);
-    unsafe {
-        SendMessageW(
-            ed_err,
-            EM_SETMARGINS_MSG,
-            EC_LEFTMARGIN_FLAG | EC_RIGHTMARGIN_FLAG,
-            margins as LPARAM,
-        );
-    }
+    apply_multiline_edit_padding(ed_err, dpi);
 
     // 底部：複製錯誤 / 重新整理 / 關閉
     create_ctrl(
@@ -1456,6 +1447,22 @@ mod tests {
                     dpi,
                     lang,
                     cw
+                );
+
+                // 10b) 設定 → 關於「作者的話」動態高度須完整容納文字 + 上下內距（無卷軸）
+                let author_h_l = super::settings::measure_about_author_height_l(lang, dpi);
+                let author_text_w = sc(dpi, 408) - sc(dpi, 16) - 4;
+                let (_, author_text_h) =
+                    measure(lang, dpi, 12, author_text_w, lang.about_author_body());
+                let author_inner_h = sc(dpi, author_h_l) - sc(dpi, 10) - 2;
+                check!(
+                    author_text_h <= author_inner_h,
+                    "about_author_body 溢高 @{}dpi {:?}: text={} > inner={} (h_l={})",
+                    dpi,
+                    lang,
+                    author_text_h,
+                    author_inner_h,
+                    author_h_l
                 );
             }
         }

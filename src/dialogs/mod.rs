@@ -37,15 +37,18 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, FillRect, GetDC, GetStockObject, HBRUSH, HDC, HFONT, InvalidateRect,
-    NULL_BRUSH, OPAQUE, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    DrawTextW, EndPaint, FillRect, GetDC, GetStockObject, GetTextMetricsW, GetWindowDC, HBRUSH,
+    HDC, HFONT, InvalidateRect, NULL_BRUSH, OPAQUE, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon,
+    RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, RoundRect, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
+use windows_sys::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ShowScrollBar,
+};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, IsWindowEnabled, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
@@ -54,13 +57,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetDlgCtrlID, GetDlgItem, GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, IsWindow,
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RemovePropW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
-    WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    PostQuitMessage, RegisterClassW, RemovePropW, SB_VERT, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND,
+    WM_KILLFOCUS, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_PAINT,
+    WM_SETFOCUS, WM_SETFONT, WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_DLG_ASYNC: u32 = WM_APP + 10;
@@ -78,6 +82,7 @@ const LBN_DBLCLK: u16 = 2;
 const LBN_SELCHANGE: u16 = 1;
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 const SS_ENDELLIPSIS: u32 = 0x0000_4000;
+const SS_CENTERIMAGE: u32 = 0x0000_0200;
 const SS_NOPREFIX: u32 = 0x0000_0080;
 const BS_MULTILINE: u32 = 0x0000_2000;
 const ES_MULTILINE_STYLE: u32 = 0x0004;
@@ -85,9 +90,11 @@ const ES_AUTOVSCROLL: u32 = 0x0040;
 const ES_READONLY_STYLE: u32 = 0x0800;
 const WS_HSCROLL: u32 = 0x0010_0000;
 const LB_SETHORIZONTALEXTENT: u32 = 0x0194;
+const EM_SETRECT_MSG: u32 = 0x00B3;
 const EM_SETMARGINS_MSG: u32 = 0x00D3;
 const EC_LEFTMARGIN_FLAG: usize = 0x0001;
 const EC_RIGHTMARGIN_FLAG: usize = 0x0002;
+const HTCLIENT_VAL: LRESULT = 1;
 
 /// 套用 Windows 10/11 原生深色控制項主題（按鈕、下拉選單與捲軸）
 fn apply_ctrl_theme(ctrl: HWND, dark: bool, class: &str) {
@@ -506,6 +513,232 @@ fn set_checked(hwnd: HWND, id: i32, checked: bool) {
     }
 }
 
+struct SingleEditPad {
+    orig_proc: isize,
+    dark: bool,
+    pad_x: i32,
+    pad_y: i32,
+}
+
+fn edit_pad_prop() -> *const u16 {
+    static PROP: OnceLock<Vec<u16>> = OnceLock::new();
+    PROP.get_or_init(|| to_wide("StockTW_SingleEditPad"))
+        .as_ptr()
+}
+
+fn measure_font_line_height(font: HFONT, fallback_px: i32) -> i32 {
+    if font.is_null() {
+        return fallback_px;
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        if dc.is_null() {
+            return fallback_px;
+        }
+        let old = SelectObject(dc, font as _);
+        let mut tm: TEXTMETRICW = std::mem::zeroed();
+        let ok = GetTextMetricsW(dc, &mut tm) != 0;
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        if ok && tm.tmHeight > 0 {
+            tm.tmHeight
+        } else {
+            fallback_px
+        }
+    }
+}
+
+/// 單行 EDIT 子類化：透過 WM_NCCALCSIZE / WM_NCPAINT 讓文字在輸入框內垂直置中並具左右內距，
+/// 同時保持原生單行 EDIT 行為（Tab、Enter、IME、ES_AUTOHSCROLL）。
+unsafe extern "system" fn single_line_edit_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let raw = unsafe { GetPropW(hwnd, edit_pad_prop()) } as *mut SingleEditPad;
+    if raw.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let orig_proc = unsafe { (*raw).orig_proc };
+    let dark = unsafe { (*raw).dark };
+    let pad_x = unsafe { (*raw).pad_x };
+    let pad_y = unsafe { (*raw).pad_y };
+    let border = 1i32;
+
+    match msg {
+        WM_NCCALCSIZE => {
+            if lparam != 0 {
+                // wparam==0 時 lparam 為 *mut RECT；wparam!=0 時為 *mut NCCALCSIZE_PARAMS（首欄位即 rgrc[0]: RECT）
+                let rc = unsafe { &mut *(lparam as *mut RECT) };
+                let avail_w = (rc.right - rc.left - 2 * border).max(0);
+                let avail_h = (rc.bottom - rc.top - 2 * border).max(0);
+                let inset_x = border + pad_x.min(avail_w / 3);
+                let inset_y = border + pad_y.min(avail_h / 2);
+                rc.left += inset_x;
+                rc.right = (rc.right - inset_x).max(rc.left);
+                rc.top += inset_y;
+                rc.bottom = (rc.bottom - inset_y).max(rc.top);
+            }
+            0
+        }
+        WM_NCPAINT => unsafe {
+            let hdc = GetWindowDC(hwnd);
+            if !hdc.is_null() {
+                let mut wr: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut wr);
+                let w = wr.right - wr.left;
+                let h = wr.bottom - wr.top;
+                let focused = GetFocus() == hwnd;
+                let border_col = if focused {
+                    if dark {
+                        rgb(88, 162, 248)
+                    } else {
+                        rgb(46, 125, 232)
+                    }
+                } else if dark {
+                    rgb(96, 108, 128)
+                } else {
+                    rgb(176, 184, 198)
+                };
+                let bg_col = if dark {
+                    rgb(35, 42, 56)
+                } else {
+                    rgb(255, 255, 255)
+                };
+
+                // 繪製外框四邊（1px）
+                let bdr_br = CreateSolidBrush(border_col);
+                let top_b = RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: border,
+                };
+                let bot_b = RECT {
+                    left: 0,
+                    top: (h - border).max(0),
+                    right: w,
+                    bottom: h,
+                };
+                let left_b = RECT {
+                    left: 0,
+                    top: border,
+                    right: border,
+                    bottom: (h - border).max(border),
+                };
+                let right_b = RECT {
+                    left: (w - border).max(0),
+                    top: border,
+                    right: w,
+                    bottom: (h - border).max(border),
+                };
+                FillRect(hdc, &top_b, bdr_br);
+                FillRect(hdc, &bot_b, bdr_br);
+                FillRect(hdc, &left_b, bdr_br);
+                FillRect(hdc, &right_b, bdr_br);
+                DeleteObject(bdr_br as _);
+
+                // 以輸入框底色填滿邊框與客戶區之間的上下左右內距帶
+                let avail_w = (w - 2 * border).max(0);
+                let avail_h = (h - 2 * border).max(0);
+                let px = pad_x.min(avail_w / 3);
+                let py = pad_y.min(avail_h / 2);
+                let bg_br = CreateSolidBrush(bg_col);
+                if py > 0 {
+                    let top_p = RECT {
+                        left: border,
+                        top: border,
+                        right: (w - border).max(border),
+                        bottom: border + py,
+                    };
+                    let bot_p = RECT {
+                        left: border,
+                        top: (h - border - py).max(border),
+                        right: (w - border).max(border),
+                        bottom: (h - border).max(border),
+                    };
+                    FillRect(hdc, &top_p, bg_br);
+                    FillRect(hdc, &bot_p, bg_br);
+                }
+                if px > 0 {
+                    let left_p = RECT {
+                        left: border,
+                        top: border,
+                        right: border + px,
+                        bottom: (h - border).max(border),
+                    };
+                    let right_p = RECT {
+                        left: (w - border - px).max(border),
+                        top: border,
+                        right: (w - border).max(border),
+                        bottom: (h - border).max(border),
+                    };
+                    FillRect(hdc, &left_p, bg_br);
+                    FillRect(hdc, &right_p, bg_br);
+                }
+                DeleteObject(bg_br as _);
+                ReleaseDC(hwnd, hdc);
+            }
+            0
+        },
+        WM_NCHITTEST => HTCLIENT_VAL,
+        WM_SETFOCUS | WM_KILLFOCUS => unsafe {
+            let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(orig_proc);
+            let res = CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam);
+            RedrawWindow(
+                hwnd,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_FRAME | RDW_INVALIDATE,
+            );
+            res
+        },
+        WM_NCDESTROY => unsafe {
+            RemovePropW(hwnd, edit_pad_prop());
+            drop(Box::from_raw(raw));
+            let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(orig_proc);
+            CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam)
+        },
+        _ => unsafe {
+            let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(orig_proc);
+            CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam)
+        },
+    }
+}
+
+/// 多行 EDIT 套用上下左右內距（避免文字貼齊上框線與左右邊框）
+fn apply_multiline_edit_padding(ctrl: HWND, dpi: u32) {
+    if ctrl.is_null() {
+        return;
+    }
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(ctrl, &mut rc);
+        let pad_x = sc(dpi, 8);
+        let pad_y = sc(dpi, 5);
+        if rc.right - rc.left > pad_x * 2 && rc.bottom - rc.top > pad_y * 2 {
+            rc.left += pad_x;
+            rc.right -= pad_x;
+            rc.top += pad_y;
+            rc.bottom -= pad_y;
+            SendMessageW(ctrl, EM_SETRECT_MSG, 0, &rc as *const RECT as LPARAM);
+        } else {
+            let margin_px = pad_x as usize;
+            let margins = (margin_px << 16) | (margin_px & 0xFFFF);
+            SendMessageW(
+                ctrl,
+                EM_SETMARGINS_MSG,
+                EC_LEFTMARGIN_FLAG | EC_RIGHTMARGIN_FLAG,
+                margins as LPARAM,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_ctrl(
     parent: HWND,
@@ -525,11 +758,19 @@ fn create_ctrl(
         let hinst = GetModuleHandleW(ptr::null());
         let wc = to_wide(class);
         let wt = to_wide(text);
+        let is_single_line_edit =
+            class.eq_ignore_ascii_case("EDIT") && (style & ES_MULTILINE_STYLE) == 0;
+        // 單行 EDIT 由 single_line_edit_wndproc 自繪 1px 外框與內距，移除 WS_BORDER 避免 ComCtl32 重複繪製內框線
+        let create_style = if is_single_line_edit {
+            style & !WS_BORDER
+        } else {
+            style
+        };
         let ctrl = CreateWindowExW(
             0,
             wc.as_ptr(),
             wt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | style,
+            WS_CHILD | WS_VISIBLE | create_style,
             sc(dpi, x),
             sc(dpi, y),
             sc(dpi, w),
@@ -557,6 +798,42 @@ fn create_ctrl(
                 );
                 if orig != 0 {
                     SetPropW(ctrl, btn_orig_proc_prop(), orig as _);
+                }
+            }
+            if is_single_line_edit {
+                // 清空 EDIT 內建左右 margin，改由 WM_NCCALCSIZE 的 pad_x 精準控制左右留白
+                SendMessageW(
+                    ctrl,
+                    EM_SETMARGINS_MSG,
+                    EC_LEFTMARGIN_FLAG | EC_RIGHTMARGIN_FLAG,
+                    0,
+                );
+                let ctrl_h_px = sc(dpi, h);
+                let line_h = measure_font_line_height(font, sc(dpi, 15));
+                let pad_y = ((ctrl_h_px - 2 - line_h) / 2).max(0);
+                let pad_x = sc(dpi, 4).max(3);
+                let orig = SetWindowLongPtrW(
+                    ctrl,
+                    GWLP_WNDPROC,
+                    single_line_edit_wndproc as *const () as usize as isize,
+                );
+                if orig != 0 {
+                    let state = Box::new(SingleEditPad {
+                        orig_proc: orig,
+                        dark,
+                        pad_x,
+                        pad_y,
+                    });
+                    SetPropW(ctrl, edit_pad_prop(), Box::into_raw(state) as _);
+                    SetWindowPos(
+                        ctrl,
+                        ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
                 }
             }
         }
