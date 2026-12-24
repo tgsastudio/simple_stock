@@ -742,7 +742,6 @@ impl AppState {
             let divider_col = ctx.divider_col;
             let text_primary = ctx.text_primary;
             let text_muted = ctx.text_muted;
-            let pill_hover = ctx.pill_hover;
             let accent_blue = ctx.accent_blue;
 
             if !ctx.is_compact {
@@ -894,8 +893,10 @@ impl AppState {
                 return y + rows * cell_h + (rows - 1).max(0) * gap_y + self.sc(6);
             }
 
-            // 浮動模式：單行精簡圓角條
-            let bar_h = self.sc(24);
+            // 浮動模式：精簡圓角框（台股 1 排 2 檔，美股直接 2 排 4 檔，無向右切換鈕）
+            let rows = specs.len().div_ceil(2) as i32;
+            let row_h = if rows > 1 { self.sc(22) } else { self.sc(24) };
+            let bar_h = rows * row_h;
             let bar_r = RECT {
                 left: pad,
                 top: y,
@@ -904,163 +905,133 @@ impl AppState {
             };
             draw_round_box(mem_dc, &bar_r, card_col, card_border, self.sc(6));
 
-            let has_pager = specs.len() > 2;
-            let pager_w = if has_pager { self.sc(18) } else { 0 };
-            let content_right = bar_r.right - pager_w;
-
-            let start = if has_pager {
-                (self.floating_us_index_page % 2) * 2
-            } else {
-                0
-            };
-            let end = (start + 2).min(specs.len());
-            let visible_count = end.saturating_sub(start);
-            let content_w = (content_right - bar_r.left).max(1);
+            let content_w = (bar_r.right - bar_r.left).max(1);
             let mid_x = bar_r.left + content_w / 2;
 
-            for (slot, spec) in specs[start..end].iter().enumerate() {
-                let actual_idx = start + slot;
-                let (slot_l, slot_r) = if visible_count == 1 {
-                    (bar_r.left, content_right)
-                } else if slot == 0 {
-                    (bar_r.left, mid_x)
-                } else {
-                    (mid_x, content_right)
-                };
+            for row in 0..rows {
+                let start = (row as usize) * 2;
+                let end = (start + 2).min(specs.len());
+                let visible_count = end.saturating_sub(start);
+                let row_top = bar_r.top + row * row_h;
+                let row_bot = row_top + row_h;
 
-                let hit_r = RECT {
-                    left: slot_l,
-                    top: bar_r.top,
-                    right: slot_r,
-                    bottom: bar_r.bottom,
-                };
-                if hover_target == Some(HitTarget::MarketIndex(actual_idx)) {
-                    let hov_r = RECT {
-                        left: slot_l + 1,
-                        top: bar_r.top + 1,
-                        right: slot_r - 1,
-                        bottom: bar_r.bottom - 1,
+                for (slot, spec) in specs[start..end].iter().enumerate() {
+                    let actual_idx = start + slot;
+                    let (slot_l, slot_r) = if visible_count == 1 {
+                        (bar_r.left, bar_r.right)
+                    } else if slot == 0 {
+                        (bar_r.left, mid_x)
+                    } else {
+                        (mid_x, bar_r.right)
                     };
-                    draw_round_box(mem_dc, &hov_r, card_hover, card_hover, self.sc(5));
-                }
-                hits.push(HitRect {
-                    rect: hit_r,
-                    target: HitTarget::MarketIndex(actual_idx),
-                });
 
-                let inner_pad = self.sc(6);
-                let cell_l = slot_l + inner_pad;
-                let cell_r = (slot_r - inner_pad).max(cell_l);
-                let avail_w = (cell_r - cell_l).max(0);
-                let short_name = lang.index_name_short(spec.id);
-                let name_w = measure_text_width_gdi(mem_dc, short_name, self.fonts.xs);
-                let gap = self.sc(4);
-
-                let (val_str, val_col) = if let Some(q) = self.indices.get(spec.id) {
-                    let col = if q.change.abs() < 1e-6 {
-                        text_muted
-                    } else {
-                        self.price_color(market, q.change)
+                    let hit_r = RECT {
+                        left: slot_l,
+                        top: row_top,
+                        right: slot_r,
+                        bottom: row_bot,
                     };
-                    let pct = norm_zero_pct(q.change_percent);
-                    let pct_sign = if pct > 0.0 { "+" } else { "" };
-                    let pct_only = format!("{pct_sign}{pct:.2}%");
-                    let full_val = if q.price.is_finite() {
-                        format!("{} {pct_only}", format_number(q.price, 0))
-                    } else {
-                        pct_only.clone()
-                    };
-                    let full_w = measure_text_width_gdi(mem_dc, &full_val, self.fonts.xs);
-                    if name_w + gap + full_w <= avail_w {
-                        (full_val, col)
-                    } else {
-                        (pct_only, col)
+                    if hover_target == Some(HitTarget::MarketIndex(actual_idx)) {
+                        let hov_r = RECT {
+                            left: slot_l + 1,
+                            top: row_top + 1,
+                            right: slot_r - 1,
+                            bottom: row_bot - 1,
+                        };
+                        draw_round_box(mem_dc, &hov_r, card_hover, card_hover, self.sc(5));
                     }
-                } else {
-                    ("--".to_string(), text_muted)
-                };
+                    hits.push(HitRect {
+                        rect: hit_r,
+                        target: HitTarget::MarketIndex(actual_idx),
+                    });
 
-                let max_val_w = (avail_w - self.sc(20)).max(avail_w / 2);
-                let val_w = fit_text_width(mem_dc, &val_str, &[self.fonts.xs], max_val_w);
-                let val_r = RECT {
-                    left: (cell_r - val_w).max(cell_l),
-                    top: bar_r.top,
-                    right: cell_r,
-                    bottom: bar_r.bottom,
-                };
-                draw_text_fit(
-                    mem_dc,
-                    &val_str,
-                    &val_r,
-                    val_col,
-                    &[self.fonts.xs],
-                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
-                );
+                    let inner_pad = self.sc(6);
+                    let cell_l = slot_l + inner_pad;
+                    let cell_r = (slot_r - inner_pad).max(cell_l);
+                    let avail_w = (cell_r - cell_l).max(0);
+                    let short_name = lang.index_name_short(spec.id);
+                    let name_w = measure_text_width_gdi(mem_dc, short_name, self.fonts.xs);
+                    let gap = self.sc(4);
 
-                let name_r = RECT {
-                    left: cell_l,
-                    top: bar_r.top,
-                    right: (val_r.left - gap).max(cell_l),
-                    bottom: bar_r.bottom,
-                };
-                draw_text(
-                    mem_dc,
-                    short_name,
-                    &name_r,
-                    self.fonts.xs,
-                    text_primary,
-                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
-                );
-            }
-
-            let div_pen = CreatePen(PS_SOLID, 1, divider_col);
-            let old_p = SelectObject(mem_dc, div_pen as _);
-            let div_top = bar_r.top + self.sc(4);
-            let div_bot = bar_r.bottom - self.sc(4);
-            if visible_count == 2 {
-                MoveToEx(mem_dc, mid_x, div_top, ptr::null_mut());
-                LineTo(mem_dc, mid_x, div_bot);
-            }
-            if has_pager {
-                MoveToEx(mem_dc, content_right, div_top, ptr::null_mut());
-                LineTo(mem_dc, content_right, div_bot);
-            }
-            SelectObject(mem_dc, old_p);
-            DeleteObject(div_pen as _);
-
-            if has_pager {
-                let pager_r = RECT {
-                    left: content_right,
-                    top: bar_r.top,
-                    right: bar_r.right,
-                    bottom: bar_r.bottom,
-                };
-                let is_pager_hov = hover_target == Some(HitTarget::ToggleFloatingIndexPage);
-                if is_pager_hov {
-                    let hov_r = RECT {
-                        left: content_right + 1,
-                        top: bar_r.top + 1,
-                        right: bar_r.right - 1,
-                        bottom: bar_r.bottom - 1,
-                    };
-                    draw_round_box(mem_dc, &hov_r, pill_hover, pill_hover, self.sc(4));
-                }
-                draw_text(
-                    mem_dc,
-                    "›",
-                    &pager_r,
-                    self.fonts.small,
-                    if is_pager_hov {
-                        text_primary
+                    let (val_str, val_col) = if let Some(q) = self.indices.get(spec.id) {
+                        let col = if q.change.abs() < 1e-6 {
+                            text_muted
+                        } else {
+                            self.price_color(market, q.change)
+                        };
+                        let pct = norm_zero_pct(q.change_percent);
+                        let pct_sign = if pct > 0.0 { "+" } else { "" };
+                        let pct_only = format!("{pct_sign}{pct:.2}%");
+                        let full_val = if q.price.is_finite() {
+                            format!("{} {pct_only}", format_number(q.price, 0))
+                        } else {
+                            pct_only.clone()
+                        };
+                        let full_w = measure_text_width_gdi(mem_dc, &full_val, self.fonts.xs);
+                        if name_w + gap + full_w <= avail_w {
+                            (full_val, col)
+                        } else {
+                            (pct_only, col)
+                        }
                     } else {
-                        text_muted
-                    },
-                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
-                );
-                hits.push(HitRect {
-                    rect: pager_r,
-                    target: HitTarget::ToggleFloatingIndexPage,
-                });
+                        ("--".to_string(), text_muted)
+                    };
+
+                    let max_val_w = (avail_w - self.sc(20)).max(avail_w / 2);
+                    let val_w = fit_text_width(mem_dc, &val_str, &[self.fonts.xs], max_val_w);
+                    let val_r = RECT {
+                        left: (cell_r - val_w).max(cell_l),
+                        top: row_top,
+                        right: cell_r,
+                        bottom: row_bot,
+                    };
+                    draw_text_fit(
+                        mem_dc,
+                        &val_str,
+                        &val_r,
+                        val_col,
+                        &[self.fonts.xs],
+                        DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                    );
+
+                    let name_r = RECT {
+                        left: cell_l,
+                        top: row_top,
+                        right: (val_r.left - gap).max(cell_l),
+                        bottom: row_bot,
+                    };
+                    draw_text(
+                        mem_dc,
+                        short_name,
+                        &name_r,
+                        self.fonts.xs,
+                        text_primary,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                    );
+                }
+
+                // 該排有 2 檔時繪製垂直中線
+                if visible_count == 2 {
+                    let div_pen = CreatePen(PS_SOLID, 1, divider_col);
+                    let old_p = SelectObject(mem_dc, div_pen as _);
+                    MoveToEx(mem_dc, mid_x, row_top + self.sc(4), ptr::null_mut());
+                    LineTo(mem_dc, mid_x, row_bot - self.sc(4));
+                    SelectObject(mem_dc, old_p);
+                    DeleteObject(div_pen as _);
+                }
+            }
+
+            // 多排時於排與排之間繪製水平分隔線
+            if rows > 1 {
+                let div_pen = CreatePen(PS_SOLID, 1, divider_col);
+                let old_p = SelectObject(mem_dc, div_pen as _);
+                for row in 1..rows {
+                    let sep_y = bar_r.top + row * row_h;
+                    MoveToEx(mem_dc, bar_r.left + self.sc(6), sep_y, ptr::null_mut());
+                    LineTo(mem_dc, bar_r.right - self.sc(6), sep_y);
+                }
+                SelectObject(mem_dc, old_p);
+                DeleteObject(div_pen as _);
             }
 
             y + bar_h + self.sc(6)

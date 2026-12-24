@@ -674,11 +674,6 @@ pub(super) unsafe extern "system" fn main_wndproc(
                         show_save_failed_alert(hwnd, dark, lang, &err);
                     }
                 }
-                Some(HitTarget::ToggleFloatingIndexPage) => {
-                    let mut st = cell.borrow_mut();
-                    st.floating_us_index_page = (st.floating_us_index_page + 1) % 2;
-                    st.repaint();
-                }
                 Some(HitTarget::MarketIndex(idx)) => {
                     let index_args = {
                         let st = cell.borrow();
