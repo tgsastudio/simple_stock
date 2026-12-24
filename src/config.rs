@@ -406,7 +406,41 @@ impl AppConfig {
             }
         };
         fs::copy(path, &target).ok()?;
+        Self::prune_old_backups(path, &target);
         Some(target)
+    }
+
+    /// 僅保留最新 `MAX_CORRUPTED_BACKUPS` 份損毀備份（不動 `config.dat` 本身，亦絕不刪除剛建立的備份）
+    fn prune_old_backups(path: &Path, keep: &Path) {
+        const MAX_CORRUPTED_BACKUPS: usize = 10;
+        let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let prefix = format!("{file_name}.");
+        let Ok(entries) = fs::read_dir(parent) else {
+            return;
+        };
+        let mut backups: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !(name.starts_with(&prefix) && name.ends_with(".bak")) {
+                    return None;
+                }
+                let meta = e.metadata().ok()?;
+                let ts = meta.created().or_else(|_| meta.modified()).ok()?;
+                Some((ts, e.path()))
+            })
+            .collect();
+        if backups.len() <= MAX_CORRUPTED_BACKUPS {
+            return;
+        }
+        backups.sort();
+        let excess = backups.len() - MAX_CORRUPTED_BACKUPS;
+        for (_, p) in backups.into_iter().filter(|(_, p)| p != keep).take(excess) {
+            let _ = fs::remove_file(p);
+        }
     }
 
     /// 讀取失敗或備份失敗時，一律拒絕覆寫既有設定檔；僅「內容損壞且已成功備份」允許重建。
@@ -618,6 +652,41 @@ mod tests {
         assert_ne!(bak1, bak2);
         assert_eq!(fs::read(&bak1).unwrap(), b"corrupted-v1");
         assert_eq!(fs::read(&bak2).unwrap(), b"corrupted-v2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_corrupted_file_prunes_to_cap_and_keeps_original_and_newest() {
+        let dir =
+            std::env::temp_dir().join(format!("stock_tw_cfg_bak_cap_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("config.dat");
+        // 無關檔案不可被清理
+        fs::write(dir.join("config.dat.tmp"), b"tmp").unwrap();
+        fs::write(dir.join("other.bak"), b"other").unwrap();
+
+        let mut last = None;
+        for i in 0..15 {
+            fs::write(&src, format!("corrupted-{i}")).unwrap();
+            last = AppConfig::backup_corrupted_file(&src);
+            assert!(last.is_some(), "backup {i} failed");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let count = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("config.dat.") && n.ends_with(".bak")
+            })
+            .count();
+        assert_eq!(count, 10, "backups must be capped at 10");
+        assert!(src.exists(), "original file must not be deleted");
+        assert!(last.unwrap().exists(), "newest backup must be kept");
+        assert!(dir.join("config.dat.tmp").exists());
+        assert!(dir.join("other.bak").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -206,7 +206,7 @@ pub fn sanitize_symbol(raw: &str) -> String {
     }
 }
 
-fn is_timeout_error(t: &ureq::Transport) -> bool {
+pub(crate) fn is_timeout_error(t: &ureq::Transport) -> bool {
     if t.to_string().to_ascii_lowercase().contains("timed out") {
         return true;
     }

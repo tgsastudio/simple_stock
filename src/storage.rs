@@ -58,6 +58,7 @@ mod dpapi {
 
     pub fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, SaveError> {
         let cb_in = u32::try_from(plaintext.len()).map_err(|_| SaveError::InputTooLarge)?;
+        // DPAPI 對輸入 blob 僅讀取不寫入，`*mut` 強轉只為符合 FFI 簽章
         let in_blob = DataBlob {
             cb_data: cb_in,
             pb_data: plaintext.as_ptr() as *mut u8,
@@ -280,7 +281,9 @@ pub fn write_encrypted(path: &Path, plaintext: &[u8]) -> Result<(), SaveError> {
             }
         }
     }
-    Ok(())
+    // 迴圈最後一次（attempt == 3）必定 return；此處僅為型別完整性，不會視為成功
+    let _ = fs::remove_file(&tmp_path);
+    Err(SaveError::RenameFailed("retry exhausted".to_string()))
 }
 
 #[cfg(test)]

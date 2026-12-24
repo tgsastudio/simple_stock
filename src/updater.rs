@@ -2,7 +2,7 @@
 //! 連線查詢 `tgsastudio/simple_stock` 最新 Release 版本並與目前版本比對。
 
 use crate::i18n::UpdateError;
-use crate::quote::{MAX_JSON_RESPONSE_BYTES, build_agent, read_json_limited};
+use crate::quote::{MAX_JSON_RESPONSE_BYTES, build_agent, is_timeout_error, read_json_limited};
 use crate::win32_util::open_url_in_browser;
 use serde_json::Value;
 
@@ -73,6 +73,8 @@ pub struct UpdateCheckResult {
     pub has_update: bool,
 }
 
+/// 僅解析 `major.minor.patch` 三段數字；預發行後綴（如 `-rc1`）與第 4 段以後會被忽略。
+/// 本專案發布版本號固定為 `X.Y.Z`，故不比較預發行標籤。
 fn parse_semver(s: &str) -> (u32, u32, u32) {
     let clean = s.trim().trim_start_matches(['v', 'V']);
     let mut parts = clean.split('.').map(|p| {
@@ -144,7 +146,7 @@ pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, Upd
         }
         Err(ureq::Error::Status(code, _)) => return Err(UpdateError::HttpStatus(code)),
         Err(ureq::Error::Transport(t)) => {
-            if t.to_string().to_ascii_lowercase().contains("timed out") {
+            if is_timeout_error(&t) {
                 return Err(UpdateError::Timeout);
             }
             return Err(UpdateError::Network);
