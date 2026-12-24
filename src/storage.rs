@@ -335,4 +335,40 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_transient_win_io_error_codes() {
+        for code in [5, 32, 33] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(
+                is_transient_win_io_error(&err),
+                "expected code {code} to be transient"
+            );
+        }
+        for code in [2, 3, 87, 183] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(
+                !is_transient_win_io_error(&err),
+                "expected code {code} not to be transient"
+            );
+        }
+    }
+
+    #[test]
+    fn test_write_encrypted_cleans_up_temp_on_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("stock_tw_storage_fail_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target_as_dir = dir.join("config.dat");
+        fs::create_dir_all(&target_as_dir).unwrap();
+
+        let res = write_encrypted(&target_as_dir, br#"{"x":1}"#);
+        assert!(matches!(res, Err(SaveError::RenameFailed(_))));
+        assert!(
+            !target_as_dir.with_extension("dat.tmp").exists(),
+            "temp file must be cleaned up when atomic replace fails"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

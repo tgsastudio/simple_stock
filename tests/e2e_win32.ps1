@@ -446,24 +446,80 @@ try {
     Start-Sleep -Milliseconds 120
     ClickAt $main (& $sc 142) $filterY   # FX tab
     Start-Sleep -Milliseconds 600
-    # 驗證匯率分頁按 ＋ 開啟「新增貨幣對」對話框
+    # 驗證匯率分頁按 ＋ 開啟「新增貨幣對」對話框 + 同幣別防呆驗證
     ClickAt $main $c.AddX $c.TopY
     $addFxDlg = Wait-Window "StockTW_AddFxDlg_v1" 4000
     if ($addFxDlg -eq [IntPtr]::Zero) { throw "FAIL: Add FX dialog did not open on FX tab!" }
+    $cbBase = [E2EFull.U32]::GetDlgItem($addFxDlg, 501)
+    $cbQuote = [E2EFull.U32]::GetDlgItem($addFxDlg, 502)
+    [void][E2EFull.U32]::SendMessageW($cbBase, 0x014E, [IntPtr]0, [IntPtr]::Zero)  # CB_SETCURSEL 0
+    [void][E2EFull.U32]::SendMessageW($cbQuote, 0x014E, [IntPtr]0, [IntPtr]::Zero) # CB_SETCURSEL 0 (same currency)
+    [void][E2EFull.U32]::PostMessageW($addFxDlg, 0x0111, [IntPtr]505, [IntPtr]::Zero) # ID_FX_ADD_OK
+    Start-Sleep -Milliseconds 150
+    $fxHint = GetCtrlText $addFxDlg 504
+    if ([string]::IsNullOrWhiteSpace($fxHint)) { throw "FAIL: Same-currency FX did not display inline error hint!" }
+    if ([E2EFull.U32]::FindWindowW("StockTW_AddFxDlg_v1", [NullString]::Value) -eq [IntPtr]::Zero) {
+        throw "FAIL: Add FX dialog closed despite same-currency error!"
+    }
     [void][E2EFull.U32]::PostMessageW($addFxDlg, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL
     if (-not (Wait-WindowClosed "StockTW_AddFxDlg_v1" 3000)) { throw "FAIL: Add FX dialog did not close!" }
-    # 驗證點擊快速換匯入口列開啟「快速換匯計算機」對話框
+    # 驗證點擊快速換匯入口列開啟「快速換匯計算機」對話框並輸入金額
     $convBarY = $filterY + (& $sc 28)
     ClickAt $main ([int]($c.W / 2)) $convBarY
     $convDlg = Wait-Window "StockTW_FxConverterDlg_v1" 4000
     if ($convDlg -eq [IntPtr]::Zero) { throw "FAIL: FX Converter dialog did not open!" }
+    SetCtrlText $convDlg 601 "100"
+    Start-Sleep -Milliseconds 150
+    $amt1Text = GetCtrlText $convDlg 601
+    if ($amt1Text -notmatch "100") { throw "FAIL: FX Converter input did not accept amount! Got: '$amt1Text'" }
     [void][E2EFull.U32]::PostMessageW($convDlg, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL
     if (-not (Wait-WindowClosed "StockTW_FxConverterDlg_v1" 3000)) { throw "FAIL: FX Converter dialog did not close!" }
     ClickAt $main (& $sc 30) $filterY    # TW tab
     Start-Sleep -Milliseconds 120
     ClickAt $main $c.RefX $c.TopY        # Force refresh
     Start-Sleep -Milliseconds 300
-    Write-Host "[PASS] 8. Filter tabs (TW/US/FX), FX dialogs (Add/Converter), and manual refresh all responded cleanly"
+    Write-Host "[PASS] 8. Filter tabs (TW/US/FX), FX same-currency guard, converter input, and manual refresh verified"
+
+    # 8b. 鍵盤導覽 + 個股詳情子視窗（開啟 -> 同檔重複喚醒不重複開窗 -> Esc 關閉）
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) # VK_DOWN -> focus card 0
+    Start-Sleep -Milliseconds 120
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero) # VK_RETURN -> open detail
+    $det1 = Wait-Window "StockTW_DetailWindow_v1" 4000
+    if ($det1 -eq [IntPtr]::Zero) { throw "FAIL: Detail window did not open via Enter key!" }
+    Start-Sleep -Milliseconds 200
+    # 再次按 Enter 開啟同檔，應喚醒同一視窗（HWND 相同）
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 250
+    $det2 = [E2EFull.U32]::FindWindowW("StockTW_DetailWindow_v1", [NullString]::Value)
+    if ($det2 -ne $det1) { throw "FAIL: Re-opening same stock created a different detail window!" }
+    [void][E2EFull.U32]::PostMessageW($det1, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) # VK_ESCAPE
+    if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000)) { throw "FAIL: Detail window did not close on Esc!" }
+    Write-Host "[PASS] 8b. Keyboard navigation & Detail window lifecycle (open, single-wake, Esc close) verified"
+
+    # 8c. 未儲存變更提示（Dirty Guard）與鍵盤刪除確認（取消保留 -> 確認刪除）
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E -> Edit Position
+    $epDirty = Wait-Window "StockTW_EditPosDlg_v2" 4000
+    if ($epDirty -eq [IntPtr]::Zero) { throw "FAIL: Edit Position did not open via E key!" }
+    SetCtrlText $epDirty 101 "777"
+    Start-Sleep -Milliseconds 120
+    [void][E2EFull.U32]::PostMessageW($epDirty, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL -> dirty guard
+    $dirtyBox = Wait-Window "StockTW_MsgBoxDlg_v1" 3000
+    if ($dirtyBox -eq [IntPtr]::Zero) { throw "FAIL: Unsaved changes confirmation MsgBox did not appear!" }
+    [void][E2EFull.U32]::PostMessageW($dirtyBox, 0x0111, [IntPtr]6, [IntPtr]::Zero) # IDYES (discard)
+    [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000)
+    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000)) { throw "FAIL: Edit Position did not close after discarding!" }
+    # 鍵盤 Delete -> 先選「否」取消刪除，再選「是」確認刪除
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x2E, [IntPtr]::Zero) # VK_DELETE
+    $delBox1 = Wait-Window "StockTW_MsgBoxDlg_v1" 3000
+    if ($delBox1 -eq [IntPtr]::Zero) { throw "FAIL: Delete confirmation MsgBox did not appear!" }
+    [void][E2EFull.U32]::PostMessageW($delBox1, 0x0111, [IntPtr]7, [IntPtr]::Zero) # IDNO (cancel)
+    [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000)
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x2E, [IntPtr]::Zero) # VK_DELETE again
+    $delBox2 = Wait-Window "StockTW_MsgBoxDlg_v1" 3000
+    if ($delBox2 -eq [IntPtr]::Zero) { throw "FAIL: Second delete confirmation MsgBox did not appear!" }
+    [void][E2EFull.U32]::PostMessageW($delBox2, 0x0111, [IntPtr]6, [IntPtr]::Zero) # IDYES (confirm)
+    [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000)
+    Write-Host "[PASS] 8c. Dirty-guard confirm & keyboard Delete (cancel + confirm) verified"
 
     # 9. 驗證 DPAPI 加密檔案（檔頭為 SSTK\x01 且不含明文 2454）與低記憶體
     $pInfo = Get-Process -Id $proc.Id
@@ -549,15 +605,63 @@ try {
 
     [void][E2EFull.U32]::PostMessageW($setDlg4, 0x0111, [IntPtr]314, [IntPtr]::Zero) # ID_SET_CANCEL
     [void](Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000)
-    [void][E2EFull.U32]::PostMessageW($main4, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-    if (-not $proc.WaitForExit(4000)) { throw "FAIL: Store-simulated exit failed!" }
     Write-Host "[PASS] 11. Store-mode UI, single Check Update button, Author Note & FAQ verified"
 
-    Write-Host "`n=== ALL 12 FULL-FEATURE E2E TESTS PASSED! ==="
+    # 12. 交易式存檔回滾：將 config.dat 設為唯讀，儲存設定應跳出警示且對話框保持開啟不誤關閉
+    $cfgItem = Get-Item $cfgPath
+    $cfgItem.IsReadOnly = $true
+    try {
+        ClickAt $main4 $c4.SetX $c4.TopY
+        $setRo = Wait-Window "StockTW_SettingsDlg_v2" 4000
+        if ($setRo -eq [IntPtr]::Zero) { throw "FAIL: Settings dialog did not open for readonly test!" }
+        [void][E2EFull.U32]::PostMessageW($setRo, 0x0111, [IntPtr]313, [IntPtr]::Zero) # ID_SET_SAVE
+        $saveErrBox = Wait-Window "StockTW_MsgBoxDlg_v1" 4000
+        if ($saveErrBox -eq [IntPtr]::Zero) { throw "FAIL: Save-failed alert MsgBox did not appear on read-only config!" }
+        [void][E2EFull.U32]::PostMessageW($saveErrBox, 0x0111, [IntPtr]1, [IntPtr]::Zero) # IDOK
+        [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000)
+        if ([E2EFull.U32]::FindWindowW("StockTW_SettingsDlg_v2", [NullString]::Value) -eq [IntPtr]::Zero) {
+            throw "FAIL: Settings dialog closed despite save failure!"
+        }
+        [void][E2EFull.U32]::PostMessageW($setRo, 0x0111, [IntPtr]314, [IntPtr]::Zero) # ID_SET_CANCEL
+        [void](Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000)
+    } finally {
+        if (Test-Path $cfgPath) { (Get-Item $cfgPath).IsReadOnly = $false }
+    }
+    Write-Host "[PASS] 12. Transactional save failure alert & dialog preservation verified on read-only config.dat"
+
+    # 13. 浮動模式獨立視窗位置記憶（切換至浮動 -> 移動至 (320, 220) -> WM_CLOSE -> 重啟驗證仍為浮動且座標還原）
+    ClickAt $main4 $c4.FloatX $c4.TopY
+    Start-Sleep -Milliseconds 350
+    $cFloat = GetTopBarCoords $main4
+    if (-not $cFloat.Floating) { throw "FAIL: Did not switch to Floating mode for Step 13!" }
+    [void][E2EFull.U32]::MoveWindow($main4, 320, 220, $cFloat.W, $cFloat.H, $true)
+    Start-Sleep -Milliseconds 250
+    [void][E2EFull.U32]::PostMessageW($main4, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
+    if (-not $proc.WaitForExit(4000)) { throw "FAIL: Floating mode exit failed!" }
+
+    $proc = Start-Process $exe -PassThru
+    $main5 = Wait-Window "StockTW_MainWindow_v2" 5000
+    if ($main5 -eq [IntPtr]::Zero) { throw "FAIL: Floating relaunch failed!" }
+    Start-Sleep -Milliseconds 300
+    $cFloat2 = GetTopBarCoords $main5
+    $rFloat = New-Object E2EFull.U32+RECT
+    [void][E2EFull.U32]::GetWindowRect($main5, [ref]$rFloat)
+    if (-not $cFloat2.Floating) { throw "FAIL: Floating mode was not persisted across restart!" }
+    if ([Math]::Abs($rFloat.Left - 320) -gt 4 -or [Math]::Abs($rFloat.Top - 220) -gt 4) {
+        throw "FAIL: Floating position not restored! Expected ~(320,220), got ($($rFloat.Left),$($rFloat.Top))"
+    }
+    [void][E2EFull.U32]::PostMessageW($main5, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (-not $proc.WaitForExit(4000)) { throw "FAIL: Final exit failed!" }
+    Write-Host "[PASS] 13. Floating mode persistence & independent position memory verified (($($rFloat.Left),$($rFloat.Top)))"
+
+    Write-Host "`n=== ALL 16 FULL-FEATURE E2E TESTS PASSED! ==="
 }
 finally {
     if ($proc -and -not $proc.HasExited) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $cfgPath) {
+        try { (Get-Item $cfgPath).IsReadOnly = $false } catch {}
     }
     if ($hadBackup -and (Test-Path $backupPath)) {
         Copy-Item $backupPath $cfgPath -Force

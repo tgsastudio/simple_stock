@@ -6,11 +6,14 @@
 
 ## 一、自動化測試總覽與執行方式
 
-### 1. 單元測試（Rust Unit Tests — 共 29 項）
+### 1. 單元測試（Rust Unit Tests — 共 82 項：80 離線 + 2 連網 `#[ignore]`）
 
 ```powershell
 # 執行前需將 cargo 與 MinGW-w64 加入 PATH
 cargo test --offline -- --nocapture
+
+# 若需一併執行即時連網測試
+cargo test -- --ignored --nocapture
 ```
 
 | 模組 | 測試項目 / 涵蓋場景 | 測試名稱 |
@@ -23,6 +26,8 @@ cargo test --offline -- --nocapture
 | | 損壞設定檔自動備份且不覆蓋既有 `.bak` 檔案 | `backup_corrupted_file_preserves_existing_backups` |
 | **多國語系** (`src/i18n.rs`) | Windows LCID 映射繁中／簡中／日／英，未知語系預設英文 | `lcid_maps_supported_and_falls_back_to_english` |
 | | 舊版語系設定（`Ko`、`Es`）反序列化相容為英文 | `legacy_ko_es_config_deserializes_to_english` |
+| | 結構化錯誤 4 語系在地化且不外洩原始 URL | `structured_errors_localize_across_all_langs_without_leaking_urls` |
+| | 4 語系全 UI 文案方法非空窮舉檢核 | `all_ui_strings_non_empty_across_four_languages` |
 | **開休市邏輯** (`src/market_hours.rs`) | 台股／美股開休市時段邊界判斷 | `trading_period_boundaries` |
 | | 美股夏令時間（Spring Forward）邊界切換 | `dst_spring_forward_boundary` |
 | | 美股冬令時間（Fall Back）邊界切換 | `dst_fall_back_boundary` |
@@ -32,10 +37,12 @@ cargo test --offline -- --nocapture
 | | 市場推測邏輯（`0050`、`00406A`、`NVDA`、`BRK.B`、空字串） | `test_guess_market_inputs` |
 | | 台股（Cnyes/TWSE）與美股（Yahoo）即時報價連線與損益計算 | `test_live_tw_and_us_quotes` |
 | | 匯率動態小數位格式化與漲跌顯示 | `test_fx_rate_formatting` |
-| **UI 與計算** (`src/ui_win32.rs` / `src/dialogs.rs`) | 台股／美股總收益分開計算、零價／NaN 略過與 `-0.0` 正規化 | `test_market_total_pnl_separation_and_edge_cases` |
+| **UI 與計算** (`src/ui_win32.rs` / `src/dialogs/` / `src/gdi_util.rs` / `src/detail_window.rs`) | 台股／美股總收益分開計算、零價／NaN 略過與 `-0.0` 正規化 | `test_market_total_pnl_separation_and_edge_cases` |
 | | 快速換匯試算匯率解析與無效輸入防護 | `test_fx_converter_rate_resolution_and_input_guards` |
-| **加密與安全** (`src/storage.rs` / `src/win32_util.rs`) | Windows DPAPI 加解密往返驗證與密文不透光檢查 | `test_dpapi_roundtrip_and_opacity` |
-| | 外部連結白名單僅允許 `http://` 與 `https://` | `test_external_url_scheme_whitelist` |
+| | 4 語系 × 7 DPI（96–288）GDI 排版不跑版矩陣測試 | `new_strings_fit_across_dpi_and_langs` |
+| | 共用 `scale_px` 與 `BackBuffer` 雙緩衝生命週期 | `scale_px_handles_standard_and_high_dpi`、`back_buffer_reuses_same_size_and_cleans_up` |
+| **加密與安全** (`src/storage.rs` / `src/win32_util.rs`) | Windows DPAPI 加解密往返、密文不透光、瞬斷錯誤碼與寫入失敗暫存檔清理 | `test_dpapi_roundtrip_and_opacity`、`test_transient_win_io_error_codes`、`test_write_encrypted_cleans_up_temp_on_failure` |
+| | 外部連結白名單僅允許 `https://` 與 `ms-windows-store://` | `test_external_url_scheme_whitelist` |
 | **更新檢查** (`src/updater.rs`) | SemVer 版本比對與邊界案例 | `test_parse_semver_and_edge_cases` |
 | | GitHub Release JSON 多格式解析 | `test_parse_github_release_json_variants` |
 | | 自動檢查更新時間間隔規則 | `test_auto_update_interval_rule` |
@@ -47,7 +54,7 @@ cargo test --offline -- --nocapture
 
 ---
 
-### 2. Win32 GUI 端對端測試（Win32 E2E — 共 12 項）
+### 2. Win32 GUI 端對端測試（Win32 E2E — 共 16 項）
 
 > 腳本會自動備份並還原 `%APPDATA%\tgsastudio\simple_stock\config\config.dat` 與開機自動啟動登錄檔。
 
@@ -66,10 +73,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "tests\e2e_win32.ps1"
 | **5** | 線上關鍵字搜尋與 `Esc` 關閉 | 搜尋 `MSFT` 回傳多筆結果，按 `Esc` 立即關閉對話框 |
 | **6** | 編輯持股與即時收益預覽 | 調整持股時即時更新總成本／預估損益，確認後存檔生效 |
 | **7** | 設定視窗四分頁與系統整合 | 一般／外觀／刷新／關於四分頁切換正常；開機自動啟動登錄檔寫入／移除；GitHub 更新檢查成功 |
-| **8** | 市場分頁與匯率工具 | 台股／美股／匯率三分頁切換、新增貨幣對、換匯試算與手動刷新皆正常響應 |
+| **8** | 市場分頁與匯率工具 | 台股／美股／匯率三分頁切換、新增貨幣對同幣別防呆、換匯試算輸入與手動刷新皆正常響應 |
+| **8b** | 鍵盤導覽與個股詳情子視窗 | `↓` 選取卡片、`Enter` 開啟詳情子視窗、同檔再次開啟喚醒既有視窗不重複、`Esc` 關閉 |
+| **8c** | 未儲存變更提示與鍵盤刪除確認 | `E` 編輯持股修改後取消觸發 Dirty Guard；`Delete` 先取消保留、再確認刪除 |
 | **9** | DPAPI 加密與資源上限檢核 | `config.dat` 具 `SSTK\x01` 標頭且無明文代號外洩；`Private RAM < 20 MB` |
 | **10** | 重啟位置還原與單一執行個體 | 重啟後視窗座標精準還原；重複執行第 2 個實例時自動退出並喚醒原視窗 |
 | **11** | Store 模式 UI 驗證 | Microsoft Store 環境下僅顯示單一檢查更新與作者說明／FAQ 項目 |
+| **12** | 交易式存檔失敗保護 | `config.dat` 唯讀時儲存設定跳出警示且設定視窗不誤關 |
+| **13** | 浮動模式獨立位置記憶 | 浮動模式移動後 `WM_CLOSE` 關閉，重啟維持浮動模式且精準還原浮動座標 |
 
 ---
 

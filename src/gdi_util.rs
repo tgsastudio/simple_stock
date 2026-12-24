@@ -92,3 +92,55 @@ impl Drop for BackBuffer {
         self.destroy();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+
+    #[test]
+    fn scale_px_handles_standard_and_high_dpi() {
+        assert_eq!(scale_px(96, 10), 10);
+        assert_eq!(scale_px(120, 10), 13);
+        assert_eq!(scale_px(144, 10), 15);
+        assert_eq!(scale_px(192, 10), 20);
+        assert_eq!(scale_px(288, 10), 30);
+        assert_eq!(scale_px(192, 0), 0);
+    }
+
+    #[test]
+    fn back_buffer_reuses_same_size_and_cleans_up() {
+        let mut bb = BackBuffer::empty();
+        assert!(bb.dc().is_null());
+
+        let screen_dc = unsafe { GetDC(ptr::null_mut()) };
+        assert!(!screen_dc.is_null());
+
+        // 0 或負尺寸不得配置
+        bb.ensure(screen_dc, 0, 100);
+        assert!(bb.dc().is_null());
+        bb.ensure(screen_dc, 100, -10);
+        assert!(bb.dc().is_null());
+
+        // 正常配置與同尺寸複用
+        bb.ensure(screen_dc, 64, 48);
+        let first_dc = bb.dc();
+        assert!(!first_dc.is_null());
+        bb.ensure(screen_dc, 64, 48);
+        assert_eq!(bb.dc(), first_dc);
+
+        // 尺寸變更後重建仍有效
+        bb.ensure(screen_dc, 96, 64);
+        assert!(!bb.dc().is_null());
+
+        // 冪等釋放
+        bb.destroy();
+        assert!(bb.dc().is_null());
+        bb.destroy();
+        assert!(bb.dc().is_null());
+
+        unsafe {
+            ReleaseDC(ptr::null_mut(), screen_dc);
+        }
+    }
+}

@@ -1984,4 +1984,30 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeds"));
     }
+
+    #[test]
+    fn test_ureq_err_to_quote_error_classification() {
+        let resp_429 = ureq::Response::new(429, "Too Many Requests", "").unwrap();
+        let qe_429 = ureq_err_to_quote_error(
+            ureq::Error::Status(429, resp_429),
+            Some("Yahoo"),
+            Some("NVDA".into()),
+            false,
+        );
+        assert_eq!(qe_429.kind, QuoteErrorKind::HttpStatus(429));
+        assert_eq!(qe_429.source, Some("Yahoo"));
+        assert_eq!(qe_429.target.as_deref(), Some("NVDA"));
+        assert!(qe_429.detail.is_some());
+        assert!(should_short_circuit_batch(&qe_429));
+
+        let resp_500 = ureq::Response::new(500, "Server Error", "").unwrap();
+        let qe_500 = ureq_err_to_quote_error(
+            ureq::Error::Status(500, resp_500),
+            Some("TWSE"),
+            None,
+            false,
+        );
+        assert_eq!(qe_500.kind, QuoteErrorKind::HttpStatus(500));
+        assert!(!should_short_circuit_batch(&qe_500));
+    }
 }

@@ -953,4 +953,51 @@ mod tests {
             Some(auth_tp)
         );
     }
+
+    #[test]
+    fn worker_spawn_empty_watchlist_updates_and_shuts_down_cleanly() {
+        let mut cfg = AppConfig::default();
+        cfg.watchlist.clear();
+        cfg.fx_watchlist.clear();
+        cfg.refresh_mode = crate::config::RefreshMode::Manual;
+        cfg.smart_market_hours = false;
+
+        let worker = QuoteWorker::spawn(cfg.clone(), 0);
+        let first_evt = worker
+            .rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("empty watchlist worker should emit initial event");
+        assert!(matches!(
+            first_evt,
+            WorkerEvent::Status(_)
+                | WorkerEvent::MarketPeriods { .. }
+                | WorkerEvent::QuotesUpdated(_)
+                | WorkerEvent::FxUpdated(_)
+        ));
+
+        cfg.market_filter = MarketFilter::FxOnly;
+        worker
+            .tx
+            .send(WorkerCommand::UpdateConfig(cfg))
+            .expect("send UpdateConfig");
+        worker
+            .tx
+            .send(WorkerCommand::Shutdown)
+            .expect("send Shutdown");
+
+        // 等待背景執行緒結束並釋放 event sender
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut disconnected = false;
+        while Instant::now() < deadline {
+            match worker.rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        assert!(disconnected, "worker thread should exit after Shutdown");
+    }
 }
