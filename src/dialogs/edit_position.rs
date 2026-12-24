@@ -267,16 +267,6 @@ fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState<'_>) {
     }
 }
 
-/// 開啟「編輯持股」對話框（不直接執行檔案交易存檔，供個股詳情視窗回傳結果後排程存檔）
-pub fn open_edit_position_dialog(
-    parent: HWND,
-    item: &StockItem,
-    current_price: Option<f64>,
-    cfg: &AppConfig,
-) -> Option<(f64, f64)> {
-    open_edit_position_dialog_with_save(parent, item, current_price, cfg, |_, _| Ok(()))
-}
-
 /// 開啟「編輯持股」對話框並於送出時透過 `save_fn` 交易式寫入；失敗時彈出警示並保留使用者輸入
 pub fn open_edit_position_dialog_with_save<F>(
     parent: HWND,

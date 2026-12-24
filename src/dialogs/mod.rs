@@ -603,7 +603,7 @@ mod settings;
 mod validation;
 
 pub use add_stock::open_add_stock_dialog;
-pub use edit_position::{open_edit_position_dialog, open_edit_position_dialog_with_save};
+pub use edit_position::open_edit_position_dialog_with_save;
 pub use fx::{open_add_fx_dialog, open_fx_converter_dialog};
 pub use msgbox::{
     MsgKind, MsgResult, open_error_detail_dialog, open_update_prompt_dialog, show_themed_message,

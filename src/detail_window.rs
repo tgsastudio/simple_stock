@@ -4,7 +4,7 @@
 //! - 使用快取雙緩衝記憶體 DC，滑鼠移動零額外點陣圖配置，關閉即釋放所有資源
 
 use crate::config::{AppConfig, Market, StockItem};
-use crate::dialogs::open_edit_position_dialog;
+use crate::dialogs::open_edit_position_dialog_with_save;
 use crate::gdi_util::BackBuffer;
 use crate::i18n::{Lang, QuoteError, resolve_lang};
 use crate::market_hours::{
@@ -37,20 +37,34 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    IsWindowEnabled, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetWindowLongPtrW, IDC_ARROW, IDC_HAND, IsIconic, IsWindow, IsWindowVisible,
-    KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, RegisterClassW, SIZE_MINIMIZED, SW_RESTORE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    GetClientRect, GetLastActivePopup, GetWindowLongPtrW, IDC_ARROW, IDC_HAND, IsIconic, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, RegisterClassW,
+    SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
-/// 通知主視窗：在詳情視窗內編輯了持股資訊（由 `take_pending_pos_saves()` 取出待套用項目）
+/// 通知主視窗：在詳情視窗內編輯了持股資訊（舊非同步介面，保留供相容使用）
+#[allow(dead_code)]
 pub const WM_APP_DETAIL_POS_SAVED: u32 = WM_APP + 3;
+
+/// 通知主視窗：在詳情視窗內同步交易式儲存持股資訊（lParam 為 `*mut DetailPosSaveSyncReq`）
+pub const WM_APP_DETAIL_POS_SAVE_SYNC: u32 = WM_APP + 21;
+
+/// 詳情視窗同步請求主視窗完成持股交易式寫檔的結構體
+#[allow(dead_code)]
+pub struct DetailPosSaveSyncReq {
+    pub key: String,
+    pub shares: f64,
+    pub avg_cost: f64,
+    pub result: Result<(), (Lang, String)>,
+}
 
 const WM_APP_DETAIL_DATA: u32 = WM_APP + 20;
 const WM_APP_DETAIL_SYNC: u32 = WM_APP + 43;
@@ -69,6 +83,7 @@ static REGISTER_DETAIL_CLASS: Once = Once::new();
 /// 已開啟之個股詳情子視窗清單（依開啟／喚醒順序排列，`(stock_key, hwnd_usize)`）
 static OPEN_DETAIL_WINDOWS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
 /// 待主視窗套用之詳情視窗持股更新佇列 `(stock_key, shares, avg_cost)`
+#[allow(dead_code)]
 static PENDING_POS_SAVES: OnceLock<Mutex<Vec<(String, f64, f64)>>> = OnceLock::new();
 /// 所有詳情子視窗共用之 HTTP/TLS 連線池，避免每次 30s 刷新重建 TLS Connector
 static DETAIL_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -83,10 +98,12 @@ fn latest_synced_config() -> &'static Mutex<Option<AppConfig>> {
     LATEST_SYNCED_CONFIG.get_or_init(|| Mutex::new(None))
 }
 
+#[allow(dead_code)]
 fn pending_pos_saves_queue() -> &'static Mutex<Vec<(String, f64, f64)>> {
     PENDING_POS_SAVES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+#[allow(dead_code)]
 fn enqueue_pos_save(key: String, shares: f64, avg_cost: f64) {
     let mut guard = pending_pos_saves_queue()
         .lock()
@@ -94,7 +111,8 @@ fn enqueue_pos_save(key: String, shares: f64, avg_cost: f64) {
     guard.push((key, shares, avg_cost));
 }
 
-/// 取出並清空所有來自詳情子視窗的待套用持股更新
+/// 取出並清空所有來自詳情子視窗的待套用持股更新（舊非同步介面，保留供相容使用）
+#[allow(dead_code)]
 pub fn take_pending_pos_saves() -> Vec<(String, f64, f64)> {
     let mut guard = pending_pos_saves_queue()
         .lock()
@@ -1100,13 +1118,11 @@ impl DetailState {
         }
 
         // ─── 2. 中央當日走勢折線圖 + 成交量副圖 ───
-        let footer_h = sc(24);
-        let bottom_cards_h = sc(146);
-        let chart_top = row2_y + sc(32);
-        let chart_bottom = (h - pad - footer_h - bottom_cards_h - sc(10)).max(chart_top + sc(150));
+        let vlayout = compute_detail_vertical_layout(h, self.dpi());
+        let chart_bottom = vlayout.chart_bottom;
         let chart_rc = RECT {
             left: pad,
-            top: chart_top,
+            top: vlayout.chart_top,
             right: w - pad,
             bottom: chart_bottom,
         };
@@ -1204,12 +1220,11 @@ impl DetailState {
         }
         let plot_l = chart_rc.left + sc(12);
         let plot_r = (chart_rc.right - axis_w - sc(8)).max(plot_l + sc(100));
-        let plot_t = chart_rc.top + sc(36);
-        let total_plot_h = (chart_rc.bottom - sc(24) - plot_t).max(sc(90));
-        let line_h = ((total_plot_h as f32) * 0.72).round() as i32;
-        let line_b = plot_t + line_h;
-        let vol_t = line_b + sc(10);
-        let vol_b = chart_rc.bottom - sc(22);
+        let plot_t = vlayout.plot_t;
+        let _total_plot_h = vlayout.total_plot_h;
+        let line_b = vlayout.line_b;
+        let vol_t = vlayout.vol_t;
+        let vol_b = vlayout.vol_b;
         let geom = PlotGeom {
             plot_l,
             plot_r,
@@ -1260,8 +1275,8 @@ impl DetailState {
         }
 
         // ─── 3. 底部雙欄詳情卡片 ───
-        let cards_top = chart_bottom + sc(10);
-        let cards_bot = h - pad - footer_h;
+        let cards_top = vlayout.cards_top;
+        let cards_bot = vlayout.cards_bot;
         let gap = sc(10);
         let half_w = (w - pad * 2 - gap) / 2;
 
@@ -1286,8 +1301,8 @@ impl DetailState {
         self.paint_position_card(dc, &right_card, cur_price, &pal, dark);
 
         // ─── 4. 底部狀態列 ───
-        let foot_top = h - pad - footer_h + sc(4);
-        let foot_bot = h - sc(4);
+        let foot_top = vlayout.foot_top;
+        let foot_bot = vlayout.foot_bot;
         let src_text = if let Some(c) = &self.chart {
             lang.detail_footer_source(c.source, &c.updated_at)
         } else if let Some(q) = &self.initial_quote {
@@ -2585,6 +2600,89 @@ fn chart_price_bounds(chart: &IntradayChartData, prev_close: f64) -> (f64, f64, 
     (lo, max_p + pad_p, has_prev_close)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DetailVerticalLayout {
+    chart_top: i32,
+    chart_bottom: i32,
+    plot_t: i32,
+    total_plot_h: i32,
+    line_b: i32,
+    vol_t: i32,
+    vol_b: i32,
+    cards_top: i32,
+    cards_bot: i32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    min_cards_h: i32,
+    foot_top: i32,
+    foot_bot: i32,
+}
+
+fn compute_detail_vertical_layout(h: i32, dpi: u32) -> DetailVerticalLayout {
+    let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+    let pad = sc(14);
+    let top_y = sc(12);
+    let row2_y = top_y + sc(30);
+    let chart_top = row2_y + sc(32);
+    let footer_h = sc(24);
+    let cards_gap = sc(10);
+    let ideal_cards_h = sc(146);
+    let min_row_h = sc(22);
+    // 卡片最小高度 = 標題與分隔線 (34) + 內容上距 (10) + 3 列最低高度 + 下內距 (8)
+    let min_cards_h = sc(34) + sc(10) + min_row_h * 3 + sc(8);
+    let cards_bot = h - pad - footer_h;
+    let max_chart_bottom = (cards_bot - cards_gap - min_cards_h).max(chart_top);
+    let chart_bottom = (cards_bot - cards_gap - ideal_cards_h)
+        .max(chart_top + sc(150))
+        .min(max_chart_bottom);
+
+    let plot_t = chart_top + sc(36);
+    let total_plot_h = (chart_bottom - sc(24) - plot_t).max(sc(24));
+    let line_h = ((total_plot_h as f32) * 0.72)
+        .round()
+        .max(1.0)
+        .min((total_plot_h - sc(12)).max(1) as f32) as i32;
+    let line_b = plot_t + line_h;
+    let vol_b = (chart_bottom - sc(22)).max(line_b + sc(12));
+    let vol_t = (line_b + sc(10)).min(vol_b);
+
+    let cards_top = chart_bottom + cards_gap;
+    let foot_top = h - pad - footer_h + sc(4);
+    let foot_bot = h - sc(4);
+    DetailVerticalLayout {
+        chart_top,
+        chart_bottom,
+        plot_t,
+        total_plot_h,
+        line_b,
+        vol_t,
+        vol_b,
+        cards_top,
+        cards_bot,
+        min_cards_h,
+        foot_top,
+        foot_bot,
+    }
+}
+
+/// 計算雙欄卡片儲存格的寬度配置 `(actual_lbl_w, lbl_draw_w, val_avail_w)`：
+/// 優先保留右側數值空間（依標準／最小可讀字型量測並保障窄寬下不被長標籤壓縮），左側標籤超出時才縮略並保留間距。
+fn allocate_kv_cell_widths(
+    cell_w: i32,
+    raw_lbl_w: i32,
+    val_std_w: i32,
+    val_min_w: i32,
+    min_lbl_floor: i32,
+    lbl_gap: i32,
+) -> (i32, i32, i32) {
+    let min_lbl = min_lbl_floor.min((cell_w * 45) / 100).min(raw_lbl_w).max(0);
+    let max_val_w = (cell_w - min_lbl).max(0);
+    let target_val_w = val_std_w.max(val_min_w).min(max_val_w);
+    let actual_lbl_w = raw_lbl_w.min((cell_w - target_val_w).max(0));
+    let lbl_draw_w = (actual_lbl_w - lbl_gap).max(0);
+    let val_avail_w = (cell_w - actual_lbl_w).max(0);
+    (actual_lbl_w, lbl_draw_w, val_avail_w)
+}
+
 fn draw_kv_rows(
     dc: HDC,
     card: &RECT,
@@ -2639,11 +2737,14 @@ fn draw_kv_rows(
         for (cell_x, cell_w, raw_lbl_w, cell) in
             [(x_start, col1_w, l1_w, c1), (x2, col2_w, l2_w, c2)]
         {
-            let actual_lbl_w = raw_lbl_w.min((cell_w - sc(24)).max(sc(20)));
+            let v_std_w = measure_text_width_gdi(dc, &cell.value, fonts.body_bold);
+            let v_min_w = measure_text_width_gdi(dc, &cell.value, fonts.badge);
+            let (actual_lbl_w, lbl_draw_w, val_avail_w) =
+                allocate_kv_cell_widths(cell_w, raw_lbl_w, v_std_w, v_min_w, sc(38), lbl_gap);
             let r_lbl = RECT {
                 left: cell_x,
                 top: ry,
-                right: cell_x + actual_lbl_w,
+                right: cell_x + lbl_draw_w,
                 bottom: ry + row_h,
             };
             let r_val = RECT {
@@ -2660,7 +2761,6 @@ fn draw_kv_rows(
                 fonts.small,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
-            let val_avail_w = (r_val.right - r_val.left).max(0);
             let use_compact = cell.compact_value.is_some()
                 && measure_text_width_gdi(dc, &cell.value, fonts.badge) > val_avail_w;
             let disp_val = if use_compact {
@@ -2676,8 +2776,9 @@ fn draw_kv_rows(
                 &val_fonts,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
+            let label_truncated = actual_lbl_w < raw_lbl_w;
             let tip_opt = cell.tooltip.clone().or_else(|| {
-                if use_compact || truncated {
+                if use_compact || truncated || label_truncated {
                     Some(format_kv_tooltip(cell.label, &cell.value))
                 } else {
                     None
@@ -2789,29 +2890,60 @@ fn close_detail_window(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>) {
 }
 
 fn trigger_edit_position(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>) {
-    let (item, cur_p, config, alive) = {
+    let (item, cur_p, config, alive, owner_hwnd) = {
         let st = state_rc.borrow();
         let cur_p = st
             .chart
             .as_ref()
             .map(|c| c.price)
             .or_else(|| st.initial_quote.as_ref().map(|q| q.price));
-        (st.item.clone(), cur_p, st.config.clone(), st.alive.clone())
+        (
+            st.item.clone(),
+            cur_p,
+            st.config.clone(),
+            st.alive.clone(),
+            st.owner_hwnd,
+        )
     };
-    if let Some((shares, cost)) = open_edit_position_dialog(hwnd, &item, cur_p, &config)
+    let key = item.key();
+    let lang = resolve_lang(config.language);
+    let saved =
+        open_edit_position_dialog_with_save(hwnd, &item, cur_p, &config, |shares, avg_cost| {
+            if !alive.load(Ordering::Acquire) || unsafe { IsWindow(owner_hwnd) == 0 } {
+                return Err((
+                    lang,
+                    crate::i18n::SaveError::WriteTempFailed("Owner window unavailable".to_string())
+                        .describe(lang),
+                ));
+            }
+            let mut req = DetailPosSaveSyncReq {
+                key: key.clone(),
+                shares,
+                avg_cost,
+                result: Ok(()),
+            };
+            unsafe {
+                SendMessageW(
+                    owner_hwnd,
+                    WM_APP_DETAIL_POS_SAVE_SYNC,
+                    0,
+                    &mut req as *mut DetailPosSaveSyncReq as LPARAM,
+                );
+            }
+            req.result
+        });
+    if let Some((shares, avg_cost)) = saved
         && alive.load(Ordering::Acquire)
         && unsafe { IsWindow(hwnd) != 0 }
     {
-        let (key, owner_hwnd) = {
-            let st = state_rc.borrow();
-            (st.item.key(), st.owner_hwnd)
-        };
-        enqueue_pos_save(key, shares, cost);
-        unsafe {
-            if IsWindow(owner_hwnd) != 0 {
-                PostMessageW(owner_hwnd, WM_APP_DETAIL_POS_SAVED, 0, 0);
-            }
+        let mut st = state_rc.borrow_mut();
+        st.item.shares = shares;
+        st.item.avg_cost = avg_cost;
+        if let Some(w) = st.config.watchlist.iter_mut().find(|w| w.key() == key) {
+            w.shares = shares;
+            w.avg_cost = avg_cost;
         }
+        st.repaint();
     }
 }
 
@@ -3169,6 +3301,10 @@ unsafe extern "system" fn detail_wndproc(
     }
 }
 
+fn is_detail_window_evictable(h: HWND) -> bool {
+    unsafe { IsWindow(h) != 0 && IsWindowEnabled(h) != 0 && GetLastActivePopup(h) == h }
+}
+
 /// 開啟（或喚醒既有）個股詳情與當日走勢圖子視窗，支援多檔同時開啟（上限 6 窗、同檔自動喚醒）
 pub fn open_stock_detail_window(
     owner: HWND,
@@ -3182,6 +3318,7 @@ pub fn open_stock_detail_window(
     // 1. 清理失效控制代碼；若同檔已開啟則直接喚醒至最前景（不重複開啟）
     let mut existing_hwnd: Option<HWND> = None;
     let mut evict_hwnd: Option<HWND> = None;
+    let mut blocked_focus_hwnd: Option<HWND> = None;
     let open_count: usize;
     {
         let mut guard = open_windows_registry()
@@ -3195,8 +3332,16 @@ pub fn open_stock_detail_window(
             open_count = guard.len();
         } else {
             if guard.len() >= MAX_OPEN_DETAIL_WINDOWS {
-                let oldest = guard.remove(0);
-                evict_hwnd = Some(oldest.1 as HWND);
+                // 僅淘汰沒有進行中模態子對話框的最早視窗；若全數都在編輯中，禁止強關未儲存對話框
+                if let Some(evict_pos) = guard
+                    .iter()
+                    .position(|(_, h)| is_detail_window_evictable(*h as HWND))
+                {
+                    let oldest = guard.remove(evict_pos);
+                    evict_hwnd = Some(oldest.1 as HWND);
+                } else {
+                    blocked_focus_hwnd = guard.last().map(|(_, h)| *h as HWND);
+                }
             }
             open_count = guard.len();
         }
@@ -3209,6 +3354,24 @@ pub fn open_stock_detail_window(
                 ShowWindow(h, SW_RESTORE);
             }
             SetForegroundWindow(h);
+        }
+        return;
+    }
+
+    if let Some(last_h) = blocked_focus_hwnd {
+        unsafe {
+            if IsWindow(last_h) != 0 {
+                if IsIconic(last_h) != 0 {
+                    ShowWindow(last_h, SW_RESTORE);
+                }
+                let popup = GetLastActivePopup(last_h);
+                let fg = if !popup.is_null() && IsWindow(popup) != 0 {
+                    popup
+                } else {
+                    last_h
+                };
+                SetForegroundWindow(fg);
+            }
         }
         return;
     }
@@ -4205,5 +4368,116 @@ mod tests {
         let (lo_bad_pc, _, has_bad_pc) = chart_price_bounds(&chart, f64::NAN);
         assert!(!has_bad_pc);
         assert!(lo_bad_pc >= 0.0);
+    }
+
+    #[test]
+    fn short_window_vertical_layout_prevents_card_footer_overlap_and_negative_plot_all_dpi() {
+        for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
+            let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+            for &logical_h in &[360i32, 380, 400, 460, 580] {
+                let h = sc(logical_h);
+                let l = compute_detail_vertical_layout(h, dpi);
+                let cards_h = l.cards_bot - l.cards_top;
+                assert!(
+                    cards_h >= l.min_cards_h,
+                    "dpi={dpi} logical_h={logical_h}: cards_h ({cards_h}) < min_cards_h ({})",
+                    l.min_cards_h
+                );
+                let start_y = l.cards_top + sc(34) + sc(10);
+                let row_h = ((l.cards_bot - sc(8) - start_y) / 3).max(sc(22));
+                let third_row_bot = start_y + row_h * 3;
+                assert!(
+                    third_row_bot <= l.cards_bot - sc(8),
+                    "dpi={dpi} logical_h={logical_h}: third_row_bot ({third_row_bot}) overflows card bottom ({})",
+                    l.cards_bot - sc(8)
+                );
+                assert!(
+                    l.cards_bot < l.foot_top,
+                    "dpi={dpi} logical_h={logical_h}: cards_bot ({}) overlaps foot_top ({})",
+                    l.cards_bot,
+                    l.foot_top
+                );
+                assert!(
+                    l.chart_bottom < l.cards_top,
+                    "dpi={dpi} logical_h={logical_h}: chart_bottom ({}) >= cards_top ({})",
+                    l.chart_bottom,
+                    l.cards_top
+                );
+                assert!(l.total_plot_h > 0, "total_plot_h must stay positive");
+                assert!(l.line_b > l.plot_t, "line_b must be below plot_t");
+                assert!(l.vol_b > l.vol_t, "vol_b must be below vol_t");
+                assert!(l.vol_t > l.line_b, "vol_t must be below line_b");
+            }
+            // 極端矮視窗保護：不產生負高度或反轉座標
+            let tiny = compute_detail_vertical_layout(sc(200), dpi);
+            assert!(tiny.total_plot_h > 0);
+            assert!(tiny.line_b > tiny.plot_t);
+            assert!(tiny.vol_b >= tiny.vol_t);
+        }
+    }
+
+    #[test]
+    fn narrow_kv_cell_protects_value_width_and_records_ellipsis_tooltip() {
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            let dc = CreateCompatibleDC(screen_dc);
+            for &dpi in &[96u32, 144, 192, 240] {
+                let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+                let fonts = DetailFonts::new(dpi);
+                let cell_w = sc(112);
+                let lbl_gap = sc(6);
+
+                // 模擬英文窄寬度：長標籤 "Unrealized P&L" + 金額 "+12,345.67"
+                let lbl = Lang::En.lbl_unrealized_pnl();
+                let val = "+12,345.67".to_string();
+                let raw_lbl_w = measure_text_width_gdi(dc, lbl, fonts.small) + lbl_gap;
+                let v_std_w = measure_text_width_gdi(dc, &val, fonts.body_bold);
+                let v_min_w = measure_text_width_gdi(dc, &val, fonts.badge);
+                let (actual_lbl_w, lbl_draw_w, val_avail_w) =
+                    allocate_kv_cell_widths(cell_w, raw_lbl_w, v_std_w, v_min_w, sc(38), lbl_gap);
+                assert!(
+                    val_avail_w >= ((cell_w * 55) / 100).min(v_std_w),
+                    "dpi={dpi}: val_avail_w={val_avail_w} compressed below protected floor (cell_w={cell_w}, v_std_w={v_std_w})"
+                );
+                assert!(
+                    val_avail_w >= v_min_w.min(cell_w - sc(38).min((cell_w * 45) / 100)),
+                    "dpi={dpi}: val_avail_w={val_avail_w} < v_min_w={v_min_w}"
+                );
+                assert!(actual_lbl_w >= lbl_draw_w);
+
+                // 透過 draw_kv_rows 實際繪製窄卡片，確認標籤縮略時仍會記錄完整 tooltip
+                let card = RECT {
+                    left: 0,
+                    top: 0,
+                    right: sc(261),
+                    bottom: sc(118),
+                };
+                let rows = [
+                    (
+                        KvCell::new(Lang::En.lbl_shares(), "1,000".to_string(), 0),
+                        KvCell::new(Lang::En.lbl_avg_cost(), "123.45".to_string(), 0),
+                    ),
+                    (
+                        KvCell::new(Lang::En.lbl_total_cost(), "123,450.00".to_string(), 0),
+                        KvCell::new(Lang::En.lbl_market_value(), "135,795.67".to_string(), 0),
+                    ),
+                    (
+                        KvCell::new(lbl, val.clone(), 0),
+                        KvCell::new(Lang::En.lbl_return_pct(), "+10.00%".to_string(), 0),
+                    ),
+                ];
+                let mut tooltips = Vec::new();
+                draw_kv_rows(dc, &card, sc(44), &rows, &fonts, 0, &mut tooltips);
+                assert!(
+                    tooltips
+                        .iter()
+                        .any(|t| t.text.contains(lbl) && t.text.contains(&val)),
+                    "dpi={dpi}: expected tooltip containing full label and value, got {:?}",
+                    tooltips.iter().map(|t| &t.text).collect::<Vec<_>>()
+                );
+            }
+            DeleteDC(dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+        }
     }
 }

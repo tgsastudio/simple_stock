@@ -114,6 +114,7 @@ cargo test -- --nocapture
 cargo test new_strings_fit_across_dpi_and_langs -- --nocapture
 ```
 > 新增固定尺寸控制項或 UI 字串時，須同步擴充該矩陣測試涵蓋新項目。
+> 同步確認符合 `UX_REQUIREMENTS.md` 第 9 條「Win32 UI/UX 防回歸工程鐵律」（192–288 DPI 工作區高度夾限、核心數值寬度優先、跨視窗同步交易式寫檔、淘汰視窗模態保護、高頻拖曳 `hits` 同步、跨模式錯誤回饋與 `WS_TABSTOP`）。
 
 ### D. Coding Style 檢查（每次修改程式碼後必跑，交付／Commit／Release 前必須通過）
 > 所有 Rust 程式碼須符合 `rustfmt` 預設風格與 `clippy` 無警告。

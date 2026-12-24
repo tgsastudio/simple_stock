@@ -8,8 +8,9 @@ use crate::config::{
     AppConfig, ConfigLoadIssue, FxPair, Market, MarketFilter, StockItem, ViewMode, WindowRect,
 };
 use crate::detail_window::{
-    WM_APP_DETAIL_POS_SAVED, close_all_detail_windows, notify_detail_windows_config_changed,
-    open_stock_detail_window, take_pending_pos_saves,
+    DetailPosSaveSyncReq, WM_APP_DETAIL_POS_SAVE_SYNC, WM_APP_DETAIL_POS_SAVED,
+    close_all_detail_windows, notify_detail_windows_config_changed, open_stock_detail_window,
+    take_pending_pos_saves,
 };
 use crate::dialogs::{
     open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog_with_save,
@@ -43,7 +44,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject, HDC, HFONT,
     IntersectClipRect, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, PAINTSTRUCT, PS_SOLID,
     RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    TRANSPARENT,
+    TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -239,6 +240,15 @@ fn summary_hint(has_position: bool, lang: Lang) -> &'static str {
     } else {
         lang.hint_no_position_summary()
     }
+}
+
+/// 依交換前後的可見索引陣列將舊 `watchlist` 索引映射至新槽位對應的索引。
+fn remap_visible_slot_index(idx: usize, old_visible: &[usize], new_visible: &[usize]) -> usize {
+    old_visible
+        .iter()
+        .position(|&v| v == idx)
+        .and_then(|slot| new_visible.get(slot).copied())
+        .unwrap_or(idx)
 }
 
 // 匯率卡片右鍵選單指令 ID
@@ -645,6 +655,12 @@ impl AppState {
                 }
                 WorkerEvent::Error(e) => {
                     self.last_error = Some(e);
+                    if matches!(
+                        self.worker_status,
+                        WorkerStatus::Updating | WorkerStatus::Initializing
+                    ) {
+                        self.worker_status = WorkerStatus::Updated;
+                    }
                 }
             }
         }
@@ -698,6 +714,27 @@ impl AppState {
             }
         }
         None
+    }
+
+    /// 拖曳重排自選股後，依新舊可見索引槽位映射更新 `self.hits` 中的卡片與子按鈕索引
+    fn remap_stock_hit_indices(&mut self, old_visible: &[usize], new_visible: &[usize]) {
+        for hit in &mut self.hits {
+            hit.target = match hit.target {
+                HitTarget::StockCard(i) => {
+                    HitTarget::StockCard(remap_visible_slot_index(i, old_visible, new_visible))
+                }
+                HitTarget::DragHandle(i) => {
+                    HitTarget::DragHandle(remap_visible_slot_index(i, old_visible, new_visible))
+                }
+                HitTarget::OpenQuote(i) => {
+                    HitTarget::OpenQuote(remap_visible_slot_index(i, old_visible, new_visible))
+                }
+                HitTarget::EditPos(i) => {
+                    HitTarget::EditPos(remap_visible_slot_index(i, old_visible, new_visible))
+                }
+                other => other,
+            };
+        }
     }
 
     /// 調整 scroll_y 使鍵盤焦點卡（nth）完整落入可視範圍
@@ -862,7 +899,10 @@ impl AppState {
             y = self.paint_filter_tabs(&ctx, y, tw_is_open, us_phase, &mut hits);
 
             // 3. 自選股／匯率捲動清單卡片（帶裁切區域與細緻捲軸）
-            let bottom_bar_h = if ctx.mode == ViewMode::FloatingWidget {
+            let bottom_bar_h = if ctx.mode == ViewMode::FloatingWidget
+                && self.last_error.is_none()
+                && !self.config.skip_save_on_unbacked
+            {
                 0
             } else {
                 self.sc(24)
@@ -1032,35 +1072,34 @@ impl AppState {
                 HitTarget::AddStock,
                 hits,
             );
+            // 「刷」按鈕：獨立青藍色系（Teal/Cyan）方便辨識（標準與浮動模式皆顯示）
+            let (ref_bg, ref_hov, ref_bd, ref_fg) = if dark {
+                (
+                    rgb(20, 62, 74),
+                    rgb(28, 84, 98),
+                    rgb(44, 124, 144),
+                    rgb(104, 226, 242),
+                )
+            } else {
+                (
+                    rgb(212, 244, 248),
+                    rgb(186, 236, 244),
+                    rgb(110, 198, 212),
+                    rgb(12, 112, 138),
+                )
+            };
+            push_btn_styled(
+                &mut rx,
+                lang.btn_top_refresh(),
+                w22,
+                ref_bg,
+                ref_hov,
+                ref_bd,
+                ref_fg,
+                HitTarget::Refresh,
+                hits,
+            );
             if !is_compact {
-                // 「刷」按鈕：獨立青藍色系（Teal/Cyan）方便辨識
-                let (ref_bg, ref_hov, ref_bd, ref_fg) = if dark {
-                    (
-                        rgb(20, 62, 74),
-                        rgb(28, 84, 98),
-                        rgb(44, 124, 144),
-                        rgb(104, 226, 242),
-                    )
-                } else {
-                    (
-                        rgb(212, 244, 248),
-                        rgb(186, 236, 244),
-                        rgb(110, 198, 212),
-                        rgb(12, 112, 138),
-                    )
-                };
-                push_btn_styled(
-                    &mut rx,
-                    lang.btn_top_refresh(),
-                    w22,
-                    ref_bg,
-                    ref_hov,
-                    ref_bd,
-                    ref_fg,
-                    HitTarget::Refresh,
-                    hits,
-                );
-
                 // 「頂」按鈕：獨立琥珀金黃色系（Amber/Gold），開啟置頂時更加醒目
                 let (pin_bg, pin_hov, pin_bd, pin_fg) = match (dark, self.config.always_on_top) {
                     (true, true) => (
@@ -3166,6 +3205,7 @@ fn trigger_force_refresh(cell: &RefCell<AppState>) {
     if let Some(w) = &st.worker {
         let _ = w.tx.send(WorkerCommand::ForceRefresh);
     }
+    st.last_error = None;
     st.worker_status = WorkerStatus::Updating;
     st.repaint();
 }
@@ -3337,6 +3377,20 @@ unsafe extern "system" fn main_wndproc(
                 };
                 if let Some((lang, err)) = save_err {
                     show_save_failed_alert(hwnd, dark, lang, &err);
+                }
+            }
+            0
+        }
+        WM_APP_DETAIL_POS_SAVE_SYNC => {
+            if lparam != 0 {
+                let req = unsafe { &mut *(lparam as *mut DetailPosSaveSyncReq) };
+                let mut st = cell.borrow_mut();
+                if let Some(idx) = st.config.watchlist.iter().position(|i| i.key() == req.key) {
+                    let prev_cfg = st.config.clone();
+                    st.config.watchlist[idx].shares = req.shares;
+                    st.config.watchlist[idx].avg_cost = req.avg_cost;
+                    req.result = st.try_save_and_sync_or_rollback(prev_cfg);
+                    st.repaint();
                 }
             }
             0
@@ -3625,60 +3679,77 @@ unsafe extern "system" fn main_wndproc(
                 }
             }
 
-            let mut st = cell.borrow_mut();
-            if let Some(from_idx) = st.dragging_fx_idx {
-                if let Some(HitTarget::FxCard(to_idx) | HitTarget::FxDragHandle(to_idx)) =
-                    st.hit_test(x, y)
-                    && from_idx != to_idx
-                    && from_idx < st.config.fx_watchlist.len()
-                    && to_idx < st.config.fx_watchlist.len()
-                {
-                    let item = st.config.fx_watchlist.remove(from_idx);
-                    st.config.fx_watchlist.insert(to_idx, item);
-                    st.dragging_fx_idx = Some(to_idx);
-                    st.drag_dirty = true;
-                    st.repaint();
+            let swapped = {
+                let mut st = cell.borrow_mut();
+                if let Some(from_idx) = st.dragging_fx_idx {
+                    if let Some(HitTarget::FxCard(to_idx) | HitTarget::FxDragHandle(to_idx)) =
+                        st.hit_test(x, y)
+                        && from_idx != to_idx
+                        && from_idx < st.config.fx_watchlist.len()
+                        && to_idx < st.config.fx_watchlist.len()
+                    {
+                        let item = st.config.fx_watchlist.remove(from_idx);
+                        st.config.fx_watchlist.insert(to_idx, item);
+                        st.dragging_fx_idx = Some(to_idx);
+                        st.drag_dirty = true;
+                        st.repaint();
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(from_idx) = st.dragging_idx {
+                    if let Some(
+                        HitTarget::StockCard(to_idx)
+                        | HitTarget::DragHandle(to_idx)
+                        | HitTarget::OpenQuote(to_idx)
+                        | HitTarget::EditPos(to_idx),
+                    ) = st.hit_test(x, y)
+                        && from_idx != to_idx
+                        && from_idx < st.config.watchlist.len()
+                        && to_idx < st.config.watchlist.len()
+                    {
+                        let old_visible = st.visible_indices();
+                        let item = st.config.watchlist.remove(from_idx);
+                        st.config.watchlist.insert(to_idx, item);
+                        let new_visible = st.visible_indices();
+                        st.remap_stock_hit_indices(&old_visible, &new_visible);
+                        st.dragging_idx = Some(to_idx);
+                        st.drag_dirty = true;
+                        st.repaint();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let hit = st.hit_test(x, y);
+                    let new_hover_card = match hit {
+                        Some(
+                            HitTarget::StockCard(i)
+                            | HitTarget::EditPos(i)
+                            | HitTarget::OpenQuote(i)
+                            | HitTarget::DragHandle(i)
+                            | HitTarget::FxCard(i)
+                            | HitTarget::FxDragHandle(i),
+                        ) => Some(i),
+                        _ => None,
+                    };
+                    // 滑鼠操作時清除鍵盤焦點（鍵盤操作時才設為 Some）
+                    let mut changed = hit != st.hover_target || new_hover_card != st.hover_card;
+                    if st.kbd_focus.is_some() {
+                        st.kbd_focus = None;
+                        changed = true;
+                    }
+                    if changed {
+                        st.hover_target = hit;
+                        st.hover_card = new_hover_card;
+                        st.repaint();
+                    }
+                    false
                 }
-            } else if let Some(from_idx) = st.dragging_idx {
-                if let Some(
-                    HitTarget::StockCard(to_idx)
-                    | HitTarget::DragHandle(to_idx)
-                    | HitTarget::OpenQuote(to_idx)
-                    | HitTarget::EditPos(to_idx),
-                ) = st.hit_test(x, y)
-                    && from_idx != to_idx
-                    && from_idx < st.config.watchlist.len()
-                    && to_idx < st.config.watchlist.len()
-                {
-                    let item = st.config.watchlist.remove(from_idx);
-                    st.config.watchlist.insert(to_idx, item);
-                    st.dragging_idx = Some(to_idx);
-                    st.drag_dirty = true;
-                    st.repaint();
-                }
-            } else {
-                let hit = st.hit_test(x, y);
-                let new_hover_card = match hit {
-                    Some(
-                        HitTarget::StockCard(i)
-                        | HitTarget::EditPos(i)
-                        | HitTarget::OpenQuote(i)
-                        | HitTarget::DragHandle(i)
-                        | HitTarget::FxCard(i)
-                        | HitTarget::FxDragHandle(i),
-                    ) => Some(i),
-                    _ => None,
-                };
-                // 滑鼠操作時清除鍵盤焦點（鍵盤操作時才設為 Some）
-                let mut changed = hit != st.hover_target || new_hover_card != st.hover_card;
-                if st.kbd_focus.is_some() {
-                    st.kbd_focus = None;
-                    changed = true;
-                }
-                if changed {
-                    st.hover_target = hit;
-                    st.hover_card = new_hover_card;
-                    st.repaint();
+            };
+            if swapped {
+                unsafe {
+                    UpdateWindow(hwnd);
                 }
             }
             0
@@ -4324,5 +4395,17 @@ mod tests {
             assert!(!summary_hint(true, lang).is_empty());
             assert!(!summary_hint(false, lang).is_empty());
         }
+    }
+
+    #[test]
+    fn remap_visible_slot_index_preserves_slots() {
+        // 含非當前市場項目（idx=1）的拖曳：0 -> 3 後，old=[0,2,3] 應對齊 new=[1,2,3]
+        let old_visible = [0, 2, 3];
+        let new_visible = [1, 2, 3];
+        assert_eq!(remap_visible_slot_index(0, &old_visible, &new_visible), 1);
+        assert_eq!(remap_visible_slot_index(2, &old_visible, &new_visible), 2);
+        assert_eq!(remap_visible_slot_index(3, &old_visible, &new_visible), 3);
+        // 未出現於 old_visible 的索引維持原值
+        assert_eq!(remap_visible_slot_index(9, &old_visible, &new_visible), 9);
     }
 }

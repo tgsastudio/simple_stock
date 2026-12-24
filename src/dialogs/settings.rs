@@ -33,6 +33,84 @@ const ID_SET_REPORT_ISSUE: i32 = 329;
 
 const OPACITY_STEPS: [f32; 8] = [1.0, 0.92, 0.85, 0.75, 0.65, 0.50, 0.35, 0.25];
 
+const ABOUT_CLIENT_H: i32 = 416;
+const ABOUT_MID_DIV_Y: i32 = 174;
+const ABOUT_AUTHOR_LBL_Y: i32 = 182;
+const ABOUT_AUTHOR_EDIT_Y: i32 = 204;
+const ABOUT_AUTHOR_EDIT_H: i32 = 56;
+const ABOUT_FAQ_EDIT_H: i32 = 68;
+const ABOUT_MIN_AUTHOR_H: i32 = 20;
+const ABOUT_MIN_FAQ_H: i32 = 24;
+const ABOUT_LBL_H: i32 = 20;
+const ABOUT_LBL_GAP: i32 = 2;
+const ABOUT_SEC_GAP: i32 = 8;
+const ABOUT_BOT_DIV_GAP: i32 = 8;
+const ABOUT_BTN_GAP: i32 = 10;
+const ABOUT_BTN_H: i32 = 26;
+const ABOUT_BOT_MARGIN: i32 = 14;
+const ABOUT_AUTHOR_EDIT_STYLE: u32 =
+    WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_AUTOVSCROLL | ES_READONLY_STYLE | WS_TABSTOP;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AboutTabLayout {
+    outer_w: i32,
+    outer_h: i32,
+    client_h_l: i32,
+    author_y_l: i32,
+    author_h_l: i32,
+    faq_lbl_y_l: i32,
+    faq_y_l: i32,
+    faq_h_l: i32,
+    bot_div_y_l: i32,
+    btn_y_l: i32,
+}
+
+/// 依 DPI 與螢幕工作區高度計算「關於」分頁配置；若預設外框超過 `wa_h - sc(dpi, 16)`，
+/// 等比例壓縮「作者的話」與「常見問題」高度，確保底部操作按鈕完整落在工作區內。
+fn compute_about_tab_layout(dpi: u32, work_area_h: i32) -> AboutTabLayout {
+    let (outer_w, default_outer_h) = dlg_outer_size(dpi, 444, ABOUT_CLIENT_H);
+    let max_outer_h = work_area_h - sc(dpi, 16);
+    let excess_px = (default_outer_h - max_outer_h).max(0);
+
+    let avail_author = ABOUT_AUTHOR_EDIT_H - ABOUT_MIN_AUTHOR_H;
+    let avail_faq = ABOUT_FAQ_EDIT_H - ABOUT_MIN_FAQ_H;
+    let total_avail = avail_author + avail_faq;
+
+    let shrink_l = if excess_px > 0 && total_avail > 0 {
+        let scale = dpi as f32 / 96.0;
+        ((excess_px as f32 / scale).ceil() as i32).clamp(0, total_avail)
+    } else {
+        0
+    };
+
+    let shrink_author =
+        ((shrink_l * avail_author + total_avail / 2) / total_avail).min(avail_author);
+    let shrink_faq = (shrink_l - shrink_author).min(avail_faq);
+    let shrink_author = (shrink_l - shrink_faq).min(avail_author);
+
+    let author_h_l = ABOUT_AUTHOR_EDIT_H - shrink_author;
+    let faq_h_l = ABOUT_FAQ_EDIT_H - shrink_faq;
+    let faq_lbl_y_l = ABOUT_AUTHOR_EDIT_Y + author_h_l + ABOUT_SEC_GAP;
+    let faq_y_l = faq_lbl_y_l + ABOUT_LBL_H + ABOUT_LBL_GAP;
+    let bot_div_y_l = faq_y_l + faq_h_l + ABOUT_BOT_DIV_GAP;
+    let btn_y_l = bot_div_y_l + ABOUT_BTN_GAP;
+    let client_h_l = btn_y_l + ABOUT_BTN_H + ABOUT_BOT_MARGIN;
+    let (_, outer_h) = dlg_outer_size(dpi, 444, client_h_l);
+
+    AboutTabLayout {
+        outer_w,
+        outer_h,
+        client_h_l,
+        author_y_l: ABOUT_AUTHOR_EDIT_Y,
+        author_h_l,
+        faq_lbl_y_l,
+        faq_y_l,
+        faq_h_l,
+        bot_div_y_l,
+        btn_y_l,
+    }
+}
+
 struct SettingsState<'a> {
     cfg: RefCell<AppConfig>,
     /// 開啟對話框時的初始設定快照（用於判斷是否有未儲存的變更）
@@ -47,6 +125,7 @@ struct SettingsState<'a> {
     tab_font_active: HFONT,
     small_font: HFONT,
     active_tab: Cell<usize>,
+    bot_div_y: Cell<i32>,
     tab_btns: [HWND; 4],
     tab_ctrls: [Vec<HWND>; 4],
     initial_autostart: bool,
@@ -64,15 +143,54 @@ fn switch_settings_tab(dlg: HWND, st: &SettingsState<'_>, tab: usize) {
         return;
     }
     st.active_tab.set(tab);
-    let (target_h, btn_y) = if tab == 3 {
-        (dlg_outer_size(st.dpi, 444, 516).1, sc(st.dpi, 472))
-    } else {
-        (dlg_outer_size(st.dpi, 444, 260).1, sc(st.dpi, 216))
-    };
     let btn_w = sc(st.dpi, 84);
     let btn_h = sc(st.dpi, 26);
     unsafe {
         let (wa_x, wa_y, wa_w, wa_h) = monitor_work_area(dlg);
+        let (target_h, btn_y) = if tab == 3 {
+            let layout = compute_about_tab_layout(st.dpi, wa_h);
+            st.bot_div_y.set(sc(st.dpi, layout.bot_div_y_l));
+            let author_edit = GetDlgItem(dlg, ID_SET_ABOUT_AUTHOR);
+            if !author_edit.is_null() {
+                SetWindowPos(
+                    author_edit,
+                    ptr::null_mut(),
+                    sc(st.dpi, 18),
+                    sc(st.dpi, layout.author_y_l),
+                    sc(st.dpi, 408),
+                    sc(st.dpi, layout.author_h_l),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let faq_lbl = GetDlgItem(dlg, ID_SET_ABOUT_FAQ_LBL);
+            if !faq_lbl.is_null() {
+                SetWindowPos(
+                    faq_lbl,
+                    ptr::null_mut(),
+                    sc(st.dpi, 18),
+                    sc(st.dpi, layout.faq_lbl_y_l),
+                    sc(st.dpi, 408),
+                    sc(st.dpi, ABOUT_LBL_H),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let faq_edit = GetDlgItem(dlg, ID_SET_ABOUT_FAQ);
+            if !faq_edit.is_null() {
+                SetWindowPos(
+                    faq_edit,
+                    ptr::null_mut(),
+                    sc(st.dpi, 18),
+                    sc(st.dpi, layout.faq_y_l),
+                    sc(st.dpi, 408),
+                    sc(st.dpi, layout.faq_h_l),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            (layout.outer_h, sc(st.dpi, layout.btn_y_l))
+        } else {
+            st.bot_div_y.set(sc(st.dpi, 204));
+            (dlg_outer_size(st.dpi, 444, 260).1, sc(st.dpi, 216))
+        };
         let mut wr: RECT = std::mem::zeroed();
         let mut pos_flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
         let mut new_x = 0;
@@ -473,17 +591,13 @@ unsafe extern "system" fn settings_wndproc(
             if active_tab == 3 {
                 let mid_div = RECT {
                     left: sc(st.dpi, 18),
-                    top: sc(st.dpi, 186),
+                    top: sc(st.dpi, ABOUT_MID_DIV_Y),
                     right: rc.right - sc(st.dpi, 18),
-                    bottom: sc(st.dpi, 186) + div_h,
+                    bottom: sc(st.dpi, ABOUT_MID_DIV_Y) + div_h,
                 };
                 FillRect(hdc, &mid_div, div_brush);
             }
-            let bot_y = if active_tab == 3 {
-                sc(st.dpi, 460)
-            } else {
-                sc(st.dpi, 204)
-            };
+            let bot_y = st.bot_div_y.get();
             let bot_div = RECT {
                 left: sc(st.dpi, 16),
                 top: bot_y,
@@ -1357,9 +1471,9 @@ where
         },
         SS_NOPREFIX | SS_ENDELLIPSIS,
         18,
-        92,
+        90,
         408,
-        22,
+        20,
         ID_SET_UPD_STATUS,
         small_font,
     ));
@@ -1371,7 +1485,7 @@ where
         lang.dpapi_encrypted_note(),
         SS_NOPREFIX,
         18,
-        118,
+        112,
         408,
         34,
         0,
@@ -1390,9 +1504,9 @@ where
         &cfg_path_str,
         SS_PATHELLIPSIS | SS_NOPREFIX,
         18,
-        156,
+        148,
         408,
-        22,
+        20,
         0,
         small_font,
     ));
@@ -1406,9 +1520,9 @@ where
         lang.about_author_title(),
         SS_NOPREFIX,
         18,
-        196,
+        ABOUT_AUTHOR_LBL_Y,
         408,
-        20,
+        ABOUT_LBL_H,
         ID_SET_ABOUT_AUTHOR_LBL,
         font_semi,
     ));
@@ -1418,11 +1532,11 @@ where
         dark,
         "EDIT",
         lang.about_author_body(),
-        WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_AUTOVSCROLL | ES_READONLY_STYLE,
+        ABOUT_AUTHOR_EDIT_STYLE,
         18,
-        218,
+        ABOUT_AUTHOR_EDIT_Y,
         408,
-        98,
+        ABOUT_AUTHOR_EDIT_H,
         ID_SET_ABOUT_AUTHOR,
         small_font,
     );
@@ -1439,6 +1553,7 @@ where
     tab_ctrls[3].push(author_edit);
 
     // 常見問題區塊（可垂直捲動）
+    let init_faq_lbl_y = ABOUT_AUTHOR_EDIT_Y + ABOUT_AUTHOR_EDIT_H + ABOUT_SEC_GAP;
     tab_ctrls[3].push(create_ctrl(
         dlg,
         dpi,
@@ -1447,9 +1562,9 @@ where
         lang.about_faq_title(),
         SS_NOPREFIX,
         18,
-        324,
+        init_faq_lbl_y,
         408,
-        20,
+        ABOUT_LBL_H,
         ID_SET_ABOUT_FAQ_LBL,
         font_semi,
     ));
@@ -1461,9 +1576,9 @@ where
         lang.about_faq_body(),
         WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_READONLY_STYLE | WS_TABSTOP,
         18,
-        346,
+        init_faq_lbl_y + ABOUT_LBL_H + ABOUT_LBL_GAP,
         408,
-        106,
+        ABOUT_FAQ_EDIT_H,
         ID_SET_ABOUT_FAQ,
         small_font,
     );
@@ -1534,6 +1649,7 @@ where
         tab_font_active: font_semi,
         small_font,
         active_tab: Cell::new(0),
+        bot_div_y: Cell::new(sc(dpi, 204)),
         tab_btns,
         tab_ctrls,
         initial_autostart,
@@ -1571,5 +1687,65 @@ where
             cfg.last_update_check = updated_check;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn about_tab_fits_192dpi_work_area_and_clamps_compact_screens() {
+        // 192 DPI (200%) @ 1080p 工作區 984px：預設邏輯高度 <= 416、外框總高 <= 960（實際 < 920）
+        let layout_192 = compute_about_tab_layout(192, 984);
+        assert!(
+            layout_192.client_h_l <= 416,
+            "192 DPI 關於分頁邏輯高度應 <= 416，實際 {}",
+            layout_192.client_h_l
+        );
+        assert!(
+            layout_192.outer_h <= 960,
+            "192 DPI 外框高度應 <= 960px，實際 {}",
+            layout_192.outer_h
+        );
+        assert!(
+            layout_192.outer_h < 920,
+            "192 DPI 外框高度應 < 920px 留有餘裕，實際 {}",
+            layout_192.outer_h
+        );
+        assert!(layout_192.btn_y_l + ABOUT_BTN_H < layout_192.client_h_l);
+
+        // 240 DPI (250%) @ 1080p 工作區 984px：須觸發動態壓縮並使外框 <= wa_h - sc(240, 16)
+        let layout_240 = compute_about_tab_layout(240, 984);
+        assert!(
+            layout_240.outer_h <= 984 - sc(240, 16),
+            "240 DPI 應壓縮至工作區安全高度內: outer_h={} > {}",
+            layout_240.outer_h,
+            984 - sc(240, 16)
+        );
+        assert!(layout_240.author_h_l >= ABOUT_MIN_AUTHOR_H);
+        assert!(layout_240.faq_h_l >= ABOUT_MIN_FAQ_H);
+        assert!(layout_240.author_y_l + layout_240.author_h_l < layout_240.faq_lbl_y_l);
+        assert!(layout_240.faq_lbl_y_l + ABOUT_LBL_H <= layout_240.faq_y_l);
+        assert!(layout_240.faq_y_l + layout_240.faq_h_l < layout_240.bot_div_y_l);
+        assert!(layout_240.bot_div_y_l < layout_240.btn_y_l);
+        assert!(layout_240.btn_y_l + ABOUT_BTN_H < layout_240.client_h_l);
+
+        // 168 DPI (175%) @ 768p 矮工作區 720px：須觸發動態壓縮並保留完整按鈕空間
+        let layout_168 = compute_about_tab_layout(168, 720);
+        assert!(
+            layout_168.outer_h <= 720 - sc(168, 16),
+            "168 DPI 矮螢幕應壓縮至工作區安全高度內: outer_h={} > {}",
+            layout_168.outer_h,
+            720 - sc(168, 16)
+        );
+        assert!(layout_168.btn_y_l + ABOUT_BTN_H < layout_168.client_h_l);
+
+        // P1-12：作者的話唯讀多行編輯框須含 WS_TABSTOP 供純鍵盤焦點進入捲動
+        assert_ne!(
+            ABOUT_AUTHOR_EDIT_STYLE & WS_TABSTOP,
+            0,
+            "ID_SET_ABOUT_AUTHOR 必須啟用 WS_TABSTOP"
+        );
     }
 }
