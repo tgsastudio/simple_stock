@@ -9,7 +9,9 @@ use crate::i18n::{Lang, QuoteError, resolve_lang};
 use crate::market_hours::{
     TradingPeriod, UsPhase, current_market_status, current_market_status_at, us_eastern_offset,
 };
-use crate::quote::{IntradayChartData, QuoteData, build_agent, fetch_intraday_chart, sanitize_symbol};
+use crate::quote::{
+    IntradayChartData, QuoteData, build_agent, fetch_intraday_chart, sanitize_symbol,
+};
 use crate::win32_util::{
     apply_dark_title_bar, draw_text_fit, font_bold, font_regular, font_semibold,
     format_compact_amount, format_compact_volume, format_number, format_shares,
@@ -19,15 +21,15 @@ use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use std::cell::RefCell;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::{Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, Ellipse, EndPaint, FillRect,
+    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
     HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT,
     PS_DOT, PS_SOLID, Polygon, Polyline, RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject,
     SetBkMode, SetTextColor, TRANSPARENT,
@@ -38,13 +40,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetWindowLongPtrW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsIconic, IsWindow,
-    IsWindowVisible,
-    KillTimer, LoadCursorW, LoadImageW, MINMAXINFO, PostMessageW, RegisterClassW, SIZE_MINIMIZED,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetClientRect, GetWindowLongPtrW, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsIconic, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadImageW, MINMAXINFO, PostMessageW, RegisterClassW,
+    SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 /// 通知主視窗：在詳情視窗內編輯了持股資訊（由 `take_pending_pos_saves()` 取出待套用項目）
@@ -172,7 +175,11 @@ impl RefreshChoice {
     }
 
     fn all() -> [RefreshChoice; 3] {
-        [RefreshChoice::Sec30, RefreshChoice::Min5, RefreshChoice::Min10]
+        [
+            RefreshChoice::Sec30,
+            RefreshChoice::Min5,
+            RefreshChoice::Min10,
+        ]
     }
 }
 
@@ -443,11 +450,8 @@ impl DetailState {
         let lang = self.lang();
         let dark = self.config.dark_mode;
         let now_ts = Utc::now().timestamp();
-        let period = active_trading_period(
-            self.chart.as_ref(),
-            self.initial_quote.as_ref(),
-            now_ts,
-        );
+        let period =
+            active_trading_period(self.chart.as_ref(), self.initial_quote.as_ref(), now_ts);
         let fallback = current_market_status(self.config.include_us_extended);
 
         let is_open_or_ext = match self.item.market {
@@ -475,17 +479,37 @@ impl DetailState {
         match is_open_or_ext {
             1 => (
                 lang.market_open_badge(),
-                if dark { rgb(18, 56, 38) } else { rgb(220, 252, 231) },
-                if dark { rgb(52, 211, 130) } else { rgb(22, 163, 74) },
+                if dark {
+                    rgb(18, 56, 38)
+                } else {
+                    rgb(220, 252, 231)
+                },
+                if dark {
+                    rgb(52, 211, 130)
+                } else {
+                    rgb(22, 163, 74)
+                },
             ),
             2 => (
                 lang.market_extended_badge(),
-                if dark { rgb(66, 52, 16) } else { rgb(254, 249, 195) },
-                if dark { rgb(250, 204, 21) } else { rgb(202, 138, 4) },
+                if dark {
+                    rgb(66, 52, 16)
+                } else {
+                    rgb(254, 249, 195)
+                },
+                if dark {
+                    rgb(250, 204, 21)
+                } else {
+                    rgb(202, 138, 4)
+                },
             ),
             _ => (
                 lang.market_closed_badge(),
-                if dark { rgb(39, 46, 61) } else { rgb(226, 232, 240) },
+                if dark {
+                    rgb(39, 46, 61)
+                } else {
+                    rgb(226, 232, 240)
+                },
                 rgb(115, 122, 135),
             ),
         }
@@ -679,7 +703,8 @@ impl DetailState {
             return None;
         }
         let plot_w = (pr.right - pr.left).max(1);
-        let axis = resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
+        let axis =
+            resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
         map_x_to_point_index(
             x,
             pr.left,
@@ -709,45 +734,105 @@ impl DetailState {
 
         // Palette（集中建立後解構回本地名稱，供下方既有繪製程式碼沿用）
         let pal = ChartPalette {
-            bg_col: if dark { rgb(18, 21, 28) } else { rgb(243, 246, 251) },
-            card_bg: if dark { rgb(24, 28, 36) } else { rgb(255, 255, 255) },
-            card_border: if dark { rgb(40, 48, 64) } else { rgb(214, 222, 234) },
-            text_primary: if dark { rgb(241, 245, 249) } else { rgb(15, 23, 42) },
-            text_muted: if dark { rgb(148, 163, 184) } else { rgb(100, 116, 139) },
-            text_dim: if dark { rgb(100, 116, 139) } else { rgb(148, 163, 184) },
-            div_col: if dark { rgb(38, 45, 61) } else { rgb(226, 232, 240) },
-            grid_col: if dark { rgb(35, 41, 54) } else { rgb(236, 240, 247) },
+            bg_col: if dark {
+                rgb(18, 21, 28)
+            } else {
+                rgb(243, 246, 251)
+            },
+            card_bg: if dark {
+                rgb(24, 28, 36)
+            } else {
+                rgb(255, 255, 255)
+            },
+            card_border: if dark {
+                rgb(40, 48, 64)
+            } else {
+                rgb(214, 222, 234)
+            },
+            text_primary: if dark {
+                rgb(241, 245, 249)
+            } else {
+                rgb(15, 23, 42)
+            },
+            text_muted: if dark {
+                rgb(148, 163, 184)
+            } else {
+                rgb(100, 116, 139)
+            },
+            text_dim: if dark {
+                rgb(100, 116, 139)
+            } else {
+                rgb(148, 163, 184)
+            },
+            div_col: if dark {
+                rgb(38, 45, 61)
+            } else {
+                rgb(226, 232, 240)
+            },
+            grid_col: if dark {
+                rgb(35, 41, 54)
+            } else {
+                rgb(236, 240, 247)
+            },
             up_col: if self.is_red_up() {
-                if dark { rgb(239, 68, 68) } else { rgb(220, 38, 38) }
+                if dark {
+                    rgb(239, 68, 68)
+                } else {
+                    rgb(220, 38, 38)
+                }
             } else if dark {
                 rgb(34, 197, 94)
             } else {
                 rgb(22, 163, 74)
             },
             down_col: if self.is_red_up() {
-                if dark { rgb(34, 197, 94) } else { rgb(22, 163, 74) }
+                if dark {
+                    rgb(34, 197, 94)
+                } else {
+                    rgb(22, 163, 74)
+                }
             } else if dark {
                 rgb(239, 68, 68)
             } else {
                 rgb(220, 38, 38)
             },
             up_fill: if self.is_red_up() {
-                if dark { rgb(58, 26, 32) } else { rgb(254, 226, 226) }
+                if dark {
+                    rgb(58, 26, 32)
+                } else {
+                    rgb(254, 226, 226)
+                }
             } else if dark {
                 rgb(22, 54, 38)
             } else {
                 rgb(220, 252, 231)
             },
             down_fill: if self.is_red_up() {
-                if dark { rgb(22, 54, 38) } else { rgb(220, 252, 231) }
+                if dark {
+                    rgb(22, 54, 38)
+                } else {
+                    rgb(220, 252, 231)
+                }
             } else if dark {
                 rgb(58, 26, 32)
             } else {
                 rgb(254, 226, 226)
             },
-            amber_col: if dark { rgb(245, 158, 11) } else { rgb(217, 119, 6) },
-            cyan_col: if dark { rgb(56, 189, 248) } else { rgb(2, 132, 199) },
-            blue_col: if dark { rgb(96, 165, 250) } else { rgb(37, 99, 235) },
+            amber_col: if dark {
+                rgb(245, 158, 11)
+            } else {
+                rgb(217, 119, 6)
+            },
+            cyan_col: if dark {
+                rgb(56, 189, 248)
+            } else {
+                rgb(2, 132, 199)
+            },
+            blue_col: if dark {
+                rgb(96, 165, 250)
+            } else {
+                rgb(37, 99, 235)
+            },
         };
         let ChartPalette {
             bg_col,
@@ -766,7 +851,12 @@ impl DetailState {
         unsafe {
             SetBkMode(dc, TRANSPARENT as i32);
             let bg_br = CreateSolidBrush(bg_col);
-            let full_rc = RECT { left: 0, top: 0, right: w, bottom: h };
+            let full_rc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
             FillRect(dc, &full_rc, bg_br);
             DeleteObject(bg_br as _);
         }
@@ -781,62 +871,128 @@ impl DetailState {
 
         // 網頁 ↗ 按鈕
         let web_w = sc(58);
-        let web_rc = RECT { left: rx - web_w, top: top_y, right: rx, bottom: top_y + btn_h };
+        let web_rc = RECT {
+            left: rx - web_w,
+            top: top_y,
+            right: rx,
+            bottom: top_y + btn_h,
+        };
         let web_hover = matches!(self.hover_target, Some(DetailHitTarget::OpenWeb));
         draw_pill(
             dc,
             &web_rc,
             sc(6),
             if web_hover {
-                if dark { rgb(45, 55, 72) } else { rgb(226, 232, 240) }
+                if dark {
+                    rgb(45, 55, 72)
+                } else {
+                    rgb(226, 232, 240)
+                }
             } else {
-                if dark { rgb(30, 36, 48) } else { rgb(241, 245, 249) }
+                if dark {
+                    rgb(30, 36, 48)
+                } else {
+                    rgb(241, 245, 249)
+                }
             },
             card_border,
             lang.btn_web_link(),
             text_primary,
             self.fonts.small_bold,
         );
-        self.hits.push(DetailHitRect { rect: web_rc, target: DetailHitTarget::OpenWeb });
+        self.hits.push(DetailHitRect {
+            rect: web_rc,
+            target: DetailHitTarget::OpenWeb,
+        });
         rx -= web_w + sc(6);
 
         // 手動刷新按鈕（青藍色）
         let ref_w = sc(30);
-        let ref_rc = RECT { left: rx - ref_w, top: top_y, right: rx, bottom: top_y + btn_h };
+        let ref_rc = RECT {
+            left: rx - ref_w,
+            top: top_y,
+            right: rx,
+            bottom: top_y + btn_h,
+        };
         let ref_hover = matches!(self.hover_target, Some(DetailHitTarget::RefreshNow));
         draw_pill(
             dc,
             &ref_rc,
             sc(6),
             if ref_hover {
-                if dark { rgb(18, 72, 96) } else { rgb(186, 230, 253) }
+                if dark {
+                    rgb(18, 72, 96)
+                } else {
+                    rgb(186, 230, 253)
+                }
             } else {
-                if dark { rgb(14, 58, 77) } else { rgb(224, 242, 254) }
+                if dark {
+                    rgb(14, 58, 77)
+                } else {
+                    rgb(224, 242, 254)
+                }
             },
-            if dark { rgb(2, 132, 199) } else { rgb(56, 189, 248) },
+            if dark {
+                rgb(2, 132, 199)
+            } else {
+                rgb(56, 189, 248)
+            },
             lang.btn_refresh_icon(),
             cyan_col,
             self.fonts.small_bold,
         );
-        self.hits.push(DetailHitRect { rect: ref_rc, target: DetailHitTarget::RefreshNow });
+        self.hits.push(DetailHitRect {
+            rect: ref_rc,
+            target: DetailHitTarget::RefreshNow,
+        });
         rx -= ref_w + sc(8);
 
         // 30s / 5m / 10m 刷新選項
         for choice in RefreshChoice::all().iter().rev() {
             let cw = sc(36);
-            let crc = RECT { left: rx - cw, top: top_y, right: rx, bottom: top_y + btn_h };
+            let crc = RECT {
+                left: rx - cw,
+                top: top_y,
+                right: rx,
+                bottom: top_y + btn_h,
+            };
             let active = self.refresh_choice == *choice;
             let hov = matches!(self.hover_target, Some(DetailHitTarget::RefreshChoice(c)) if c == *choice);
             let fill = if active {
                 rgb(37, 99, 235)
             } else if hov {
-                if dark { rgb(45, 55, 72) } else { rgb(226, 232, 240) }
+                if dark {
+                    rgb(45, 55, 72)
+                } else {
+                    rgb(226, 232, 240)
+                }
             } else {
-                if dark { rgb(30, 36, 48) } else { rgb(241, 245, 249) }
+                if dark {
+                    rgb(30, 36, 48)
+                } else {
+                    rgb(241, 245, 249)
+                }
             };
-            let border = if active { rgb(59, 130, 246) } else { card_border };
-            let fg = if active { rgb(255, 255, 255) } else { text_muted };
-            draw_pill(dc, &crc, sc(6), fill, border, choice.label(), fg, self.fonts.small_bold);
+            let border = if active {
+                rgb(59, 130, 246)
+            } else {
+                card_border
+            };
+            let fg = if active {
+                rgb(255, 255, 255)
+            } else {
+                text_muted
+            };
+            draw_pill(
+                dc,
+                &crc,
+                sc(6),
+                fill,
+                border,
+                choice.label(),
+                fg,
+                self.fonts.small_bold,
+            );
             self.hits.push(DetailHitRect {
                 rect: crc,
                 target: DetailHitTarget::RefreshChoice(*choice),
@@ -847,39 +1003,88 @@ impl DetailState {
         // 左側：市場徽章 + 代碼名稱 + 開/休市標記 + 現價與漲跌
         let mut lx = pad;
         let mkt_w = sc(30);
-        let mkt_rc = RECT { left: lx, top: top_y + sc(3), right: lx + mkt_w, bottom: top_y + sc(23) };
+        let mkt_rc = RECT {
+            left: lx,
+            top: top_y + sc(3),
+            right: lx + mkt_w,
+            bottom: top_y + sc(23),
+        };
         let (mkt_bg, mkt_bd, mkt_fg) = match self.item.market {
             Market::Tw => (
-                if dark { rgb(30, 58, 95) } else { rgb(219, 234, 254) },
+                if dark {
+                    rgb(30, 58, 95)
+                } else {
+                    rgb(219, 234, 254)
+                },
                 rgb(37, 99, 235),
                 blue_col,
             ),
             Market::Us => (
-                if dark { rgb(49, 46, 129) } else { rgb(224, 231, 255) },
+                if dark {
+                    rgb(49, 46, 129)
+                } else {
+                    rgb(224, 231, 255)
+                },
                 rgb(99, 102, 241),
-                if dark { rgb(165, 180, 252) } else { rgb(79, 70, 229) },
+                if dark {
+                    rgb(165, 180, 252)
+                } else {
+                    rgb(79, 70, 229)
+                },
             ),
         };
-        draw_pill(dc, &mkt_rc, sc(5), mkt_bg, mkt_bd, self.item.market.badge(), mkt_fg, self.fonts.badge);
+        draw_pill(
+            dc,
+            &mkt_rc,
+            sc(5),
+            mkt_bg,
+            mkt_bd,
+            self.item.market.badge(),
+            mkt_fg,
+            self.fonts.badge,
+        );
         lx += mkt_w + sc(8);
 
         let disp_name = self.preferred_display_name();
-        let title_str = if disp_name.is_empty() || disp_name.eq_ignore_ascii_case(&self.item.symbol) {
+        let title_str = if disp_name.is_empty() || disp_name.eq_ignore_ascii_case(&self.item.symbol)
+        {
             self.item.symbol.to_uppercase()
         } else {
             format!("{} {}", self.item.symbol.to_uppercase(), disp_name)
         };
 
         let title_max_r = (rx - sc(10)).max(lx + sc(80));
-        let title_rc = RECT { left: lx, top: top_y, right: title_max_r, bottom: top_y + sc(26) };
-        draw_text_rect(dc, &title_str, &title_rc, text_primary, self.fonts.title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let title_rc = RECT {
+            left: lx,
+            top: top_y,
+            right: title_max_r,
+            bottom: top_y + sc(26),
+        };
+        draw_text_rect(
+            dc,
+            &title_str,
+            &title_rc,
+            text_primary,
+            self.fonts.title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
 
         // 第二行：現價 + 漲跌 + 開休市徽章
         let row2_y = top_y + sc(30);
         let (cur_price, prev_close, chg, pct) = if let Some(c) = &self.chart {
-            (Some(c.price), Some(c.prev_close), c.change, c.change_percent)
+            (
+                Some(c.price),
+                Some(c.prev_close),
+                c.change,
+                c.change_percent,
+            )
         } else if let Some(q) = &self.initial_quote {
-            (Some(q.price), Some(q.prev_close), q.change, q.change_percent)
+            (
+                Some(q.price),
+                Some(q.prev_close),
+                q.change,
+                q.change_percent,
+            )
         } else {
             (None, None, 0.0, 0.0)
         };
@@ -910,7 +1115,16 @@ impl DetailState {
             right: w - pad,
             bottom: row2_y + sc(23),
         };
-        draw_pill(dc, &st_rc, sc(10), st_bg, st_bg, st_label, st_fg, self.fonts.badge);
+        draw_pill(
+            dc,
+            &st_rc,
+            sc(10),
+            st_bg,
+            st_bg,
+            st_label,
+            st_fg,
+            self.fonts.badge,
+        );
 
         let avail_right = (st_rc.left - sc(10)).max(pad + sc(40));
         let avail_w = (avail_right - pad).max(sc(40));
@@ -965,7 +1179,12 @@ impl DetailState {
         let bottom_cards_h = sc(146);
         let chart_top = row2_y + sc(32);
         let chart_bottom = (h - pad - footer_h - bottom_cards_h - sc(10)).max(chart_top + sc(150));
-        let chart_rc = RECT { left: pad, top: chart_top, right: w - pad, bottom: chart_bottom };
+        let chart_rc = RECT {
+            left: pad,
+            top: chart_top,
+            right: w - pad,
+            bottom: chart_bottom,
+        };
         draw_round_card(dc, &chart_rc, sc(10), card_bg, card_border);
 
         // 十字查價列
@@ -992,7 +1211,8 @@ impl DetailState {
                     col,
                 )
             } else {
-                let col = valid_open.map_or(up_col, |op| if pt.price >= op { up_col } else { down_col });
+                let col =
+                    valid_open.map_or(up_col, |op| if pt.price >= op { up_col } else { down_col });
                 ("--".to_string(), "--".to_string(), col)
             };
             let msg = format!(
@@ -1015,11 +1235,29 @@ impl DetailState {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
         } else if let Some(err) = &self.last_error {
-            let err_col = if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) };
+            let err_col = if dark {
+                rgb(248, 113, 113)
+            } else {
+                rgb(220, 38, 38)
+            };
             let summary = err.summary(lang);
-            draw_text_rect(dc, &summary, &readout_rc, err_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_text_rect(
+                dc,
+                &summary,
+                &readout_rc,
+                err_col,
+                self.fonts.small,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
         } else if self.loading {
-            draw_text_rect(dc, lang.chart_loading(), &readout_rc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text_rect(
+                dc,
+                lang.chart_loading(),
+                &readout_rc,
+                text_muted,
+                self.fonts.small,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
         }
 
         // 繪圖區域計算（依 Y 軸數值實際寬度動態預留）
@@ -1028,10 +1266,13 @@ impl DetailState {
             && !c.points.is_empty()
         {
             let (min_p, max_p, _) = chart_price_bounds(c, prev_close.unwrap_or(c.prev_close));
-            let w_max = measure_text_width_gdi(dc, &format_number(max_p, dec), self.fonts.small_bold);
-            let w_min = measure_text_width_gdi(dc, &format_number(min_p, dec), self.fonts.small_bold);
+            let w_max =
+                measure_text_width_gdi(dc, &format_number(max_p, dec), self.fonts.small_bold);
+            let w_min =
+                measure_text_width_gdi(dc, &format_number(min_p, dec), self.fonts.small_bold);
             let w_vol = measure_text_width_gdi(dc, lang.chart_volume(), self.fonts.small);
-            let w_tz = measure_text_width_gdi(dc, self.chart_timezone_label(c), self.fonts.small_bold);
+            let w_tz =
+                measure_text_width_gdi(dc, self.chart_timezone_label(c), self.fonts.small_bold);
             let max_lbl_w = w_max.max(w_min).max(w_vol).max(w_tz);
             let max_axis_cap = ((chart_rc.right - chart_rc.left) / 3).max(sc(64));
             axis_w = (max_lbl_w + sc(12)).clamp(sc(52), max_axis_cap);
@@ -1054,25 +1295,41 @@ impl DetailState {
             axis_w,
         };
 
-        self.plot_rect = RECT { left: plot_l, top: plot_t, right: plot_r, bottom: vol_b };
+        self.plot_rect = RECT {
+            left: plot_l,
+            top: plot_t,
+            right: plot_r,
+            bottom: vol_b,
+        };
 
         if let Some(c) = &self.chart {
             if c.points.is_empty() {
-                draw_text_rect(dc, lang.chart_no_data(), &self.plot_rect, text_muted, self.fonts.body, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            } else {
-                self.paint_chart_data(
+                draw_text_rect(
                     dc,
-                    c,
-                    prev_close.unwrap_or(c.prev_close),
-                    &geom,
-                    &pal,
-                    dark,
+                    lang.chart_no_data(),
+                    &self.plot_rect,
+                    text_muted,
+                    self.fonts.body,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
+            } else {
+                self.paint_chart_data(dc, c, prev_close.unwrap_or(c.prev_close), &geom, &pal, dark);
             }
         } else if self.loading {
-            draw_text_rect(dc, lang.chart_loading(), &self.plot_rect, text_muted, self.fonts.body, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            draw_text_rect(
+                dc,
+                lang.chart_loading(),
+                &self.plot_rect,
+                text_muted,
+                self.fonts.body,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
         } else if let Some(err) = &self.last_error {
-            let err_col = if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) };
+            let err_col = if dark {
+                rgb(248, 113, 113)
+            } else {
+                rgb(220, 38, 38)
+            };
             let summary = err.summary(lang);
             draw_wrapped_centered_text(dc, &summary, &self.plot_rect, err_col, self.fonts.body);
         }
@@ -1084,12 +1341,22 @@ impl DetailState {
         let half_w = (w - pad * 2 - gap) / 2;
 
         // 左卡：當日行情
-        let left_card = RECT { left: pad, top: cards_top, right: pad + half_w, bottom: cards_bot };
+        let left_card = RECT {
+            left: pad,
+            top: cards_top,
+            right: pad + half_w,
+            bottom: cards_bot,
+        };
         draw_round_card(dc, &left_card, sc(10), card_bg, card_border);
         self.paint_market_card(dc, &left_card, cur_price, prev_close, &pal);
 
         // 右卡：持股與損益
-        let right_card = RECT { left: left_card.right + gap, top: cards_top, right: w - pad, bottom: cards_bot };
+        let right_card = RECT {
+            left: left_card.right + gap,
+            top: cards_top,
+            right: w - pad,
+            bottom: cards_bot,
+        };
         draw_round_card(dc, &right_card, sc(10), card_bg, card_border);
         self.paint_position_card(dc, &right_card, cur_price, &pal, dark);
 
@@ -1103,10 +1370,34 @@ impl DetailState {
         } else {
             lang.detail_footer_source("Yahoo", "--:--:--")
         };
-        let foot_l_rc = RECT { left: pad + sc(2), top: foot_top, right: w - pad - sc(120), bottom: foot_bot };
-        draw_text_rect(dc, &src_text, &foot_l_rc, text_dim, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let foot_r_rc = RECT { left: w - pad - sc(120), top: foot_top, right: w - pad - sc(2), bottom: foot_bot };
-        draw_text_rect(dc, lang.esc_to_close(), &foot_r_rc, text_dim, self.fonts.small, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        let foot_l_rc = RECT {
+            left: pad + sc(2),
+            top: foot_top,
+            right: w - pad - sc(120),
+            bottom: foot_bot,
+        };
+        draw_text_rect(
+            dc,
+            &src_text,
+            &foot_l_rc,
+            text_dim,
+            self.fonts.small,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let foot_r_rc = RECT {
+            left: w - pad - sc(120),
+            top: foot_top,
+            right: w - pad - sc(2),
+            bottom: foot_bot,
+        };
+        draw_text_rect(
+            dc,
+            lang.esc_to_close(),
+            &foot_r_rc,
+            text_dim,
+            self.fonts.small,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
 
         // ─── 5. 滑鼠懸停完整數值 Tooltip（繪於所有卡片與圖表之上） ───
         if let Some((ref anchor, ref tip_text)) = self.hover_kv_tooltip {
@@ -1129,8 +1420,16 @@ impl DetailState {
                 right: box_x + box_w,
                 bottom: box_y + box_h,
             };
-            let tip_bg = if dark { rgb(30, 37, 50) } else { rgb(252, 253, 255) };
-            let tip_bd = if dark { rgb(71, 85, 105) } else { rgb(148, 163, 184) };
+            let tip_bg = if dark {
+                rgb(30, 37, 50)
+            } else {
+                rgb(252, 253, 255)
+            };
+            let tip_bd = if dark {
+                rgb(71, 85, 105)
+            } else {
+                rgb(148, 163, 184)
+            };
             draw_round_card(dc, &tip_rc, sc(6), tip_bg, tip_bd);
             let tip_text_rc = RECT {
                 left: tip_rc.left + tip_pad_x,
@@ -1187,7 +1486,8 @@ impl DetailState {
             .max()
             .unwrap_or(1)
             .max(1);
-        let axis = resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
+        let axis =
+            resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
         let ctx = ChartPaintCtx {
             chart,
             geom: *geom,
@@ -1211,10 +1511,21 @@ impl DetailState {
             .filter(|(_, p)| p.price.is_finite())
             .map(|(orig_idx, p)| {
                 let x = ts_to_plot_x(p.ts, axis.start_ts, axis.end_ts, geom.plot_l, ctx.plot_w);
-                (orig_idx, POINT { x, y: ctx.price_to_y(p.price) }, p)
+                (
+                    orig_idx,
+                    POINT {
+                        x,
+                        y: ctx.price_to_y(p.price),
+                    },
+                    p,
+                )
             })
             .collect();
-        let prev_y = if has_prev_close { ctx.price_to_y(prev_close) } else { geom.line_b };
+        let prev_y = if has_prev_close {
+            ctx.price_to_y(prev_close)
+        } else {
+            geom.line_b
+        };
 
         // 水平網格、右側價格軸、正規開收盤標記與底部時間軸刻度
         self.draw_grid_and_axes(dc, &ctx);
@@ -1296,7 +1607,14 @@ impl DetailState {
                 right: plot_r + axis_w,
                 bottom: vol_t + sc(16),
             };
-            draw_text_rect(dc, lang.chart_volume(), &vol_lbl_rc, text_dim, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text_rect(
+                dc,
+                lang.chart_volume(),
+                &vol_lbl_rc,
+                text_dim,
+                self.fonts.small,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
 
             SelectObject(dc, old_pen);
             DeleteObject(dpen as _);
@@ -1319,12 +1637,22 @@ impl DetailState {
                     let r = (plot_l + tw).min(plot_r);
                     prev_right_edge = r;
                     (
-                        RECT { left: plot_l, top: time_y, right: r, bottom: time_y + sc(16) },
+                        RECT {
+                            left: plot_l,
+                            top: time_y,
+                            right: r,
+                            bottom: time_y + sc(16),
+                        },
                         DT_LEFT,
                     )
                 } else if t == tick_count - 1 {
                     (
-                        RECT { left: (plot_r - tw).max(plot_l), top: time_y, right: plot_r, bottom: time_y + sc(16) },
+                        RECT {
+                            left: (plot_r - tw).max(plot_l),
+                            top: time_y,
+                            right: plot_r,
+                            bottom: time_y + sc(16),
+                        },
                         DT_RIGHT,
                     )
                 } else {
@@ -1336,15 +1664,39 @@ impl DetailState {
                     }
                     prev_right_edge = r;
                     (
-                        RECT { left: l, top: time_y, right: r, bottom: time_y + sc(16) },
+                        RECT {
+                            left: l,
+                            top: time_y,
+                            right: r,
+                            bottom: time_y + sc(16),
+                        },
                         DT_CENTER,
                     )
                 };
-                draw_text_rect(dc, lbl, &trc, text_muted, self.fonts.small, align | DT_VCENTER | DT_SINGLELINE);
+                draw_text_rect(
+                    dc,
+                    lbl,
+                    &trc,
+                    text_muted,
+                    self.fonts.small,
+                    align | DT_VCENTER | DT_SINGLELINE,
+                );
             }
         } else if let Some((_, lbl)) = axis.ticks.first() {
-            let trc = RECT { left: plot_l, top: time_y, right: (plot_l + sc(48)).min(plot_r), bottom: time_y + sc(16) };
-            draw_text_rect(dc, lbl, &trc, text_muted, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let trc = RECT {
+                left: plot_l,
+                top: time_y,
+                right: (plot_l + sc(48)).min(plot_r),
+                bottom: time_y + sc(16),
+            };
+            draw_text_rect(
+                dc,
+                lbl,
+                &trc,
+                text_muted,
+                self.fonts.small,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
         }
 
         // 右下角時區標示（粗體，對齊右側價格／成交量欄，與時間刻度保留安全間距不重疊）
@@ -1384,7 +1736,11 @@ impl DetailState {
         let Some((reg_s, reg_e)) = axis.us_regular_bounds else {
             return;
         };
-        let sep_col = if dark { rgb(62, 74, 96) } else { rgb(203, 213, 225) };
+        let sep_col = if dark {
+            rgb(62, 74, 96)
+        } else {
+            rgb(203, 213, 225)
+        };
         let rx_open = ts_to_plot_x(reg_s, axis.start_ts, axis.end_ts, plot_l, plot_w);
         let rx_close = ts_to_plot_x(reg_e, axis.start_ts, axis.end_ts, plot_l, plot_w);
         unsafe {
@@ -1415,7 +1771,14 @@ impl DetailState {
                 right: (rx_open + lbl_pad + open_w + sc(2)).min(plot_r),
                 bottom: lbl_bot,
             };
-            draw_text_rect(dc, open_lbl, &rc, text_dim, self.fonts.badge, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text_rect(
+                dc,
+                open_lbl,
+                &rc,
+                text_dim,
+                self.fonts.badge,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
         }
         if rx_close + lbl_pad + close_w <= plot_r {
             let rc = RECT {
@@ -1424,7 +1787,14 @@ impl DetailState {
                 right: (rx_close + lbl_pad + close_w + sc(2)).min(plot_r),
                 bottom: lbl_bot,
             };
-            draw_text_rect(dc, close_lbl, &rc, text_dim, self.fonts.badge, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text_rect(
+                dc,
+                close_lbl,
+                &rc,
+                text_dim,
+                self.fonts.badge,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
         } else if rx_close - lbl_pad - close_w >= rx_open + lbl_pad + open_w + sc(6) {
             let rc = RECT {
                 left: rx_close - lbl_pad - close_w - sc(2),
@@ -1432,7 +1802,14 @@ impl DetailState {
                 right: rx_close - lbl_pad,
                 bottom: lbl_bot,
             };
-            draw_text_rect(dc, close_lbl, &rc, text_dim, self.fonts.badge, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            draw_text_rect(
+                dc,
+                close_lbl,
+                &rc,
+                text_dim,
+                self.fonts.badge,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
         }
     }
 
@@ -1470,8 +1847,14 @@ impl DetailState {
         let mut poly_pts: Vec<POINT> = Vec::with_capacity(n + 2);
         poly_pts.extend(valid_pts.iter().map(|(_, pt, _)| *pt));
         if let (Some(&first), Some(&last)) = (poly_pts.first(), poly_pts.last()) {
-            poly_pts.push(POINT { x: last.x, y: prev_y });
-            poly_pts.push(POINT { x: first.x, y: prev_y });
+            poly_pts.push(POINT {
+                x: last.x,
+                y: prev_y,
+            });
+            poly_pts.push(POINT {
+                x: first.x,
+                y: prev_y,
+            });
         }
         let pts = &poly_pts[..n];
 
@@ -1479,7 +1862,13 @@ impl DetailState {
         unsafe {
             // 1) 昨收以上（漲）
             let saved_above = SaveDC(dc);
-            IntersectClipRect(dc, plot_l, plot_t - stroke_w, plot_r + 1, prev_y.max(plot_t));
+            IntersectClipRect(
+                dc,
+                plot_l,
+                plot_t - stroke_w,
+                plot_r + 1,
+                prev_y.max(plot_t),
+            );
             if poly_pts.len() >= 3 {
                 let br = CreateSolidBrush(up_fill);
                 let np = CreatePen(PS_SOLID, 0, up_fill);
@@ -1502,7 +1891,13 @@ impl DetailState {
 
             // 2) 昨收以下（跌）
             let saved_below = SaveDC(dc);
-            IntersectClipRect(dc, plot_l, prev_y.min(line_b), plot_r + 1, line_b + stroke_w);
+            IntersectClipRect(
+                dc,
+                plot_l,
+                prev_y.min(line_b),
+                plot_r + 1,
+                line_b + stroke_w,
+            );
             if poly_pts.len() >= 3 {
                 let br = CreateSolidBrush(down_fill);
                 let np = CreatePen(PS_SOLID, 0, down_fill);
@@ -1532,8 +1927,16 @@ impl DetailState {
                 SelectObject(dc, opn);
                 DeleteObject(ppen as _);
 
-                let prev_lbl = format!("{} {}", lang.chart_prev_close(), format_number(prev_close, dec));
-                let prev_lbl_y = if prev_y - sc(18) >= plot_t { prev_y - sc(18) } else { prev_y + sc(2) };
+                let prev_lbl = format!(
+                    "{} {}",
+                    lang.chart_prev_close(),
+                    format_number(prev_close, dec)
+                );
+                let prev_lbl_y = if prev_y - sc(18) >= plot_t {
+                    prev_y - sc(18)
+                } else {
+                    prev_y + sc(2)
+                };
                 let pad_x = sc(3);
                 let text_w = measure_text_width_gdi(dc, &prev_lbl, self.fonts.small);
                 let bg_w = (text_w + pad_x * 2).min((plot_r - plot_l - sc(8)).max(sc(40)));
@@ -1543,7 +1946,11 @@ impl DetailState {
                     right: plot_l + sc(4) + bg_w,
                     bottom: prev_lbl_y + sc(16),
                 };
-                let prev_bg = if dark { rgb(16, 20, 27) } else { rgb(255, 255, 255) };
+                let prev_bg = if dark {
+                    rgb(16, 20, 27)
+                } else {
+                    rgb(255, 255, 255)
+                };
                 let bg_br = CreateSolidBrush(prev_bg);
                 let bg_pen = CreatePen(PS_SOLID, 1, prev_bg);
                 let obr = SelectObject(dc, bg_br as _);
@@ -1561,7 +1968,14 @@ impl DetailState {
                     right: (bg_rc.right - pad_x).max(bg_rc.left + pad_x),
                     bottom: bg_rc.bottom,
                 };
-                draw_text_rect(dc, &prev_lbl, &text_rc, amber_col, self.fonts.small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                draw_text_rect(
+                    dc,
+                    &prev_lbl,
+                    &text_rc,
+                    amber_col,
+                    self.fonts.small,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
             }
 
             // 盤中即時最新端點圓點（含淡光暈，強化向右推進感；開盤單點時也確保可見）
@@ -1579,7 +1993,13 @@ impl DetailState {
                 let dpen = CreatePen(PS_SOLID, 1, dot_col);
                 let obr = SelectObject(dc, hbr as _);
                 let opn = SelectObject(dc, hpen as _);
-                Ellipse(dc, lp.x - r_halo, lp.y - r_halo, lp.x + r_halo, lp.y + r_halo);
+                Ellipse(
+                    dc,
+                    lp.x - r_halo,
+                    lp.y - r_halo,
+                    lp.x + r_halo,
+                    lp.y + r_halo,
+                );
                 SelectObject(dc, dbr as _);
                 SelectObject(dc, dpen as _);
                 Ellipse(dc, lp.x - r_dot, lp.y - r_dot, lp.x + r_dot, lp.y + r_dot);
@@ -1607,7 +2027,9 @@ impl DetailState {
             vol_b,
             ..
         } = ctx.geom;
-        let ChartPalette { up_col, down_col, .. } = ctx.pal;
+        let ChartPalette {
+            up_col, down_col, ..
+        } = ctx.pal;
         let plot_w = ctx.plot_w;
         let axis = ctx.axis;
         let max_vol = ctx.max_vol;
@@ -1623,7 +2045,9 @@ impl DetailState {
                 if p.volume == 0 {
                     continue;
                 }
-                let vh = ((p.volume as f64 / max_vol as f64) * vol_h as f64).round().max(1.0) as i32;
+                let vh = ((p.volume as f64 / max_vol as f64) * vol_h as f64)
+                    .round()
+                    .max(1.0) as i32;
                 let cx = pt.x;
                 let left = (cx - bar_w / 2).max(plot_l);
                 let right = (cx + (bar_w - bar_w / 2).max(1)).min(plot_r).max(left + 1);
@@ -1633,7 +2057,15 @@ impl DetailState {
                     right,
                     bottom: vol_b,
                 };
-                FillRect(dc, &rc, if ctx.is_price_up(p.price) { up_br } else { down_br });
+                FillRect(
+                    dc,
+                    &rc,
+                    if ctx.is_price_up(p.price) {
+                        up_br
+                    } else {
+                        down_br
+                    },
+                );
             }
             DeleteObject(up_br as _);
             DeleteObject(down_br as _);
@@ -1655,7 +2087,9 @@ impl DetailState {
             axis_w,
             ..
         } = ctx.geom;
-        let ChartPalette { up_col, down_col, .. } = ctx.pal;
+        let ChartPalette {
+            up_col, down_col, ..
+        } = ctx.pal;
         let sc = |px: i32| self.sc(px);
         let dec = self.price_decimals();
         let dark = ctx.dark;
@@ -1666,7 +2100,11 @@ impl DetailState {
         {
             let is_up = ctx.is_price_up(pt.price);
             let dot_col = if is_up { up_col } else { down_col };
-            let cross_col = if dark { rgb(148, 163, 184) } else { rgb(100, 116, 139) };
+            let cross_col = if dark {
+                rgb(148, 163, 184)
+            } else {
+                rgb(100, 116, 139)
+            };
             unsafe {
                 let cpen = CreatePen(PS_DOT, 1, cross_col);
                 let opn = SelectObject(dc, cpen as _);
@@ -1685,9 +2123,21 @@ impl DetailState {
                 let np = CreatePen(PS_SOLID, 1, dot_col);
                 let obr = SelectObject(dc, wbr as _);
                 let opn2 = SelectObject(dc, np as _);
-                Ellipse(dc, hp.x - r_outer, hp.y - r_outer, hp.x + r_outer, hp.y + r_outer);
+                Ellipse(
+                    dc,
+                    hp.x - r_outer,
+                    hp.y - r_outer,
+                    hp.x + r_outer,
+                    hp.y + r_outer,
+                );
                 SelectObject(dc, dbr as _);
-                Ellipse(dc, hp.x - r_inner, hp.y - r_inner, hp.x + r_inner, hp.y + r_inner);
+                Ellipse(
+                    dc,
+                    hp.x - r_inner,
+                    hp.y - r_inner,
+                    hp.x + r_inner,
+                    hp.y + r_inner,
+                );
                 SelectObject(dc, obr);
                 SelectObject(dc, opn2);
                 DeleteObject(wbr as _);
@@ -1697,9 +2147,17 @@ impl DetailState {
 
             // 右側價格膠囊
             let pill_bg = if is_up == self.is_red_up() {
-                if dark { rgb(127, 29, 29) } else { rgb(220, 38, 38) }
+                if dark {
+                    rgb(127, 29, 29)
+                } else {
+                    rgb(220, 38, 38)
+                }
             } else {
-                if dark { rgb(20, 83, 45) } else { rgb(22, 163, 74) }
+                if dark {
+                    rgb(20, 83, 45)
+                } else {
+                    rgb(22, 163, 74)
+                }
             };
             let prc = RECT {
                 left: plot_r + sc(4),
@@ -1752,10 +2210,15 @@ impl DetailState {
         } else {
             lang.detail_market_card_closed()
         };
-        draw_text_rect(dc, card_title, &title_rc, text_primary, self.fonts.card_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        if !is_open
-            && let Some(tag_text) = self.closed_trading_day_tag()
-        {
+        draw_text_rect(
+            dc,
+            card_title,
+            &title_rc,
+            text_primary,
+            self.fonts.card_title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        if !is_open && let Some(tag_text) = self.closed_trading_day_tag() {
             let title_w = measure_text_width_gdi(dc, card_title, self.fonts.card_title);
             let tag_x = title_rc.left + title_w + sc(8);
             if tag_x < title_rc.right {
@@ -1912,16 +2375,27 @@ impl DetailState {
             &btn_rc,
             sc(6),
             if hov {
-                if dark { rgb(45, 55, 72) } else { rgb(226, 232, 240) }
+                if dark {
+                    rgb(45, 55, 72)
+                } else {
+                    rgb(226, 232, 240)
+                }
             } else {
-                if dark { rgb(30, 41, 59) } else { rgb(241, 245, 249) }
+                if dark {
+                    rgb(30, 41, 59)
+                } else {
+                    rgb(241, 245, 249)
+                }
             },
             card_border,
             lang.btn_edit_position(),
             blue_col,
             self.fonts.small_bold,
         );
-        self.hits.push(DetailHitRect { rect: btn_rc, target: DetailHitTarget::EditPosition });
+        self.hits.push(DetailHitRect {
+            rect: btn_rc,
+            target: DetailHitTarget::EditPosition,
+        });
 
         let title_rc = RECT {
             left: card.left + sc(14),
@@ -1929,7 +2403,14 @@ impl DetailState {
             right: btn_rc.left - sc(8),
             bottom: card.top + sc(30),
         };
-        draw_text_rect(dc, lang.detail_position_card(), &title_rc, text_primary, self.fonts.card_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text_rect(
+            dc,
+            lang.detail_position_card(),
+            &title_rc,
+            text_primary,
+            self.fonts.card_title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
 
         let div_y = card.top + sc(34);
         unsafe {
@@ -2020,18 +2501,29 @@ impl DetailState {
 
         let rows = [
             (
-                KvCell::new(lang.lbl_shares(), format_shares(self.item.shares), text_primary),
-                KvCell::new(lang.lbl_avg_cost(), format_number(self.item.avg_cost, dec), text_primary),
+                KvCell::new(
+                    lang.lbl_shares(),
+                    format_shares(self.item.shares),
+                    text_primary,
+                ),
+                KvCell::new(
+                    lang.lbl_avg_cost(),
+                    format_number(self.item.avg_cost, dec),
+                    text_primary,
+                ),
             ),
             (
-                KvCell::new(lang.lbl_total_cost(), format_number(cost_basis, dec), text_primary)
-                    .with_compact(cost_compact),
+                KvCell::new(
+                    lang.lbl_total_cost(),
+                    format_number(cost_basis, dec),
+                    text_primary,
+                )
+                .with_compact(cost_compact),
                 KvCell::new(lang.lbl_market_value(), mkt_val_str, text_primary)
                     .with_compact(mkt_compact),
             ),
             (
-                KvCell::new(lang.lbl_unrealized_pnl(), pnl_str, pnl_col)
-                    .with_compact(pnl_compact),
+                KvCell::new(lang.lbl_unrealized_pnl(), pnl_str, pnl_col).with_compact(pnl_compact),
                 KvCell::new(lang.lbl_return_pct(), pct_str, pnl_col),
             ),
         ];
@@ -2219,10 +2711,9 @@ fn draw_kv_rows(
         let col2_w = avail_total - col1_w;
 
         let x2 = x_start + col1_w + col_gap;
-        for (cell_x, cell_w, raw_lbl_w, cell) in [
-            (x_start, col1_w, l1_w, c1),
-            (x2, col2_w, l2_w, c2),
-        ] {
+        for (cell_x, cell_w, raw_lbl_w, cell) in
+            [(x_start, col1_w, l1_w, c1), (x2, col2_w, l2_w, c2)]
+        {
             let actual_lbl_w = raw_lbl_w.min((cell_w - sc(24)).max(sc(20)));
             let r_lbl = RECT {
                 left: cell_x,
@@ -2288,7 +2779,15 @@ fn draw_round_card(dc: HDC, rc: &RECT, radius: i32, fill: u32, border: u32) {
         let pen = CreatePen(PS_SOLID, 1, border);
         let obr = SelectObject(dc, br as _);
         let opn = SelectObject(dc, pen as _);
-        RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
+        RoundRect(
+            dc,
+            rc.left,
+            rc.top,
+            rc.right,
+            rc.bottom,
+            radius * 2,
+            radius * 2,
+        );
         SelectObject(dc, obr);
         SelectObject(dc, opn);
         DeleteObject(br as _);
@@ -2308,7 +2807,14 @@ fn draw_pill(
     font: HFONT,
 ) {
     draw_round_card(dc, rc, radius, fill, border);
-    draw_text_rect(dc, text, rc, fg, font, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    draw_text_rect(
+        dc,
+        text,
+        rc,
+        fg,
+        font,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
 }
 
 fn draw_text_rect(dc: HDC, text: &str, rc: &RECT, color: u32, font: HFONT, flags: u32) {
@@ -2317,7 +2823,13 @@ fn draw_text_rect(dc: HDC, text: &str, rc: &RECT, color: u32, font: HFONT, flags
     unsafe {
         let old_f = SelectObject(dc, font as _);
         SetTextColor(dc, color);
-        DrawTextW(dc, w.as_ptr(), (w.len().saturating_sub(1)) as i32, &mut r, flags | DT_NOPREFIX);
+        DrawTextW(
+            dc,
+            w.as_ptr(),
+            (w.len().saturating_sub(1)) as i32,
+            &mut r,
+            flags | DT_NOPREFIX,
+        );
         SelectObject(dc, old_f);
     }
 }
@@ -2602,15 +3114,15 @@ unsafe extern "system" fn detail_wndproc(
                 } else {
                     None
                 };
-                let ctrl_changed =
-                    core::mem::discriminant(&new_ctrl) != core::mem::discriminant(&st.hover_target)
-                        || match (new_ctrl, st.hover_target) {
-                            (
-                                Some(DetailHitTarget::RefreshChoice(a)),
-                                Some(DetailHitTarget::RefreshChoice(b)),
-                            ) => a != b,
-                            _ => false,
-                        };
+                let ctrl_changed = core::mem::discriminant(&new_ctrl)
+                    != core::mem::discriminant(&st.hover_target)
+                    || match (new_ctrl, st.hover_target) {
+                        (
+                            Some(DetailHitTarget::RefreshChoice(a)),
+                            Some(DetailHitTarget::RefreshChoice(b)),
+                        ) => a != b,
+                        _ => false,
+                    };
                 let kv_changed = match (&new_kv, &st.hover_kv_tooltip) {
                     (None, None) => false,
                     (Some((r1, s1)), Some((r2, s2))) => {
@@ -2908,7 +3420,12 @@ pub fn open_stock_detail_window(
             hover_target: None,
             kv_tooltips: Vec::new(),
             hover_kv_tooltip: None,
-            plot_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            plot_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
             hover_point_idx: None,
             tracking_mouse: false,
             minimized: false,
@@ -3143,7 +3660,9 @@ fn resolve_chart_time_axis(
         (Market::Tw, Some(tp)) if points_overlap(tp.reg_start, tp.reg_end) => {
             (tp.reg_start, tp.reg_end, None)
         }
-        (Market::Us, Some(tp)) if !include_us_extended && points_overlap(tp.reg_start, tp.reg_end) => {
+        (Market::Us, Some(tp))
+            if !include_us_extended && points_overlap(tp.reg_start, tp.reg_end) =>
+        {
             (tp.reg_start, tp.reg_end, None)
         }
         (Market::Us, Some(tp)) if include_us_extended => {
@@ -3168,8 +3687,8 @@ fn resolve_chart_time_axis(
         (Market::Us, None) if include_us_extended => {
             let reg_s = local_day_hm_ts(ref_ts, offset, 9, 30);
             let reg_e = local_day_hm_ts(ref_ts, offset, 16, 0);
-            let bounds =
-                (reg_s > fallback_start && reg_e < fallback_end && reg_e > reg_s).then_some((reg_s, reg_e));
+            let bounds = (reg_s > fallback_start && reg_e < fallback_end && reg_e > reg_s)
+                .then_some((reg_s, reg_e));
             (fallback_start, fallback_end, bounds)
         }
         _ => (fallback_start, fallback_end, None),
@@ -3196,7 +3715,13 @@ fn resolve_chart_time_axis(
                 }
             } else {
                 let step = (end_ts - start_ts) / 4;
-                vec![start_ts, start_ts + step, start_ts + step * 2, start_ts + step * 3, end_ts]
+                vec![
+                    start_ts,
+                    start_ts + step,
+                    start_ts + step * 2,
+                    start_ts + step * 3,
+                    end_ts,
+                ]
             }
         }
         Market::Us => {
@@ -3253,14 +3778,30 @@ mod tests {
     #[test]
     fn chart_timezone_label_matches_market_and_us_dst() {
         // 2026-12-09 (冬令 EST = GMT-5)
-        let winter_ts = DateTime::parse_from_rfc3339("2026-12-09T15:00:00Z").unwrap().timestamp();
+        let winter_ts = DateTime::parse_from_rfc3339("2026-12-09T15:00:00Z")
+            .unwrap()
+            .timestamp();
         // 2026-07-15 (夏令 EDT = GMT-4)
-        let summer_ts = DateTime::parse_from_rfc3339("2026-07-15T15:00:00Z").unwrap().timestamp();
+        let summer_ts = DateTime::parse_from_rfc3339("2026-07-15T15:00:00Z")
+            .unwrap()
+            .timestamp();
 
-        assert_eq!(chart_timezone_label_for(Market::Tw, Some(winter_ts)), "GMT+8");
-        assert_eq!(chart_timezone_label_for(Market::Tw, Some(summer_ts)), "GMT+8");
-        assert_eq!(chart_timezone_label_for(Market::Us, Some(winter_ts)), "GMT-5");
-        assert_eq!(chart_timezone_label_for(Market::Us, Some(summer_ts)), "GMT-4");
+        assert_eq!(
+            chart_timezone_label_for(Market::Tw, Some(winter_ts)),
+            "GMT+8"
+        );
+        assert_eq!(
+            chart_timezone_label_for(Market::Tw, Some(summer_ts)),
+            "GMT+8"
+        );
+        assert_eq!(
+            chart_timezone_label_for(Market::Us, Some(winter_ts)),
+            "GMT-5"
+        );
+        assert_eq!(
+            chart_timezone_label_for(Market::Us, Some(summer_ts)),
+            "GMT-4"
+        );
     }
 
     #[test]
@@ -3323,12 +3864,26 @@ mod tests {
     #[test]
     fn tw_intraday_axis_full_session_and_stale_period_fallback() {
         // 2026-06-15 09:00 ~ 09:45 GMT+8 (45 分鐘 = 全場 270 分鐘的 1/6)
-        let t_0900 = DateTime::parse_from_rfc3339("2026-06-15T09:00:00+08:00").unwrap().timestamp();
-        let t_0945 = DateTime::parse_from_rfc3339("2026-06-15T09:45:00+08:00").unwrap().timestamp();
-        let t_1330 = DateTime::parse_from_rfc3339("2026-06-15T13:30:00+08:00").unwrap().timestamp();
+        let t_0900 = DateTime::parse_from_rfc3339("2026-06-15T09:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let t_0945 = DateTime::parse_from_rfc3339("2026-06-15T09:45:00+08:00")
+            .unwrap()
+            .timestamp();
+        let t_1330 = DateTime::parse_from_rfc3339("2026-06-15T13:30:00+08:00")
+            .unwrap()
+            .timestamp();
         let pts = vec![
-            crate::quote::IntradayPoint { ts: t_0900, price: 100.0, volume: 100 },
-            crate::quote::IntradayPoint { ts: t_0945, price: 102.0, volume: 200 },
+            crate::quote::IntradayPoint {
+                ts: t_0900,
+                price: 100.0,
+                volume: 100,
+            },
+            crate::quote::IntradayPoint {
+                ts: t_0945,
+                price: 102.0,
+                volume: 200,
+            },
         ];
         let tp = crate::market_hours::TradingPeriod {
             reg_start: t_0900,
@@ -3362,12 +3917,24 @@ mod tests {
     #[test]
     fn us_intraday_axis_regular_halfday_and_extended() {
         // 2026-07-15 (EDT = GMT-4)
-        let t_0400 = DateTime::parse_from_rfc3339("2026-07-15T04:00:00-04:00").unwrap().timestamp();
-        let t_0930 = DateTime::parse_from_rfc3339("2026-07-15T09:30:00-04:00").unwrap().timestamp();
-        let t_1100 = DateTime::parse_from_rfc3339("2026-07-15T11:00:00-04:00").unwrap().timestamp();
-        let t_1300 = DateTime::parse_from_rfc3339("2026-07-15T13:00:00-04:00").unwrap().timestamp();
-        let t_1600 = DateTime::parse_from_rfc3339("2026-07-15T16:00:00-04:00").unwrap().timestamp();
-        let t_2000 = DateTime::parse_from_rfc3339("2026-07-15T20:00:00-04:00").unwrap().timestamp();
+        let t_0400 = DateTime::parse_from_rfc3339("2026-07-15T04:00:00-04:00")
+            .unwrap()
+            .timestamp();
+        let t_0930 = DateTime::parse_from_rfc3339("2026-07-15T09:30:00-04:00")
+            .unwrap()
+            .timestamp();
+        let t_1100 = DateTime::parse_from_rfc3339("2026-07-15T11:00:00-04:00")
+            .unwrap()
+            .timestamp();
+        let t_1300 = DateTime::parse_from_rfc3339("2026-07-15T13:00:00-04:00")
+            .unwrap()
+            .timestamp();
+        let t_1600 = DateTime::parse_from_rfc3339("2026-07-15T16:00:00-04:00")
+            .unwrap()
+            .timestamp();
+        let t_2000 = DateTime::parse_from_rfc3339("2026-07-15T20:00:00-04:00")
+            .unwrap()
+            .timestamp();
 
         let tp = crate::market_hours::TradingPeriod {
             pre_start: t_0400,
@@ -3378,8 +3945,16 @@ mod tests {
             post_end: t_2000,
         };
         let pts = vec![
-            crate::quote::IntradayPoint { ts: t_0930, price: 138.0, volume: 100 },
-            crate::quote::IntradayPoint { ts: t_1100, price: 141.0, volume: 200 },
+            crate::quote::IntradayPoint {
+                ts: t_0930,
+                price: 138.0,
+                volume: 100,
+            },
+            crate::quote::IntradayPoint {
+                ts: t_1100,
+                price: 141.0,
+                volume: 200,
+            },
         ];
         let chart = dummy_chart(Market::Us, pts.clone(), Some(tp));
 
@@ -3416,18 +3991,45 @@ mod tests {
         let start = 1_000_000i64;
         let end = start + 270 * 60;
         let pts = vec![
-            crate::quote::IntradayPoint { ts: start, price: 100.0, volume: 10 },
-            crate::quote::IntradayPoint { ts: start + 30 * 60, price: 101.0, volume: 10 },
-            crate::quote::IntradayPoint { ts: start + 60 * 60, price: 102.0, volume: 10 },
+            crate::quote::IntradayPoint {
+                ts: start,
+                price: 100.0,
+                volume: 10,
+            },
+            crate::quote::IntradayPoint {
+                ts: start + 30 * 60,
+                price: 101.0,
+                volume: 10,
+            },
+            crate::quote::IntradayPoint {
+                ts: start + 60 * 60,
+                price: 102.0,
+                volume: 10,
+            },
         ];
         // plot_w = 540 -> 每 30 分鐘 = 60px，最後一點位於 x = 120
-        assert_eq!(map_x_to_point_index(0, 0, 540, &pts, start, end, 12), Some(0));
-        assert_eq!(map_x_to_point_index(60, 0, 540, &pts, start, end, 12), Some(1));
-        assert_eq!(map_x_to_point_index(120, 0, 540, &pts, start, end, 12), Some(2));
+        assert_eq!(
+            map_x_to_point_index(0, 0, 540, &pts, start, end, 12),
+            Some(0)
+        );
+        assert_eq!(
+            map_x_to_point_index(60, 0, 540, &pts, start, end, 12),
+            Some(1)
+        );
+        assert_eq!(
+            map_x_to_point_index(120, 0, 540, &pts, start, end, 12),
+            Some(2)
+        );
         // 容許距離內（120 + 10 = 130）仍可查最後一點
-        assert_eq!(map_x_to_point_index(130, 0, 540, &pts, start, end, 12), Some(2));
+        assert_eq!(
+            map_x_to_point_index(130, 0, 540, &pts, start, end, 12),
+            Some(2)
+        );
         // 未來空白區（x = 300）不應顯示十字準線
-        assert_eq!(map_x_to_point_index(300, 0, 540, &pts, start, end, 12), None);
+        assert_eq!(
+            map_x_to_point_index(300, 0, 540, &pts, start, end, 12),
+            None
+        );
     }
 
     #[test]
@@ -3445,7 +4047,8 @@ mod tests {
                 let post_span_w = (plot_w as f64 * (240.0 / 960.0)).round() as i32;
                 for &lang in &langs {
                     let open_w = measure_text_width_gdi(dc, lang.chart_regular_open(), fonts.badge);
-                    let close_w = measure_text_width_gdi(dc, lang.chart_regular_close(), fonts.badge);
+                    let close_w =
+                        measure_text_width_gdi(dc, lang.chart_regular_close(), fonts.badge);
                     assert!(
                         open_w + sc(8) <= reg_span_w,
                         "dpi={dpi} lang={lang:?}: regular open label ({open_w}) overflows regular span ({reg_span_w})"
@@ -3654,9 +4257,21 @@ mod tests {
     #[test]
     fn chart_price_bounds_clamps_non_negative_and_handles_invalid_inputs() {
         let pts = vec![
-            crate::quote::IntradayPoint { ts: 100, price: 0.01, volume: 10 },
-            crate::quote::IntradayPoint { ts: 200, price: f64::NAN, volume: 10 },
-            crate::quote::IntradayPoint { ts: 300, price: 0.50, volume: 10 },
+            crate::quote::IntradayPoint {
+                ts: 100,
+                price: 0.01,
+                volume: 10,
+            },
+            crate::quote::IntradayPoint {
+                ts: 200,
+                price: f64::NAN,
+                volume: 10,
+            },
+            crate::quote::IntradayPoint {
+                ts: 300,
+                price: 0.50,
+                volume: 10,
+            },
         ];
         let chart = dummy_chart(Market::Us, pts, None);
         let (lo, hi, has_pc) = chart_price_bounds(&chart, 0.02);

@@ -202,7 +202,11 @@ impl FxPair {
     }
 
     pub fn yahoo_symbol(&self) -> String {
-        format!("{}{}=X", self.base.to_uppercase(), self.quote.to_uppercase())
+        format!(
+            "{}{}=X",
+            self.base.to_uppercase(),
+            self.quote.to_uppercase()
+        )
     }
 
     pub fn is_valid(&self) -> bool {
@@ -494,10 +498,11 @@ impl AppConfig {
             match Self::read_file_with_retry(dat_path) {
                 Ok(raw) => {
                     if let Ok(bytes) = storage::decrypt_bytes(&raw)
-                        && let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
-                            cfg.sanitize();
-                            return cfg;
-                        }
+                        && let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes)
+                    {
+                        cfg.sanitize();
+                        return cfg;
+                    }
                 }
                 Err(e) => {
                     read_failed = true;
@@ -547,13 +552,14 @@ impl AppConfig {
         let legacy_json = dat_path.with_extension("json");
         if legacy_json.exists()
             && let Ok(text) = fs::read_to_string(&legacy_json)
-                && let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) {
-                    cfg.sanitize();
-                    if cfg.try_save_to_path(dat_path).is_ok() {
-                        let _ = fs::remove_file(&legacy_json);
-                    }
-                    return cfg;
-                }
+            && let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text)
+        {
+            cfg.sanitize();
+            if cfg.try_save_to_path(dat_path).is_ok() {
+                let _ = fs::remove_file(&legacy_json);
+            }
+            return cfg;
+        }
 
         let mut cfg = Self::default();
         cfg.sanitize();
@@ -591,10 +597,8 @@ mod tests {
 
     #[test]
     fn backup_corrupted_file_preserves_existing_backups() {
-        let dir = std::env::temp_dir().join(format!(
-            "stock_tw_cfg_bak_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("stock_tw_cfg_bak_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let src = dir.join("config.dat");
@@ -602,7 +606,10 @@ mod tests {
 
         let bak1 = AppConfig::backup_corrupted_file(&src).expect("first backup failed");
         assert!(src.exists(), "original file must not be deleted");
-        assert_eq!(bak1.file_name().unwrap().to_str().unwrap(), "config.dat.bak");
+        assert_eq!(
+            bak1.file_name().unwrap().to_str().unwrap(),
+            "config.dat.bak"
+        );
         assert_eq!(fs::read(&bak1).unwrap(), b"corrupted-v1");
 
         // 第二次備份不可覆蓋既有 .bak，須產生帶時間戳的新檔
@@ -635,11 +642,26 @@ mod tests {
 
         let mut cfg = AppConfig {
             fx_watchlist: vec![
-                FxPair { base: " usd ".into(), quote: "twd".into() },
-                FxPair { base: "USD".into(), quote: "TWD".into() }, // 重複
-                FxPair { base: "US1D".into(), quote: "TWD".into() }, // 無效
-                FxPair { base: "JPY".into(), quote: "JPY".into() }, // 同幣別
-                FxPair { base: "jpy".into(), quote: "twd".into() },
+                FxPair {
+                    base: " usd ".into(),
+                    quote: "twd".into(),
+                },
+                FxPair {
+                    base: "USD".into(),
+                    quote: "TWD".into(),
+                }, // 重複
+                FxPair {
+                    base: "US1D".into(),
+                    quote: "TWD".into(),
+                }, // 無效
+                FxPair {
+                    base: "JPY".into(),
+                    quote: "JPY".into(),
+                }, // 同幣別
+                FxPair {
+                    base: "jpy".into(),
+                    quote: "twd".into(),
+                },
             ],
             ..Default::default()
         };
@@ -651,24 +673,48 @@ mod tests {
 
     #[test]
     fn stock_item_pnl_guards_non_finite_values() {
-        let ok_item = StockItem { symbol: "2330".into(), name: "TSMC".into(), market: Market::Tw, shares: 1000.0, avg_cost: 900.0 };
+        let ok_item = StockItem {
+            symbol: "2330".into(),
+            name: "TSMC".into(),
+            market: Market::Tw,
+            shares: 1000.0,
+            avg_cost: 900.0,
+        };
         assert!(ok_item.pnl(1000.0).is_some());
         assert_eq!(ok_item.pnl(f64::NAN), None);
         assert_eq!(ok_item.pnl(f64::INFINITY), None);
         assert_eq!(ok_item.pnl(0.0), None);
 
-        let nan_item = StockItem { symbol: "2330".into(), name: "TSMC".into(), market: Market::Tw, shares: f64::NAN, avg_cost: 900.0 };
+        let nan_item = StockItem {
+            symbol: "2330".into(),
+            name: "TSMC".into(),
+            market: Market::Tw,
+            shares: f64::NAN,
+            avg_cost: 900.0,
+        };
         assert!(!nan_item.has_position());
         assert_eq!(nan_item.pnl(1000.0), None);
 
-        let ovf_item = StockItem { symbol: "2330".into(), name: "TSMC".into(), market: Market::Tw, shares: 1e308, avg_cost: 1e10 };
+        let ovf_item = StockItem {
+            symbol: "2330".into(),
+            name: "TSMC".into(),
+            market: Market::Tw,
+            shares: 1e308,
+            avg_cost: 1e10,
+        };
         assert_eq!(ovf_item.pnl(1000.0), None);
     }
 
     #[test]
     fn stock_name_sync_and_display_priority_matrix() {
         // 1. 空白或僅有代號的新股：收到有效報價名稱應自動補全
-        let new_tw = StockItem { symbol: "0050".into(), name: "0050".into(), market: Market::Tw, shares: 0.0, avg_cost: 0.0 };
+        let new_tw = StockItem {
+            symbol: "0050".into(),
+            name: "0050".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
         assert!(new_tw.should_sync_quote_name("元大台灣50"));
         assert!(!new_tw.should_sync_quote_name(""));
         assert!(!new_tw.should_sync_quote_name("0050"));
@@ -703,11 +749,23 @@ mod tests {
         );
 
         // 4. 離線且皆無名稱：退回代號本身
-        let empty_tw = StockItem { symbol: "2454".into(), name: "2454".into(), market: Market::Tw, shares: 0.0, avg_cost: 0.0 };
+        let empty_tw = StockItem {
+            symbol: "2454".into(),
+            name: "2454".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
         assert_eq!(empty_tw.resolve_display_name(None, None), "2454");
 
         // 5. 美股情境：依報價 -> 存檔 -> chart 順序取有效英文名，不誤判中文
-        let us_item = StockItem { symbol: "NVDA".into(), name: "NVDA".into(), market: Market::Us, shares: 0.0, avg_cost: 0.0 };
+        let us_item = StockItem {
+            symbol: "NVDA".into(),
+            name: "NVDA".into(),
+            market: Market::Us,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
         assert!(us_item.should_sync_quote_name("NVIDIA Corporation"));
         assert_eq!(
             us_item.resolve_display_name(Some("NVIDIA"), Some("NVIDIA Corporation")),
@@ -732,27 +790,65 @@ mod tests {
         assert_eq!(cfg.view_mode, ViewMode::Standard);
         assert_eq!(cfg.market_filter, MarketFilter::TwOnly);
         assert_eq!(cfg.language, LanguageSetting::En);
-        assert_eq!(cfg.window_rect_for(ViewMode::Standard).map(|r| (r.x, r.y)), Some((-8.0, -8.0)));
-        assert_eq!(cfg.window_rect_for(ViewMode::FloatingWidget).map(|r| (r.x, r.y)), Some((-1920.0, 120.0)));
+        assert_eq!(
+            cfg.window_rect_for(ViewMode::Standard).map(|r| (r.x, r.y)),
+            Some((-8.0, -8.0))
+        );
+        assert_eq!(
+            cfg.window_rect_for(ViewMode::FloatingWidget)
+                .map(|r| (r.x, r.y)),
+            Some((-1920.0, 120.0))
+        );
 
-        cfg.set_window_rect_for(ViewMode::Standard, WindowRect { x: -12.0, y: 0.0, width: 500.0, height: 600.0 });
-        assert_eq!(cfg.window_rect_for(ViewMode::Standard).map(|r| r.x), Some(-12.0));
+        cfg.set_window_rect_for(
+            ViewMode::Standard,
+            WindowRect {
+                x: -12.0,
+                y: 0.0,
+                width: 500.0,
+                height: 600.0,
+            },
+        );
+        assert_eq!(
+            cfg.window_rect_for(ViewMode::Standard).map(|r| r.x),
+            Some(-12.0)
+        );
     }
 
     #[test]
     fn stock_item_key_and_position_boundaries() {
-        let tw = StockItem { symbol: "2330".into(), name: "台積電".into(), market: Market::Tw, shares: 0.0, avg_cost: 0.0 };
-        let us = StockItem { symbol: "2330".into(), name: "2330".into(), market: Market::Us, shares: 0.0, avg_cost: 0.0 };
+        let tw = StockItem {
+            symbol: "2330".into(),
+            name: "台積電".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        let us = StockItem {
+            symbol: "2330".into(),
+            name: "2330".into(),
+            market: Market::Us,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
         // 不同市場相同代號不可互擋
         assert_ne!(tw.key(), us.key());
 
         // 無持股或負數邊界
         assert!(!tw.has_position());
         assert_eq!(tw.pnl(1000.0), None);
-        let neg_shares = StockItem { shares: -10.0, avg_cost: 100.0, ..tw.clone() };
+        let neg_shares = StockItem {
+            shares: -10.0,
+            avg_cost: 100.0,
+            ..tw.clone()
+        };
         assert!(!neg_shares.has_position());
         assert_eq!(neg_shares.pnl(120.0), None);
-        let zero_cost = StockItem { shares: 10.0, avg_cost: 0.0, ..tw.clone() };
+        let zero_cost = StockItem {
+            shares: 10.0,
+            avg_cost: 0.0,
+            ..tw.clone()
+        };
         assert!(!zero_cost.has_position());
         assert_eq!(zero_cost.pnl(120.0), None);
     }
@@ -770,8 +866,14 @@ mod tests {
                 avg_cost: 0.0,
             }],
             fx_watchlist: vec![
-                FxPair { base: " usd ".into(), quote: "twd".into() },
-                FxPair { base: "BAD1".into(), quote: "TWD".into() },
+                FxPair {
+                    base: " usd ".into(),
+                    quote: "twd".into(),
+                },
+                FxPair {
+                    base: "BAD1".into(),
+                    quote: "TWD".into(),
+                },
             ],
             ..Default::default()
         };
@@ -838,7 +940,8 @@ mod tests {
 
     #[test]
     fn load_from_path_migrates_legacy_json_and_protects_corrupted_dat() {
-        let dir = std::env::temp_dir().join(format!("stock_tw_cfg_load_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("stock_tw_cfg_load_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

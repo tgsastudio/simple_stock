@@ -109,8 +109,7 @@ fn parse_github_release_json(body: &Value, current_version: &str) -> UpdateCheck
             if let (Some(name), Some(url)) = (
                 asset.get("name").and_then(|v| v.as_str()),
                 asset.get("browser_download_url").and_then(|v| v.as_str()),
-            )
-                && name.to_ascii_lowercase().ends_with(".exe")
+            ) && name.to_ascii_lowercase().ends_with(".exe")
                 && url.starts_with(GITHUB_RELEASE_DOWNLOAD_URL_PREFIX)
                 && !url.contains("..")
             {
@@ -152,8 +151,8 @@ pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult, Upd
         }
     };
 
-    let body: Value =
-        read_json_limited(resp, MAX_JSON_RESPONSE_BYTES).map_err(|_| UpdateError::InvalidResponse)?;
+    let body: Value = read_json_limited(resp, MAX_JSON_RESPONSE_BYTES)
+        .map_err(|_| UpdateError::InvalidResponse)?;
     Ok(parse_github_release_json(&body, current_version))
 }
 
@@ -251,10 +250,7 @@ mod tests {
         let res4 = parse_github_release_json(&empty, "1.4.3");
         assert!(!res4.has_update);
         assert_eq!(res4.latest_version, "1.4.3");
-        assert_eq!(
-            res4.download_url,
-            GITHUB_RELEASES_WEB_URL
-        );
+        assert_eq!(res4.download_url, GITHUB_RELEASES_WEB_URL);
     }
 
     #[test]

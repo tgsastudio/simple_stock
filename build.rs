@@ -49,7 +49,11 @@ fn find_windres() -> Option<PathBuf> {
             if let Ok(entries) = fs::read_dir(winget_packages) {
                 let mut dirs: Vec<PathBuf> = entries
                     .flatten()
-                    .filter(|e| e.file_name().to_string_lossy().starts_with("BrechtSanders.WinLibs"))
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("BrechtSanders.WinLibs")
+                    })
                     .map(|e| e.path())
                     .collect();
                 dirs.sort();
@@ -90,19 +94,26 @@ fn main() {
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
     if target_env == "msvc" {
-        let rc_exe = find_rc_exe()
-            .expect("Could not locate Windows SDK rc.exe to embed application icon");
+        let rc_exe =
+            find_rc_exe().expect("Could not locate Windows SDK rc.exe to embed application icon");
         let res_file = Path::new(&out_dir).join("app_icon.res");
         let status = Command::new(&rc_exe)
             .args(["/fo", res_file.to_str().unwrap(), "assets/app.rc"])
             .status()
             .expect("Failed to execute rc.exe");
         assert!(status.success(), "rc.exe failed with status {status}");
-        println!("cargo:rustc-link-arg-bin=simple_stock={}", res_file.display());
+        println!(
+            "cargo:rustc-link-arg-bin=simple_stock={}",
+            res_file.display()
+        );
         println!("cargo:rustc-link-arg-bin=simple_stock=/MANIFEST:NO");
     } else {
         let res_obj = Path::new(&out_dir).join("app_icon.o");
-        let fallback = if cfg!(windows) { "windres.exe" } else { "windres" };
+        let fallback = if cfg!(windows) {
+            "windres.exe"
+        } else {
+            "windres"
+        };
         let windres = find_windres().unwrap_or_else(|| PathBuf::from(fallback));
         let mut cmd = Command::new(&windres);
         // windres 內部會呼叫 gcc 作為預處理器，確保其所在目錄在子行程 PATH 中
@@ -125,6 +136,9 @@ fn main() {
             .status()
             .expect("Failed to execute windres");
         assert!(status.success(), "windres failed with status {status}");
-        println!("cargo:rustc-link-arg-bin=simple_stock={}", res_obj.display());
+        println!(
+            "cargo:rustc-link-arg-bin=simple_stock={}",
+            res_obj.display()
+        );
     }
 }

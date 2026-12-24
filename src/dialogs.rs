@@ -4,7 +4,9 @@
 //! 2. 新增自選股對話框（代碼輸入 / 市場切換 / 線上非同步搜尋 / 持股成本選填）
 //! 3. 設定對話框（刷新頻率 / 省電開關 / 語系 / 配色 / 透明度 / 深淺色 / 置頂 / GitHub 檢查更新）
 
-use crate::config::{AppConfig, ColorScheme, FxPair, LanguageSetting, Market, RefreshMode, StockItem};
+use crate::config::{
+    AppConfig, ColorScheme, FxPair, LanguageSetting, Market, RefreshMode, StockItem,
+};
 use crate::i18n::{Lang, QuoteError, UpdateError, resolve_lang};
 use crate::quote::{
     FxQuoteData, SearchResult, format_fx_rate, fx_decimals, guess_market, search_symbols,
@@ -31,9 +33,9 @@ use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetDC, GetStockObject, HBRUSH, HDC, HFONT, InvalidateRect, NULL_BRUSH,
-    OPAQUE, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject,
+    DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FillRect, GetDC, GetStockObject, HBRUSH, HDC, HFONT, InvalidateRect,
+    NULL_BRUSH, OPAQUE, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject,
     SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -420,7 +422,11 @@ fn draw_themed_dlg_button(
             } else {
                 rgb(22, 61, 134)
             },
-            if hovered { rgb(74, 128, 218) } else { rgb(45, 91, 171) },
+            if hovered {
+                rgb(74, 128, 218)
+            } else {
+                rgb(45, 91, 171)
+            },
             rgb(255, 255, 255),
         )
     } else if dark {
@@ -432,7 +438,11 @@ fn draw_themed_dlg_button(
             } else {
                 rgb(42, 50, 66)
             },
-            if hovered { rgb(86, 104, 136) } else { rgb(62, 74, 96) },
+            if hovered {
+                rgb(86, 104, 136)
+            } else {
+                rgb(62, 74, 96)
+            },
             rgb(232, 238, 246),
         )
     } else {
@@ -444,7 +454,11 @@ fn draw_themed_dlg_button(
             } else {
                 rgb(238, 242, 248)
             },
-            if hovered { rgb(146, 166, 198) } else { rgb(192, 204, 222) },
+            if hovered {
+                rgb(146, 166, 198)
+            } else {
+                rgb(192, 204, 222)
+            },
             rgb(32, 42, 58),
         )
     };
@@ -624,12 +638,25 @@ fn parse_optional_nonneg_decimal(raw: &str) -> Result<f64, ()> {
 }
 
 /// 驗證對話框內數值輸入欄位；格式錯誤時跳出主題警示框並將游標聚焦回該欄位
-fn validate_decimal_field(hwnd: HWND, ctrl_id: i32, lang: Lang, dark: bool, title: &str) -> Option<f64> {
+fn validate_decimal_field(
+    hwnd: HWND,
+    ctrl_id: i32,
+    lang: Lang,
+    dark: bool,
+    title: &str,
+) -> Option<f64> {
     let raw = get_ctrl_text(hwnd, ctrl_id);
     match parse_optional_nonneg_decimal(&raw) {
         Ok(v) => Some(v),
         Err(()) => {
-            show_themed_message(hwnd, title, lang.invalid_number_msg(), MsgKind::Warn, dark, lang);
+            show_themed_message(
+                hwnd,
+                title,
+                lang.invalid_number_msg(),
+                MsgKind::Warn,
+                dark,
+                lang,
+            );
             unsafe {
                 SetFocus(GetDlgItem(hwnd, ctrl_id));
             }
@@ -690,8 +717,14 @@ pub fn show_save_failed_alert(hwnd: HWND, dark: bool, lang: Lang, err: &str) {
 
 /// 有未儲存變更時，於關閉前跳出主題確認框；回傳 `true` 表示使用者確認捨棄（是）
 fn confirm_discard_changes(hwnd: HWND, lang: Lang, dark: bool, title: &str) -> bool {
-    show_themed_message(hwnd, title, lang.unsaved_changes_body(), MsgKind::Confirm, dark, lang)
-        == MsgResult::Yes
+    show_themed_message(
+        hwnd,
+        title,
+        lang.unsaved_changes_body(),
+        MsgKind::Confirm,
+        dark,
+        lang,
+    ) == MsgResult::Yes
 }
 
 // ============================================================================
@@ -763,14 +796,7 @@ unsafe extern "system" fn edit_pos_wndproc(
                     ID_EP_CANCEL => st.lang.btn_cancel(),
                     _ => return 0,
                 };
-                draw_themed_dlg_button(
-                    dis,
-                    label,
-                    st.dark,
-                    id == ID_EP_SAVE,
-                    st.font,
-                    st.dpi,
-                );
+                draw_themed_dlg_button(dis, label, st.dark, id == ID_EP_SAVE, st.font, st.dpi);
                 return 1;
             }
             0
@@ -781,14 +807,22 @@ unsafe extern "system" fn edit_pos_wndproc(
             if (id == ID_EP_SHARES || id == ID_EP_COST) && code == EN_CHANGE {
                 update_edit_pos_preview(hwnd, st);
             } else if id == ID_EP_SAVE || id == IDOK {
-                let Some(shares) =
-                    validate_decimal_field(hwnd, ID_EP_SHARES, st.lang, st.dark, st.lang.edit_pos_title())
-                else {
+                let Some(shares) = validate_decimal_field(
+                    hwnd,
+                    ID_EP_SHARES,
+                    st.lang,
+                    st.dark,
+                    st.lang.edit_pos_title(),
+                ) else {
                     return 0;
                 };
-                let Some(cost) =
-                    validate_decimal_field(hwnd, ID_EP_COST, st.lang, st.dark, st.lang.edit_pos_title())
-                else {
+                let Some(cost) = validate_decimal_field(
+                    hwnd,
+                    ID_EP_COST,
+                    st.lang,
+                    st.dark,
+                    st.lang.edit_pos_title(),
+                ) else {
                     return 0;
                 };
                 if (shares > 0.0) != (cost > 0.0) {
@@ -800,7 +834,11 @@ unsafe extern "system" fn edit_pos_wndproc(
                         st.dark,
                         st.lang,
                     );
-                    let focus_id = if shares == 0.0 { ID_EP_SHARES } else { ID_EP_COST };
+                    let focus_id = if shares == 0.0 {
+                        ID_EP_SHARES
+                    } else {
+                        ID_EP_COST
+                    };
                     unsafe {
                         SetFocus(GetDlgItem(hwnd, focus_id));
                     }
@@ -844,7 +882,8 @@ unsafe extern "system" fn edit_pos_wndproc(
         }
         WM_CLOSE => {
             // 關閉前若有未儲存的變更，先確認是否捨棄
-            if st.is_dirty(hwnd) && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.edit_pos_title())
+            if st.is_dirty(hwnd)
+                && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.edit_pos_title())
             {
                 return 0;
             }
@@ -868,7 +907,11 @@ fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState<'_>) {
     let basis = shares * cost;
     if shares > 0.0 && cost > 0.0 && basis.is_finite() {
         let dec = if st.item.market == Market::Tw { 0 } else { 2 };
-        let cost_part = format!("{}{}", st.lang.label_cost_basis(), format_number(basis, dec));
+        let cost_part = format!(
+            "{}{}",
+            st.lang.label_cost_basis(),
+            format_number(basis, dec)
+        );
         let compact_cost = || {
             format!(
                 "{}{}",
@@ -907,12 +950,14 @@ fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState<'_>) {
                     if measure_text_width_gdi(hdc, &single_line, st.font) <= avail_w {
                         single_line
                     } else {
-                        let cost_line = if measure_text_width_gdi(hdc, &cost_part, st.font) > avail_w {
-                            compact_cost()
-                        } else {
-                            cost_part
-                        };
-                        let pnl_line = if measure_text_width_gdi(hdc, &pnl_part, st.font) > avail_w {
+                        let cost_line =
+                            if measure_text_width_gdi(hdc, &cost_part, st.font) > avail_w {
+                                compact_cost()
+                            } else {
+                                cost_part
+                            };
+                        let pnl_line = if measure_text_width_gdi(hdc, &pnl_part, st.font) > avail_w
+                        {
                             format!(
                                 "{}: {sign}{} ({sign}{pct:.2}%)",
                                 st.lang.label_pnl(),
@@ -1035,7 +1080,20 @@ where
         ("0".to_string(), "0".to_string())
     };
 
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.label_shares(), SS_NOPREFIX, 18, 20, 92, 22, 0, font);
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_shares(),
+        SS_NOPREFIX,
+        18,
+        20,
+        92,
+        22,
+        0,
+        font,
+    );
     let ed_shares = create_ctrl(
         dlg,
         dpi,
@@ -1051,7 +1109,20 @@ where
         font,
     );
 
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.label_avg_cost(), SS_NOPREFIX, 18, 54, 92, 22, 0, font);
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_avg_cost(),
+        SS_NOPREFIX,
+        18,
+        54,
+        92,
+        22,
+        0,
+        font,
+    );
     create_ctrl(
         dlg,
         dpi,
@@ -1067,7 +1138,20 @@ where
         font,
     );
 
-    create_ctrl(dlg, dpi, dark, "STATIC", "", SS_NOPREFIX, 18, 86, 316, 42, ID_EP_PREVIEW, font);
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        "",
+        SS_NOPREFIX,
+        18,
+        86,
+        316,
+        42,
+        ID_EP_PREVIEW,
+        font,
+    );
 
     create_ctrl(
         dlg,
@@ -1129,7 +1213,11 @@ where
     update_edit_pos_preview(dlg, &state);
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const EditPosState<'_>) as isize);
+        SetWindowLongPtrW(
+            dlg,
+            GWLP_USERDATA,
+            (&*state as *const EditPosState<'_>) as isize,
+        );
         SetFocus(ed_shares);
     }
 
@@ -1204,8 +1292,19 @@ fn read_add_position(hwnd: HWND, st: &AddStockState<'_>) -> Option<(f64, f64)> {
         let msg = st.lang.invalid_partial_position_msg();
         st.status_is_error.set(true);
         set_ctrl_text(hwnd, ID_ADD_STATUS, msg);
-        show_themed_message(hwnd, st.lang.add_title(), msg, MsgKind::Warn, st.dark, st.lang);
-        let focus_id = if shares == 0.0 { ID_ADD_SHARES } else { ID_ADD_COST };
+        show_themed_message(
+            hwnd,
+            st.lang.add_title(),
+            msg,
+            MsgKind::Warn,
+            st.dark,
+            st.lang,
+        );
+        let focus_id = if shares == 0.0 {
+            ID_ADD_SHARES
+        } else {
+            ID_ADD_COST
+        };
         unsafe {
             SetFocus(GetDlgItem(hwnd, focus_id));
         }
@@ -1219,7 +1318,14 @@ fn try_push_stock(hwnd: HWND, st: &AddStockState<'_>, item: StockItem) {
     if st.existing_keys.iter().any(|k| k == &key) {
         st.status_is_error.set(true);
         set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.add_err_duplicate());
-        show_themed_message(hwnd, st.lang.add_title(), st.lang.add_err_duplicate(), MsgKind::Warn, st.dark, st.lang);
+        show_themed_message(
+            hwnd,
+            st.lang.add_title(),
+            st.lang.add_err_duplicate(),
+            MsgKind::Warn,
+            st.dark,
+            st.lang,
+        );
         return;
     }
     let save_res = {
@@ -1283,14 +1389,7 @@ unsafe extern "system" fn add_stock_wndproc(
                     ID_ADD_CLOSE => st.lang.btn_close(),
                     _ => return 0,
                 };
-                draw_themed_dlg_button(
-                    dis,
-                    label,
-                    st.dark,
-                    id == ID_ADD_DIRECT,
-                    st.font,
-                    st.dpi,
-                );
+                draw_themed_dlg_button(dis, label, st.dark, id == ID_ADD_DIRECT, st.font, st.dpi);
                 return 1;
             }
             0
@@ -1450,7 +1549,11 @@ unsafe extern "system" fn add_stock_wndproc(
                 let sym = get_ctrl_text(hwnd, ID_ADD_SYM);
                 if !sym.trim().is_empty() {
                     let cb = unsafe { GetDlgItem(hwnd, ID_ADD_MARKET) };
-                    let idx = if guess_market(&sym) == Market::Tw { 0 } else { 1 };
+                    let idx = if guess_market(&sym) == Market::Tw {
+                        0
+                    } else {
+                        1
+                    };
                     unsafe {
                         SendMessageW(cb, CB_SETCURSEL, idx, 0);
                     }
@@ -1516,7 +1619,14 @@ unsafe extern "system" fn add_stock_wndproc(
                 if !is_valid_stock_symbol_format(&sym, mkt) {
                     st.status_is_error.set(true);
                     set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_symbol_format_msg());
-                    show_themed_message(hwnd, st.lang.add_title(), st.lang.invalid_symbol_format_msg(), MsgKind::Warn, st.dark, st.lang);
+                    show_themed_message(
+                        hwnd,
+                        st.lang.add_title(),
+                        st.lang.invalid_symbol_format_msg(),
+                        MsgKind::Warn,
+                        st.dark,
+                        st.lang,
+                    );
                     unsafe {
                         SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
                     }
@@ -1681,7 +1791,20 @@ where
     let small_font = font_regular(sc(dpi, 12));
 
     // 頂部輸入提示
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.add_prompt(), SS_NOPREFIX, 18, 14, 408, 20, 0, small_font);
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.add_prompt(),
+        SS_NOPREFIX,
+        18,
+        14,
+        408,
+        20,
+        0,
+        small_font,
+    );
 
     // 代碼輸入 + 線上搜尋按鈕
     let ed_sym = create_ctrl(
@@ -1714,7 +1837,20 @@ where
     );
 
     // 市場選擇（與下方欄位統一對齊 x=112）
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.label_market(), SS_NOPREFIX, 18, 78, 90, 22, 0, font);
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_market(),
+        SS_NOPREFIX,
+        18,
+        78,
+        90,
+        22,
+        0,
+        font,
+    );
     let cb_mkt = create_ctrl(
         dlg,
         dpi,
@@ -1738,7 +1874,20 @@ where
     }
 
     // 持有數量與持有成本（選填，整齊雙欄對齊）
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.label_shares(), SS_NOPREFIX, 18, 112, 90, 22, 0, font);
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_shares(),
+        SS_NOPREFIX,
+        18,
+        112,
+        90,
+        22,
+        0,
+        font,
+    );
     create_ctrl(
         dlg,
         dpi,
@@ -1753,7 +1902,20 @@ where
         ID_ADD_SHARES,
         font,
     );
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.label_avg_cost(), SS_NOPREFIX, 230, 112, 82, 22, 0, font);
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_avg_cost(),
+        SS_NOPREFIX,
+        230,
+        112,
+        82,
+        22,
+        0,
+        font,
+    );
     create_ctrl(
         dlg,
         dpi,
@@ -1770,7 +1932,20 @@ where
     );
 
     // 線上搜尋結果列表（加大高度，雙擊直接加入）
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.search_results_header(), SS_NOPREFIX, 18, 144, 406, 34, ID_ADD_STATUS, small_font);
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.search_results_header(),
+        SS_NOPREFIX,
+        18,
+        144,
+        406,
+        34,
+        ID_ADD_STATUS,
+        small_font,
+    );
     create_ctrl(
         dlg,
         dpi,
@@ -1834,7 +2009,11 @@ where
     });
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const AddStockState<'_>) as isize);
+        SetWindowLongPtrW(
+            dlg,
+            GWLP_USERDATA,
+            (&*state as *const AddStockState<'_>) as isize,
+        );
         SetFocus(ed_sym);
     }
 
@@ -2082,7 +2261,11 @@ fn draw_settings_tab(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, tab_idx: usiz
 
         if is_focused {
             let inset = sc(st.dpi, 3).max(2);
-            let bot_inset = if is_active { (bar_h + sc(st.dpi, 2)).max(inset) } else { inset };
+            let bot_inset = if is_active {
+                (bar_h + sc(st.dpi, 2)).max(inset)
+            } else {
+                inset
+            };
             if rc.right - rc.left > inset * 2 + 2 && rc.bottom - rc.top > inset + bot_inset + 2 {
                 let focus_col = if st.dark {
                     rgb(147, 197, 253)
@@ -2130,14 +2313,7 @@ fn draw_settings_tab(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, tab_idx: usiz
 }
 
 fn draw_blue_primary_button(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, label: &str) {
-    draw_themed_dlg_button(
-        dis,
-        label,
-        st.dark,
-        true,
-        st.tab_font,
-        st.dpi,
-    );
+    draw_themed_dlg_button(dis, label, st.dark, true, st.tab_font, st.dpi);
 }
 
 fn draw_green_issue_button(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, label: &str) {
@@ -2159,7 +2335,11 @@ fn draw_green_issue_button(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, label: 
             } else {
                 rgb(30, 44, 36)
             },
-            if is_hovered { rgb(86, 136, 104) } else { rgb(68, 108, 84) },
+            if is_hovered {
+                rgb(86, 136, 104)
+            } else {
+                rgb(68, 108, 84)
+            },
             rgb(148, 204, 168),
         )
     } else {
@@ -2171,7 +2351,11 @@ fn draw_green_issue_button(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, label: 
             } else {
                 rgb(238, 246, 240)
             },
-            if is_hovered { rgb(118, 172, 138) } else { rgb(154, 194, 168) },
+            if is_hovered {
+                rgb(118, 172, 138)
+            } else {
+                rgb(154, 194, 168)
+            },
             rgb(48, 104, 68),
         )
     };
@@ -2199,8 +2383,7 @@ fn draw_green_issue_button(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, label: 
 fn settings_is_dirty(hwnd: HWND, st: &SettingsState<'_>) -> bool {
     let init = &st.init;
     // 語系
-    let l_idx =
-        unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_LANG), CB_GETCURSEL, 0, 0) } as usize;
+    let l_idx = unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_LANG), CB_GETCURSEL, 0, 0) } as usize;
     let init_lang_idx = match init.language {
         LanguageSetting::Auto => 0,
         LanguageSetting::ZhTw => 1,
@@ -2241,7 +2424,10 @@ fn settings_is_dirty(hwnd: HWND, st: &SettingsState<'_>) -> bool {
     let modes = RefreshMode::all();
     let r_idx =
         unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_REFRESH), CB_GETCURSEL, 0, 0) } as usize;
-    let init_ref_idx = modes.iter().position(|m| *m == init.refresh_mode).unwrap_or(1);
+    let init_ref_idx = modes
+        .iter()
+        .position(|m| *m == init.refresh_mode)
+        .unwrap_or(1);
     if r_idx != init_ref_idx {
         return true;
     }
@@ -2267,7 +2453,10 @@ fn settings_is_dirty(hwnd: HWND, st: &SettingsState<'_>) -> bool {
     // 虧損警示門檻（留空視為 0；格式錯誤視為有變更）
     let loss_raw = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT);
     let loss_trimmed = loss_raw.trim();
-    let loss_trimmed = loss_trimmed.strip_suffix('%').unwrap_or(loss_trimmed).trim();
+    let loss_trimmed = loss_trimmed
+        .strip_suffix('%')
+        .unwrap_or(loss_trimmed)
+        .trim();
     match parse_optional_nonneg_decimal(loss_trimmed) {
         Ok(v) => (v - init.loss_alert_pct).abs() > 1e-6,
         Err(()) => true,
@@ -2401,14 +2590,7 @@ unsafe extern "system" fn settings_wndproc(
                     ID_SET_CANCEL => (st.lang.btn_cancel(), false),
                     _ => return 0,
                 };
-                draw_themed_dlg_button(
-                    dis,
-                    label,
-                    st.dark,
-                    primary,
-                    st.tab_font,
-                    st.dpi,
-                );
+                draw_themed_dlg_button(dis, label, st.dark, primary, st.tab_font, st.dpi);
                 return 1;
             }
             0
@@ -2502,9 +2684,9 @@ unsafe extern "system" fn settings_wndproc(
                 open_url_in_browser(GITHUB_WIKI_URL);
             } else if id == ID_SET_SAVE || id == IDOK {
                 let modes = RefreshMode::all();
-                let r_idx = unsafe {
-                    SendMessageW(GetDlgItem(hwnd, ID_SET_REFRESH), CB_GETCURSEL, 0, 0)
-                } as usize;
+                let r_idx =
+                    unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_REFRESH), CB_GETCURSEL, 0, 0) }
+                        as usize;
                 let smart_market_hours = is_checked(hwnd, ID_SET_SMART_HRS);
                 let pause_when_minimized = is_checked(hwnd, ID_SET_PAUSE_MIN);
                 let include_us_extended = is_checked(hwnd, ID_SET_US_EXT);
@@ -2527,20 +2709,30 @@ unsafe extern "system" fn settings_wndproc(
                     _ => ColorScheme::TwRedUp,
                 };
 
-                let o_idx = unsafe {
-                    SendMessageW(GetDlgItem(hwnd, ID_SET_OPACITY), CB_GETCURSEL, 0, 0)
-                } as usize;
+                let o_idx =
+                    unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_OPACITY), CB_GETCURSEL, 0, 0) }
+                        as usize;
 
                 let dark_mode = is_checked(hwnd, ID_SET_DARK);
                 let always_on_top = is_checked(hwnd, ID_SET_TOP);
                 let loss_raw = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT);
                 let loss_trimmed = loss_raw.trim();
-                let loss_trimmed = loss_trimmed.strip_suffix('%').unwrap_or(loss_trimmed).trim();
+                let loss_trimmed = loss_trimmed
+                    .strip_suffix('%')
+                    .unwrap_or(loss_trimmed)
+                    .trim();
                 let loss_val = match parse_optional_nonneg_decimal(loss_trimmed) {
                     Ok(v) if v <= 100.0 => v,
                     Ok(_) => {
                         switch_settings_tab(hwnd, st, 1);
-                        show_themed_message(hwnd, st.lang.settings_title(), st.lang.invalid_percent_msg(), MsgKind::Warn, st.dark, st.lang);
+                        show_themed_message(
+                            hwnd,
+                            st.lang.settings_title(),
+                            st.lang.invalid_percent_msg(),
+                            MsgKind::Warn,
+                            st.dark,
+                            st.lang,
+                        );
                         unsafe {
                             SetFocus(GetDlgItem(hwnd, ID_SET_LOSS_ALERT));
                         }
@@ -2548,7 +2740,14 @@ unsafe extern "system" fn settings_wndproc(
                     }
                     Err(()) => {
                         switch_settings_tab(hwnd, st, 1);
-                        show_themed_message(hwnd, st.lang.settings_title(), st.lang.invalid_number_msg(), MsgKind::Warn, st.dark, st.lang);
+                        show_themed_message(
+                            hwnd,
+                            st.lang.settings_title(),
+                            st.lang.invalid_number_msg(),
+                            MsgKind::Warn,
+                            st.dark,
+                            st.lang,
+                        );
                         unsafe {
                             SetFocus(GetDlgItem(hwnd, ID_SET_LOSS_ALERT));
                         }
@@ -2606,7 +2805,12 @@ unsafe extern "system" fn settings_wndproc(
                 // 關閉前若有未儲存的變更，先確認是否捨棄
                 if !st.saved.get()
                     && settings_is_dirty(hwnd, st)
-                    && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.unsaved_changes_title())
+                    && !confirm_discard_changes(
+                        hwnd,
+                        st.lang,
+                        st.dark,
+                        st.lang.unsaved_changes_title(),
+                    )
                 {
                     return 0;
                 }
@@ -3151,7 +3355,11 @@ where
         dpi,
         dark,
         "STATIC",
-        if is_store { lang.store_update_note() } else { "" },
+        if is_store {
+            lang.store_update_note()
+        } else {
+            ""
+        },
         SS_NOPREFIX | SS_ENDELLIPSIS,
         18,
         92,
@@ -3345,7 +3553,11 @@ where
     switch_settings_tab(dlg, &state, 0);
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const SettingsState<'_>) as isize);
+        SetWindowLongPtrW(
+            dlg,
+            GWLP_USERDATA,
+            (&*state as *const SettingsState<'_>) as isize,
+        );
         SetFocus(cb_lang);
     }
 
@@ -3411,14 +3623,7 @@ unsafe extern "system" fn update_prompt_wndproc(
                     ID_UPD_CLOSE => st.lang.btn_close(),
                     _ => return 0,
                 };
-                draw_themed_dlg_button(
-                    dis,
-                    label,
-                    st.dark,
-                    id == ID_UPD_DL,
-                    st.font,
-                    st.dpi,
-                );
+                draw_themed_dlg_button(dis, label, st.dark, id == ID_UPD_DL, st.font, st.dpi);
                 return 1;
             }
             0
@@ -3667,14 +3872,7 @@ unsafe extern "system" fn add_fx_wndproc(
                     return 0;
                 };
                 let label = get_hwnd_text(dis.hwndItem);
-                draw_themed_dlg_button(
-                    dis,
-                    &label,
-                    st.dark,
-                    primary,
-                    font,
-                    st.dpi,
-                );
+                draw_themed_dlg_button(dis, &label, st.dark, primary, font, st.dpi);
                 return 1;
             }
             0
@@ -3801,7 +3999,20 @@ where
     let font = font_regular(sc(dpi, 13));
     let font_sm = font_regular(sc(dpi, 12));
 
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.fx_base_label(), SS_NOPREFIX, 16, 20, 48, 22, 0, font);
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.fx_base_label(),
+        SS_NOPREFIX,
+        16,
+        20,
+        48,
+        22,
+        0,
+        font,
+    );
     let cb_base = create_ctrl(
         dlg,
         dpi,
@@ -3830,7 +4041,20 @@ where
         ID_FX_ADD_SWAP,
         font,
     );
-    create_ctrl(dlg, dpi, dark, "STATIC", lang.fx_quote_label(), SS_NOPREFIX, 198, 20, 48, 22, 0, font);
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.fx_quote_label(),
+        SS_NOPREFIX,
+        198,
+        20,
+        48,
+        22,
+        0,
+        font,
+    );
     let cb_quote = create_ctrl(
         dlg,
         dpi,
@@ -3950,7 +4174,11 @@ where
     });
 
     unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const AddFxState<'_>) as isize);
+        SetWindowLongPtrW(
+            dlg,
+            GWLP_USERDATA,
+            (&*state as *const AddFxState<'_>) as isize,
+        );
         SetFocus(cb_base);
     }
 
@@ -4000,17 +4228,21 @@ pub fn resolve_fx_rate(
     }
     let direct_key = format!("{}/{}", from.to_uppercase(), to.to_uppercase());
     if let Some(q) = fx_quotes.get(&direct_key)
-        && q.rate.is_finite() && q.rate > 0.0 {
-            return Some(q.rate);
-        }
+        && q.rate.is_finite()
+        && q.rate > 0.0
+    {
+        return Some(q.rate);
+    }
     let rev_key = format!("{}/{}", to.to_uppercase(), from.to_uppercase());
     if let Some(q) = fx_quotes.get(&rev_key)
-        && q.rate.is_finite() && q.rate > 0.0 {
-            let inv = 1.0 / q.rate;
-            if inv.is_finite() && inv > 0.0 {
-                return Some(inv);
-            }
+        && q.rate.is_finite()
+        && q.rate > 0.0
+    {
+        let inv = 1.0 / q.rate;
+        if inv.is_finite() && inv > 0.0 {
+            return Some(inv);
         }
+    }
     // 透過 TWD 交叉換算
     let to_twd = |cur: &str| -> Option<f64> {
         if cur.eq_ignore_ascii_case("TWD") {
@@ -4018,9 +4250,11 @@ pub fn resolve_fx_rate(
         }
         let k = format!("{}/TWD", cur.to_uppercase());
         if let Some(q) = fx_quotes.get(&k)
-            && q.rate.is_finite() && q.rate > 0.0 {
-                return Some(q.rate);
-            }
+            && q.rate.is_finite()
+            && q.rate > 0.0
+        {
+            return Some(q.rate);
+        }
         None
     };
     if let (Some(f_twd), Some(t_twd)) = (to_twd(from), to_twd(to)) {
@@ -4232,14 +4466,7 @@ unsafe extern "system" fn fx_converter_wndproc(
                     ID_FXC_BOT_WEB => st.lang.ctx_fx_open_bot_web(),
                     _ => return 0,
                 };
-                draw_themed_dlg_button(
-                    dis,
-                    label,
-                    st.dark,
-                    false,
-                    st.font_sm,
-                    st.dpi,
-                );
+                draw_themed_dlg_button(dis, label, st.dark, false, st.font_sm, st.dpi);
                 return 1;
             }
             0
@@ -4555,14 +4782,7 @@ unsafe extern "system" fn error_detail_wndproc(
                     ID_ED_CLOSE => st.lang.btn_close(),
                     _ => return 0,
                 };
-                draw_themed_dlg_button(
-                    dis,
-                    label,
-                    st.dark,
-                    id == ID_ED_REFRESH,
-                    st.font,
-                    st.dpi,
-                );
+                draw_themed_dlg_button(dis, label, st.dark, id == ID_ED_REFRESH, st.font, st.dpi);
                 return 1;
             }
             0
@@ -4572,7 +4792,14 @@ unsafe extern "system" fn error_detail_wndproc(
             if id == ID_ED_COPY {
                 // 複製完整錯誤訊息到剪貼簿，方便使用者回報；失敗時明確提示
                 if !copy_to_clipboard(&st.error) {
-                    show_themed_message(hwnd, st.lang.error_detail_title(), st.lang.copy_failed_msg(), MsgKind::Warn, st.dark, st.lang);
+                    show_themed_message(
+                        hwnd,
+                        st.lang.error_detail_title(),
+                        st.lang.copy_failed_msg(),
+                        MsgKind::Warn,
+                        st.dark,
+                        st.lang,
+                    );
                 }
             } else if id == ID_ED_REFRESH || id == IDOK {
                 st.refresh.set(true);
@@ -4793,7 +5020,12 @@ fn wrap_height(dpi: u32, font_px: i32, avail_w: i32, text: &str) -> i32 {
     let font = font_regular(s(font_px));
     let old = unsafe { SelectObject(hdc, font as _) };
     let w = to_wide(text);
-    let mut r = RECT { left: 0, top: 0, right: avail_w.max(1), bottom: 0 };
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: avail_w.max(1),
+        bottom: 0,
+    };
     unsafe {
         DrawTextW(
             hdc,
@@ -4833,14 +5065,7 @@ fn draw_msg_button(st: &MsgBoxState, dis: &DRAWITEMSTRUCT, primary: bool) {
         ID_MSG_YES => st.lang.btn_yes(),
         _ => st.lang.btn_no(),
     };
-    draw_themed_dlg_button(
-        dis,
-        label,
-        st.dark,
-        primary,
-        st.btn_font,
-        st.dpi,
-    );
+    draw_themed_dlg_button(dis, label, st.dark, primary, st.btn_font, st.dpi);
 }
 
 unsafe extern "system" fn msgbox_wndproc(
@@ -4872,9 +5097,13 @@ unsafe extern "system" fn msgbox_wndproc(
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             if !hdc.is_null() {
                 let (bg, border, fg) = match st.kind {
-                    MsgKind::Warn if st.dark => (rgb(58, 44, 22), rgb(183, 121, 31), rgb(245, 185, 66)),
+                    MsgKind::Warn if st.dark => {
+                        (rgb(58, 44, 22), rgb(183, 121, 31), rgb(245, 185, 66))
+                    }
                     MsgKind::Warn => (rgb(254, 245, 220), rgb(217, 152, 24), rgb(180, 110, 10)),
-                    MsgKind::Confirm if st.dark => (rgb(22, 61, 134), rgb(45, 91, 171), rgb(255, 255, 255)),
+                    MsgKind::Confirm if st.dark => {
+                        (rgb(22, 61, 134), rgb(45, 91, 171), rgb(255, 255, 255))
+                    }
                     MsgKind::Confirm => (rgb(219, 234, 254), rgb(37, 99, 235), rgb(37, 99, 235)),
                 };
                 let r = st.icon_r;
@@ -4887,13 +5116,25 @@ unsafe extern "system" fn msgbox_wndproc(
                     let (cx, cy) = match st.kind {
                         MsgKind::Warn => {
                             let pts = [
-                                POINT { x: (r.left + r.right) / 2, y: r.top },
-                                POINT { x: r.right, y: r.bottom },
-                                POINT { x: r.left, y: r.bottom },
+                                POINT {
+                                    x: (r.left + r.right) / 2,
+                                    y: r.top,
+                                },
+                                POINT {
+                                    x: r.right,
+                                    y: r.bottom,
+                                },
+                                POINT {
+                                    x: r.left,
+                                    y: r.bottom,
+                                },
                             ];
                             Polygon(hdc, pts.as_ptr(), 3);
                             // 三角形視覺中心約在高度 62% 處
-                            ((r.left + r.right) / 2, r.top + (r.bottom - r.top) * 62 / 100)
+                            (
+                                (r.left + r.right) / 2,
+                                r.top + (r.bottom - r.top) * 62 / 100,
+                            )
                         }
                         MsgKind::Confirm => {
                             RoundRect(hdc, r.left, r.top, r.right, r.bottom, 10, 10);
@@ -4910,8 +5151,19 @@ unsafe extern "system" fn msgbox_wndproc(
                     SetTextColor(hdc, fg);
                     let old_f = SelectObject(hdc, st.icon_font as _);
                     let w = to_wide("!");
-                    let mut mr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                    DrawTextW(hdc, w.as_ptr(), -1, &mut mr, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+                    let mut mr = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    DrawTextW(
+                        hdc,
+                        w.as_ptr(),
+                        -1,
+                        &mut mr,
+                        DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE,
+                    );
                     let tw = mr.right - mr.left;
                     let th = mr.bottom - mr.top;
                     let tr = RECT {
@@ -4921,7 +5173,13 @@ unsafe extern "system" fn msgbox_wndproc(
                         bottom: cy - th / 2 + th,
                     };
                     let mut tr2 = tr;
-                    DrawTextW(hdc, w.as_ptr(), -1, &mut tr2, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+                    DrawTextW(
+                        hdc,
+                        w.as_ptr(),
+                        -1,
+                        &mut tr2,
+                        DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+                    );
                     SelectObject(hdc, old_f);
                     EndPaint(hwnd, &ps);
                 }
@@ -4950,7 +5208,7 @@ unsafe extern "system" fn msgbox_wndproc(
                 },
                 ID_MSG_YES => MsgResult::Yes,
                 IDCANCEL => match st.kind {
-                    MsgKind::Warn => MsgResult::Ok,   // Esc 關閉警示＝確定
+                    MsgKind::Warn => MsgResult::Ok,    // Esc 關閉警示＝確定
                     MsgKind::Confirm => MsgResult::No, // Esc＝否（安全）
                 },
                 _ => MsgResult::No,
@@ -5021,7 +5279,12 @@ pub fn show_themed_message(
     let buttons_y_l = content_top_l + body_area_h_l + 14;
     let client_h_l = buttons_y_l + btn_h_l + 16;
     // 客戶區 → 視窗外框（含標題列/邊框）
-    let mut wr = RECT { left: 0, top: 0, right: s(client_w_l), bottom: s(client_h_l) };
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: s(client_w_l),
+        bottom: s(client_h_l),
+    };
     unsafe {
         AdjustWindowRectExForDpi(
             &mut wr,
@@ -5084,13 +5347,49 @@ pub fn show_themed_message(
     // 按鈕（owner-draw，邏輯座標）
     let by = buttons_y_l;
     let focus_btn = match kind {
-        MsgKind::Warn => create_ctrl(dlg, dpi, dark, "BUTTON", "", BS_OWNERDRAW as u32 | WS_TABSTOP,
-            client_w_l - pad_l - btn_w_l, by, btn_w_l, btn_h_l, ID_MSG_OK, btn_font),
+        MsgKind::Warn => create_ctrl(
+            dlg,
+            dpi,
+            dark,
+            "BUTTON",
+            "",
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            client_w_l - pad_l - btn_w_l,
+            by,
+            btn_w_l,
+            btn_h_l,
+            ID_MSG_OK,
+            btn_font,
+        ),
         MsgKind::Confirm => {
-            let btn_no = create_ctrl(dlg, dpi, dark, "BUTTON", "", BS_OWNERDRAW as u32 | WS_TABSTOP,
-                client_w_l - pad_l - btn_w_l, by, btn_w_l, btn_h_l, ID_MSG_NO, btn_font);
-            create_ctrl(dlg, dpi, dark, "BUTTON", "", BS_OWNERDRAW as u32 | WS_TABSTOP,
-                client_w_l - pad_l - btn_w_l * 2 - gap_l, by, btn_w_l, btn_h_l, ID_MSG_YES, btn_font);
+            let btn_no = create_ctrl(
+                dlg,
+                dpi,
+                dark,
+                "BUTTON",
+                "",
+                BS_OWNERDRAW as u32 | WS_TABSTOP,
+                client_w_l - pad_l - btn_w_l,
+                by,
+                btn_w_l,
+                btn_h_l,
+                ID_MSG_NO,
+                btn_font,
+            );
+            create_ctrl(
+                dlg,
+                dpi,
+                dark,
+                "BUTTON",
+                "",
+                BS_OWNERDRAW as u32 | WS_TABSTOP,
+                client_w_l - pad_l - btn_w_l * 2 - gap_l,
+                by,
+                btn_w_l,
+                btn_h_l,
+                ID_MSG_YES,
+                btn_font,
+            );
             btn_no
         }
     };
@@ -5220,9 +5519,15 @@ mod tests {
 
         // 即時千分位格式化測試（保留小數點與尾端 0）
         assert_eq!(format_amount_input_live("1000").as_deref(), Some("1,000"));
-        assert_eq!(format_amount_input_live("1234567.89").as_deref(), Some("1,234,567.89"));
+        assert_eq!(
+            format_amount_input_live("1234567.89").as_deref(),
+            Some("1,234,567.89")
+        );
         assert_eq!(format_amount_input_live("1000.").as_deref(), Some("1,000."));
-        assert_eq!(format_amount_input_live("1000.00").as_deref(), Some("1,000.00"));
+        assert_eq!(
+            format_amount_input_live("1000.00").as_deref(),
+            Some("1,000.00")
+        );
         assert_eq!(format_amount_input_live("0.25").as_deref(), Some("0.25"));
         assert_eq!(format_amount_input_live("").as_deref(), Some(""));
         assert_eq!(format_amount_input_live("abc"), None);
@@ -5274,8 +5579,8 @@ mod tests {
     /// 回傳 (single_line_width, wrapped_height)。
     fn measure_w(dpi: u32, font_px: i32, weight: u32, avail_w: i32, text: &str) -> (i32, i32) {
         use windows_sys::Win32::Graphics::Gdi::{
-            CreateCompatibleDC, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-            DT_WORDBREAK, DeleteDC, DrawTextW, SelectObject,
+            CreateCompatibleDC, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+            DeleteDC, DrawTextW, SelectObject,
         };
         let s = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
         let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
@@ -5283,7 +5588,12 @@ mod tests {
         let font = crate::win32_util::create_ui_font(s(font_px), weight);
         let old = unsafe { SelectObject(hdc, font as _) };
         let w = to_wide(text);
-        let mut r1 = RECT { left: 0, top: 0, right: avail_w, bottom: 0 };
+        let mut r1 = RECT {
+            left: 0,
+            top: 0,
+            right: avail_w,
+            bottom: 0,
+        };
         unsafe {
             DrawTextW(
                 hdc,
@@ -5294,7 +5604,12 @@ mod tests {
             );
         }
         let single_w = r1.right - r1.left;
-        let mut r2 = RECT { left: 0, top: 0, right: avail_w, bottom: 0 };
+        let mut r2 = RECT {
+            left: 0,
+            top: 0,
+            right: avail_w,
+            bottom: 0,
+        };
         unsafe {
             DrawTextW(
                 hdc,
@@ -5335,7 +5650,10 @@ mod tests {
                 assert!(
                     h <= causes_box_h,
                     "possible_causes 跑版 @{}dpi {:?}: 高 {} > 容高 {}",
-                    dpi, lang, h, causes_box_h
+                    dpi,
+                    lang,
+                    h,
+                    causes_box_h
                 );
 
                 // 2) 主視窗總收益列「無持股／尚無報價提示」：
@@ -5344,8 +5662,18 @@ mod tests {
                 let std_avail = sc(dpi, 400);
                 let (w1, _) = measure(dpi, 12, std_avail, lang.hint_no_position_summary());
                 let (w2, _) = measure(dpi, 12, std_avail, lang.hint_no_quote_yet());
-                assert!(w1 <= std_avail, "hint_no_position_summary 標準寬跑版 @{}dpi {:?}", dpi, lang);
-                assert!(w2 <= std_avail, "hint_no_quote_yet 標準寬跑版 @{}dpi {:?}", dpi, lang);
+                assert!(
+                    w1 <= std_avail,
+                    "hint_no_position_summary 標準寬跑版 @{}dpi {:?}",
+                    dpi,
+                    lang
+                );
+                assert!(
+                    w2 <= std_avail,
+                    "hint_no_quote_yet 標準寬跑版 @{}dpi {:?}",
+                    dpi,
+                    lang
+                );
 
                 let float_avail = sc(dpi, 284);
                 let (fw1, _) = measure(dpi, 10, float_avail, lang.hint_no_position_summary());
@@ -5353,12 +5681,18 @@ mod tests {
                 assert!(
                     fw1 <= float_avail,
                     "hint_no_position_summary 浮動預設 284 @10px 超寬 @{}dpi {:?}: {} > {}",
-                    dpi, lang, fw1, float_avail
+                    dpi,
+                    lang,
+                    fw1,
+                    float_avail
                 );
                 assert!(
                     fw2 <= float_avail,
                     "hint_no_quote_yet 浮動預設 284 @10px 超寬 @{}dpi {:?}: {} > {}",
-                    dpi, lang, fw2, float_avail
+                    dpi,
+                    lang,
+                    fw2,
+                    float_avail
                 );
 
                 // 3) 主視窗空清單提示（股票 & 匯率）：浮動最小寬 260（扣 pad+h_pad 後可用寬 224）折行後高度須 <= 80
@@ -5366,8 +5700,22 @@ mod tests {
                 let empty_max_h = sc(dpi, 80);
                 let (_, eh1) = measure(dpi, 13, empty_avail, lang.empty_watchlist());
                 let (_, eh2) = measure(dpi, 13, empty_avail, lang.empty_fx_watchlist());
-                assert!(eh1 <= empty_max_h, "empty_watchlist 折行溢高 @{}dpi {:?}: {} > {}", dpi, lang, eh1, empty_max_h);
-                assert!(eh2 <= empty_max_h, "empty_fx_watchlist 折行溢高 @{}dpi {:?}: {} > {}", dpi, lang, eh2, empty_max_h);
+                assert!(
+                    eh1 <= empty_max_h,
+                    "empty_watchlist 折行溢高 @{}dpi {:?}: {} > {}",
+                    dpi,
+                    lang,
+                    eh1,
+                    empty_max_h
+                );
+                assert!(
+                    eh2 <= empty_max_h,
+                    "empty_fx_watchlist 折行溢高 @{}dpi {:?}: {} > {}",
+                    dpi,
+                    lang,
+                    eh2,
+                    empty_max_h
+                );
 
                 // 4) 主視窗頂部工具列膠囊按鈕（Pin=28, Float=36, Std=34, Set=32）
                 for (lbl, bw) in [
@@ -5378,7 +5726,15 @@ mod tests {
                 ] {
                     let box_w = sc(dpi, bw - 2);
                     let (tw, _) = measure(dpi, 12, box_w, lbl);
-                    assert!(tw <= box_w, "主視窗頂部按鈕 '{}' 超出寬 {} @{}dpi {:?}: tw={}", lbl, bw, dpi, lang, tw);
+                    assert!(
+                        tw <= box_w,
+                        "主視窗頂部按鈕 '{}' 超出寬 {} @{}dpi {:?}: tw={}",
+                        lbl,
+                        bw,
+                        dpi,
+                        lang,
+                        tw
+                    );
                 }
 
                 // 5) 設定視窗「關於」分頁：Check Updates (semibold 13, w=112) 與 Download/Website (regular 13, w=104)
@@ -5387,12 +5743,21 @@ mod tests {
                 assert!(
                     cu_w <= chk_upd_box,
                     "btn_check_update 超出 112px 按鈕 @{}dpi {:?}: {} > {}",
-                    dpi, lang, cu_w, chk_upd_box
+                    dpi,
+                    lang,
+                    cu_w,
+                    chk_upd_box
                 );
                 for dl_lbl in [lang.btn_download_update(), lang.btn_go_website()] {
                     let dl_box = sc(dpi, 104 - 4);
                     let (dl_w, _) = measure(dpi, 13, dl_box, dl_lbl);
-                    assert!(dl_w <= dl_box, "關於分頁右側按鈕 '{}' 超出 104px @{}dpi {:?}", dl_lbl, dpi, lang);
+                    assert!(
+                        dl_w <= dl_box,
+                        "關於分頁右側按鈕 '{}' 超出 104px @{}dpi {:?}",
+                        dl_lbl,
+                        dpi,
+                        lang
+                    );
                 }
                 let ver_box = sc(dpi, 182);
                 for is_store in [true, false] {
@@ -5401,7 +5766,11 @@ mod tests {
                     assert!(
                         vw <= ver_box,
                         "about_version_label '{}' 超出 182px @{}dpi {:?}: {} > {}",
-                        ver_lbl, dpi, lang, vw, ver_box
+                        ver_lbl,
+                        dpi,
+                        lang,
+                        vw,
+                        ver_box
                     );
                 }
                 let upd_status_box = sc(dpi, 408);
@@ -5413,7 +5782,11 @@ mod tests {
                     assert!(
                         uw <= upd_status_box,
                         "ID_SET_UPD_STATUS '{}' 超出 408px @{}dpi {:?}: {} > {}",
-                        upd_msg, dpi, lang, uw, upd_status_box
+                        upd_msg,
+                        dpi,
+                        lang,
+                        uw,
+                        upd_status_box
                     );
                 }
 
@@ -5423,7 +5796,10 @@ mod tests {
                 assert!(
                     sh <= store_chk_h,
                     "autostart_unsupported 雙行高度超出 42px @{}dpi {:?}: {} > {}",
-                    dpi, lang, sh, store_chk_h
+                    dpi,
+                    lang,
+                    sh,
+                    store_chk_h
                 );
 
                 // 7) 新增自選股對話框：線上搜尋按鈕 (w=108)、頂部提示 (408x20, 12px)、直接加入按鈕 (w=118, 13px) 與雙行驗證狀態列 (406x34, 12px)
@@ -5432,33 +5808,50 @@ mod tests {
                 assert!(
                     sb_w <= search_btn_box,
                     "btn_search 超出 108px 按鈕 @{}dpi {:?}: {} > {}",
-                    dpi, lang, sb_w, search_btn_box
+                    dpi,
+                    lang,
+                    sb_w,
+                    search_btn_box
                 );
                 let (ap_w, ap_h) = measure(dpi, 12, sc(dpi, 408), lang.add_prompt());
                 assert!(
                     ap_w <= sc(dpi, 408) && ap_h <= sc(dpi, 20),
                     "add_prompt 超出 408x20 @{}dpi {:?}: {}x{} > {}x{}",
-                    dpi, lang, ap_w, ap_h, sc(dpi, 408), sc(dpi, 20)
+                    dpi,
+                    lang,
+                    ap_w,
+                    ap_h,
+                    sc(dpi, 408),
+                    sc(dpi, 20)
                 );
                 let add_direct_box = sc(dpi, 118 - 6);
                 let (ad_w, _) = measure(dpi, 13, add_direct_box, lang.btn_add_direct());
                 assert!(
                     ad_w <= add_direct_box,
                     "btn_add_direct 超出 118px 按鈕 @{}dpi {:?}: {} > {}",
-                    dpi, lang, ad_w, add_direct_box
+                    dpi,
+                    lang,
+                    ad_w,
+                    add_direct_box
                 );
                 let rep_box = sc(dpi, 78 - 6);
                 let (rep_w, _) = measure(dpi, 12, rep_box, lang.btn_report_issue());
                 assert!(
                     rep_w <= rep_box,
                     "ID_SET_REPORT_ISSUE 超出 78px 按鈕 @{}dpi {:?}: {} > {}",
-                    dpi, lang, rep_w, rep_box
+                    dpi,
+                    lang,
+                    rep_w,
+                    rep_box
                 );
                 let (_, dpapi_h) = measure(dpi, 12, sc(dpi, 408), lang.dpapi_encrypted_note());
                 assert!(
                     dpapi_h <= sc(dpi, 34),
                     "dpapi_encrypted_note 超出 408x34 @{}dpi {:?}: {} > {}",
-                    dpi, lang, dpapi_h, sc(dpi, 34)
+                    dpi,
+                    lang,
+                    dpapi_h,
+                    sc(dpi, 34)
                 );
                 let add_status_h = sc(dpi, 34);
                 let search_conn_err =
@@ -5474,7 +5867,11 @@ mod tests {
                     assert!(
                         mh <= add_status_h,
                         "ID_ADD_STATUS 訊息溢高 @{}dpi {:?}: {} > {} ({})",
-                        dpi, lang, mh, add_status_h, st_msg
+                        dpi,
+                        lang,
+                        mh,
+                        add_status_h,
+                        st_msg
                     );
                 }
 
@@ -5486,23 +5883,52 @@ mod tests {
                 assert!(
                     upd_phys_h <= sc(dpi, body_h_l),
                     "update_prompt_body 動態高度不足 @{}dpi {:?}: phys={} > box={}",
-                    dpi, lang, upd_phys_h, sc(dpi, body_h_l)
+                    dpi,
+                    lang,
+                    upd_phys_h,
+                    sc(dpi, body_h_l)
                 );
 
                 // 9) 新增貨幣對對話框：基準/目標標籤 (w=48) 與取消按鈕 (w=84)
                 for fx_lbl in [lang.fx_base_label(), lang.fx_quote_label()] {
                     let (lw, _) = measure(dpi, 13, sc(dpi, 48), fx_lbl);
-                    assert!(lw <= sc(dpi, 48), "FX 標籤 '{}' 超出 48px @{}dpi {:?}", fx_lbl, dpi, lang);
+                    assert!(
+                        lw <= sc(dpi, 48),
+                        "FX 標籤 '{}' 超出 48px @{}dpi {:?}",
+                        fx_lbl,
+                        dpi,
+                        lang
+                    );
                 }
                 let (cancel_w, _) = measure(dpi, 13, sc(dpi, 84 - 6), lang.btn_cancel());
-                assert!(cancel_w <= sc(dpi, 84 - 6), "FX 取消鈕超出 84px @{}dpi {:?}", dpi, lang);
+                assert!(
+                    cancel_w <= sc(dpi, 84 - 6),
+                    "FX 取消鈕超出 84px @{}dpi {:?}",
+                    dpi,
+                    lang
+                );
 
                 // 10) 個股詳情視窗：窄視窗下無持股提示折行高度 <= 90，精簡持倉金額可放入最小欄值寬
                 let (_, nph) = measure(dpi, 11, sc(dpi, 225), lang.no_position_hint());
-                assert!(nph <= sc(dpi, 90), "detail no_position_hint 折行溢高 @{}dpi {:?}", dpi, lang);
-                let compact_sample = format!("+{}", crate::win32_util::format_compact_amount(138_250_000.0, lang));
+                assert!(
+                    nph <= sc(dpi, 90),
+                    "detail no_position_hint 折行溢高 @{}dpi {:?}",
+                    dpi,
+                    lang
+                );
+                let compact_sample = format!(
+                    "+{}",
+                    crate::win32_util::format_compact_amount(138_250_000.0, lang)
+                );
                 let (cw, _) = measure_w(dpi, 10, 700, sc(dpi, 80), &compact_sample);
-                assert!(cw <= sc(dpi, 68), "detail 精簡大額損益 '{}' 過寬 @{}dpi {:?}: {}", compact_sample, dpi, lang, cw);
+                assert!(
+                    cw <= sc(dpi, 68),
+                    "detail 精簡大額損益 '{}' 過寬 @{}dpi {:?}: {}",
+                    compact_sample,
+                    dpi,
+                    lang,
+                    cw
+                );
             }
         }
 
@@ -5514,7 +5940,10 @@ mod tests {
                 assert!(
                     w <= left_avail,
                     "hint_keyboard 跑版 @{}dpi {:?}: {} > {}",
-                    dpi, lang, w, left_avail
+                    dpi,
+                    lang,
+                    w,
+                    left_avail
                 );
             }
         }
@@ -5534,9 +5963,26 @@ mod tests {
                 let (w1, _) = measure(dpi, 13, preview_w, &line1);
                 let (w2, _) = measure(dpi, 13, preview_w, &line2);
                 let (_, h) = measure(dpi, 13, preview_w, &two_line);
-                assert!(w1 <= preview_w, "edit_pos_preview line1 超寬 @{}dpi {:?}", dpi, lang);
-                assert!(w2 <= preview_w, "edit_pos_preview line2 超寬 @{}dpi {:?}", dpi, lang);
-                assert!(h <= preview_h, "edit_pos_preview 兩行高度超界 @{}dpi {:?}: {} > {}", dpi, lang, h, preview_h);
+                assert!(
+                    w1 <= preview_w,
+                    "edit_pos_preview line1 超寬 @{}dpi {:?}",
+                    dpi,
+                    lang
+                );
+                assert!(
+                    w2 <= preview_w,
+                    "edit_pos_preview line2 超寬 @{}dpi {:?}",
+                    dpi,
+                    lang
+                );
+                assert!(
+                    h <= preview_h,
+                    "edit_pos_preview 兩行高度超界 @{}dpi {:?}: {} > {}",
+                    dpi,
+                    lang,
+                    h,
+                    preview_h
+                );
             }
         }
 
@@ -5556,16 +6002,24 @@ mod tests {
                 let (win_w, win_h) = dlg_outer_size(dpi, cw_l, ch_l);
                 let cw_px = sc(dpi, cw_l);
                 let ch_px = sc(dpi, ch_l);
-                assert!(win_w > cw_px && win_h > ch_px, "{name} 外框未含非客戶區 @{}dpi", dpi);
+                assert!(
+                    win_w > cw_px && win_h > ch_px,
+                    "{name} 外框未含非客戶區 @{}dpi",
+                    dpi
+                );
                 assert!(
                     cw_px - sc(dpi, mr_l) >= sc(dpi, 12),
                     "{name} 右側安全邊距不足 @{}dpi: client_w={} ctrl_r={}",
-                    dpi, cw_px, sc(dpi, mr_l)
+                    dpi,
+                    cw_px,
+                    sc(dpi, mr_l)
                 );
                 assert!(
                     ch_px - sc(dpi, mb_l) >= sc(dpi, 12),
                     "{name} 底部安全邊距不足 @{}dpi: client_h={} ctrl_b={}",
-                    dpi, ch_px, sc(dpi, mb_l)
+                    dpi,
+                    ch_px,
+                    sc(dpi, mb_l)
                 );
             }
         }
@@ -5588,10 +6042,18 @@ mod tests {
             for body in &bodies {
                 let h = wrap_height(dpi, 13, avail, body);
                 let logical = h as f32 / scale;
-                assert!(logical >= 13.0,
-                    "msgbox body 過矮 @{}dpi: 邏輯高 {} < 13", dpi, logical);
-                assert!(logical <= 150.0,
-                    "msgbox body 過高 @{}dpi: 邏輯高 {} > 150（對話框會超出螢幕）", dpi, logical);
+                assert!(
+                    logical >= 13.0,
+                    "msgbox body 過矮 @{}dpi: 邏輯高 {} < 13",
+                    dpi,
+                    logical
+                );
+                assert!(
+                    logical <= 150.0,
+                    "msgbox body 過高 @{}dpi: 邏輯高 {} > 150（對話框會超出螢幕）",
+                    dpi,
+                    logical
+                );
             }
         }
     }
@@ -5618,7 +6080,12 @@ mod tests {
             let buttons_y_l = content_top_l + body_area_h_l + 14;
             let client_h_l = buttons_y_l + btn_h_l + 16;
 
-            let mut wr = RECT { left: 0, top: 0, right: s(client_w_l), bottom: s(client_h_l) };
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: s(client_w_l),
+                bottom: s(client_h_l),
+            };
             unsafe {
                 AdjustWindowRectExForDpi(
                     &mut wr,
@@ -5640,10 +6107,20 @@ mod tests {
             let btn_x_l = client_w_l - pad_l - btn_w_l;
             let btn_right_px = s(btn_x_l + btn_w_l);
             let btn_bottom_px = s(buttons_y_l + btn_h_l);
-            assert!(btn_x_l >= 0 && btn_right_px <= client_w_px,
-                "按鈕水平超出客戶區 @{}dpi: right={} client_w={}", dpi, btn_right_px, client_w_px);
-            assert!(buttons_y_l >= 0 && btn_bottom_px <= client_h_px,
-                "按鈕垂直超出客戶區 @{}dpi: bottom={} client_h={}", dpi, btn_bottom_px, client_h_px);
+            assert!(
+                btn_x_l >= 0 && btn_right_px <= client_w_px,
+                "按鈕水平超出客戶區 @{}dpi: right={} client_w={}",
+                dpi,
+                btn_right_px,
+                client_w_px
+            );
+            assert!(
+                buttons_y_l >= 0 && btn_bottom_px <= client_h_px,
+                "按鈕垂直超出客戶區 @{}dpi: bottom={} client_h={}",
+                dpi,
+                btn_bottom_px,
+                client_h_px
+            );
         }
     }
 }

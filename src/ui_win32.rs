@@ -24,8 +24,8 @@ use crate::updater::{
 };
 use crate::win32_util::{
     apply_dark_title_bar, draw_text_fit, font_bold, font_regular, font_semibold,
-    format_compact_amount, format_number, format_shares, measure_text_width_gdi,
-    monitor_work_area, open_url_in_browser, rgb, set_prevent_sleep, to_wide, virtual_screen_bounds,
+    format_compact_amount, format_number, format_shares, measure_text_width_gdi, monitor_work_area,
+    open_url_in_browser, rgb, set_prevent_sleep, to_wide, virtual_screen_bounds,
 };
 use crate::worker::{QuoteWorker, WM_APP_WORKER_EVENT, WorkerCommand, WorkerEvent, WorkerStatus};
 use chrono::{Local, Utc};
@@ -38,10 +38,10 @@ use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, Ellipse, EndPaint,
+    CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
     FillRect, GetStockObject, HDC, HFONT, IntersectClipRect, InvalidateRect, LineTo, MoveToEx,
-    NULL_BRUSH, PAINTSTRUCT, PS_SOLID, RoundRect, RestoreDC, SRCCOPY, SaveDC, SelectObject,
+    NULL_BRUSH, PAINTSTRUCT, PS_SOLID, RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject,
     SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -57,8 +57,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
-    HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENWSE,
-    IDC_SIZENS, IDC_SIZEWE, IMAGE_ICON, IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW, LoadImageW,
+    HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, IMAGE_ICON, IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW, LoadImageW,
     MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
@@ -155,7 +155,11 @@ fn compute_market_total_pnl(
     if !raw_profit.is_finite() || !raw_pct.is_finite() {
         return None;
     }
-    let profit = if raw_profit.abs() < 1e-9 { 0.0 } else { raw_profit };
+    let profit = if raw_profit.abs() < 1e-9 {
+        0.0
+    } else {
+        raw_profit
+    };
     let pct = if raw_pct.abs() < 1e-6 { 0.0 } else { raw_pct };
     Some((profit, pct))
 }
@@ -606,10 +610,11 @@ impl AppState {
                     let mut name_updated = false;
                     for (k, q) in map {
                         if let Some(item) = self.config.watchlist.iter_mut().find(|i| i.key() == k)
-                            && item.should_sync_quote_name(&q.display_name) {
-                                item.name = q.display_name.trim().to_string();
-                                name_updated = true;
-                            }
+                            && item.should_sync_quote_name(&q.display_name)
+                        {
+                            item.name = q.display_name.trim().to_string();
+                            name_updated = true;
+                        }
                         self.quotes.insert(k, q);
                     }
                     if name_updated {
@@ -745,20 +750,76 @@ impl AppState {
 
             // 視覺調色盤（精準對齊原 egui 深/淺色風格）
             let dark = self.config.dark_mode;
-            let bg_col = if dark { rgb(18, 22, 30) } else { rgb(246, 248, 252) };
-            let card_col = if dark { rgb(28, 33, 44) } else { rgb(255, 255, 255) };
-            let card_hover = if dark { rgb(34, 41, 55) } else { rgb(249, 251, 255) };
-            let card_border = if dark { rgb(42, 50, 66) } else { rgb(222, 228, 238) };
-            let divider_col = if dark { rgb(36, 43, 56) } else { rgb(226, 232, 240) };
-            let text_primary = if dark { rgb(236, 241, 249) } else { rgb(24, 28, 36) };
-            let text_muted = if dark { rgb(140, 150, 168) } else { rgb(105, 114, 128) };
-            let pill_active = if dark { rgb(43, 76, 126) } else { rgb(214, 232, 255) };
-            let pill_hover = if dark { rgb(42, 51, 68) } else { rgb(228, 236, 248) };
-            let pill_idle = if dark { rgb(28, 34, 46) } else { rgb(236, 240, 247) };
-            let tw_badge_bg = if dark { rgb(26, 49, 82) } else { rgb(219, 234, 254) };
-            let tw_badge_fg = if dark { rgb(96, 165, 250) } else { rgb(37, 99, 235) };
-            let us_badge_bg = if dark { rgb(49, 36, 86) } else { rgb(237, 233, 254) };
-            let us_badge_fg = if dark { rgb(192, 132, 252) } else { rgb(124, 58, 237) };
+            let bg_col = if dark {
+                rgb(18, 22, 30)
+            } else {
+                rgb(246, 248, 252)
+            };
+            let card_col = if dark {
+                rgb(28, 33, 44)
+            } else {
+                rgb(255, 255, 255)
+            };
+            let card_hover = if dark {
+                rgb(34, 41, 55)
+            } else {
+                rgb(249, 251, 255)
+            };
+            let card_border = if dark {
+                rgb(42, 50, 66)
+            } else {
+                rgb(222, 228, 238)
+            };
+            let divider_col = if dark {
+                rgb(36, 43, 56)
+            } else {
+                rgb(226, 232, 240)
+            };
+            let text_primary = if dark {
+                rgb(236, 241, 249)
+            } else {
+                rgb(24, 28, 36)
+            };
+            let text_muted = if dark {
+                rgb(140, 150, 168)
+            } else {
+                rgb(105, 114, 128)
+            };
+            let pill_active = if dark {
+                rgb(43, 76, 126)
+            } else {
+                rgb(214, 232, 255)
+            };
+            let pill_hover = if dark {
+                rgb(42, 51, 68)
+            } else {
+                rgb(228, 236, 248)
+            };
+            let pill_idle = if dark {
+                rgb(28, 34, 46)
+            } else {
+                rgb(236, 240, 247)
+            };
+            let tw_badge_bg = if dark {
+                rgb(26, 49, 82)
+            } else {
+                rgb(219, 234, 254)
+            };
+            let tw_badge_fg = if dark {
+                rgb(96, 165, 250)
+            } else {
+                rgb(37, 99, 235)
+            };
+            let us_badge_bg = if dark {
+                rgb(49, 36, 86)
+            } else {
+                rgb(237, 233, 254)
+            };
+            let us_badge_fg = if dark {
+                rgb(192, 132, 252)
+            } else {
+                rgb(124, 58, 237)
+            };
             let accent_blue = rgb(90, 160, 255);
 
             let ctx = PaintCtx {
@@ -951,7 +1012,15 @@ impl AppState {
             });
 
             if mode == ViewMode::FloatingWidget {
-                push_btn(&mut rx, "✕", w22, false, text_muted, HitTarget::CloseApp, hits);
+                push_btn(
+                    &mut rx,
+                    "✕",
+                    w22,
+                    false,
+                    text_muted,
+                    HitTarget::CloseApp,
+                    hits,
+                );
             }
             push_btn(
                 &mut rx,
@@ -962,13 +1031,31 @@ impl AppState {
                 HitTarget::Settings,
                 hits,
             );
-            push_btn(&mut rx, "＋", w22, false, text_primary, HitTarget::AddStock, hits);
+            push_btn(
+                &mut rx,
+                "＋",
+                w22,
+                false,
+                text_primary,
+                HitTarget::AddStock,
+                hits,
+            );
             if !is_compact {
                 // 「刷」按鈕：獨立青藍色系（Teal/Cyan）方便辨識
                 let (ref_bg, ref_hov, ref_bd, ref_fg) = if dark {
-                    (rgb(20, 62, 74), rgb(28, 84, 98), rgb(44, 124, 144), rgb(104, 226, 242))
+                    (
+                        rgb(20, 62, 74),
+                        rgb(28, 84, 98),
+                        rgb(44, 124, 144),
+                        rgb(104, 226, 242),
+                    )
                 } else {
-                    (rgb(212, 244, 248), rgb(186, 236, 244), rgb(110, 198, 212), rgb(12, 112, 138))
+                    (
+                        rgb(212, 244, 248),
+                        rgb(186, 236, 244),
+                        rgb(110, 198, 212),
+                        rgb(12, 112, 138),
+                    )
                 };
                 push_btn_styled(
                     &mut rx,
@@ -984,10 +1071,30 @@ impl AppState {
 
                 // 「頂」按鈕：獨立琥珀金黃色系（Amber/Gold），開啟置頂時更加醒目
                 let (pin_bg, pin_hov, pin_bd, pin_fg) = match (dark, self.config.always_on_top) {
-                    (true, true) => (rgb(132, 88, 18), rgb(156, 106, 24), rgb(235, 178, 52), rgb(255, 240, 180)),
-                    (true, false) => (rgb(58, 44, 22), rgb(78, 58, 26), rgb(122, 92, 38), rgb(235, 188, 88)),
-                    (false, true) => (rgb(254, 226, 146), rgb(252, 214, 118), rgb(217, 152, 24), rgb(138, 78, 8)),
-                    (false, false) => (rgb(254, 245, 220), rgb(252, 236, 194), rgb(224, 190, 110), rgb(162, 104, 18)),
+                    (true, true) => (
+                        rgb(132, 88, 18),
+                        rgb(156, 106, 24),
+                        rgb(235, 178, 52),
+                        rgb(255, 240, 180),
+                    ),
+                    (true, false) => (
+                        rgb(58, 44, 22),
+                        rgb(78, 58, 26),
+                        rgb(122, 92, 38),
+                        rgb(235, 188, 88),
+                    ),
+                    (false, true) => (
+                        rgb(254, 226, 146),
+                        rgb(252, 214, 118),
+                        rgb(217, 152, 24),
+                        rgb(138, 78, 8),
+                    ),
+                    (false, false) => (
+                        rgb(254, 245, 220),
+                        rgb(252, 236, 194),
+                        rgb(224, 190, 110),
+                        rgb(162, 104, 18),
+                    ),
                 };
                 push_btn_styled(
                     &mut rx,
@@ -1036,14 +1143,22 @@ impl AppState {
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
             );
 
-            let ext_dot_col = if dark { rgb(250, 204, 21) } else { rgb(202, 138, 4) };
+            let ext_dot_col = if dark {
+                rgb(250, 204, 21)
+            } else {
+                rgb(202, 138, 4)
+            };
 
             // 空間足夠時顯示 TW / US 盤中指示燈
             if mode == ViewMode::Standard && title_right > pad + self.sc(142) {
                 let dot_y = y + top_h / 2;
                 let mut dx = pad + self.sc(78);
                 let dot_r = self.sc(3).max(3);
-                let tw_c = if tw_is_open { rgb(52, 211, 130) } else { rgb(115, 122, 135) };
+                let tw_c = if tw_is_open {
+                    rgb(52, 211, 130)
+                } else {
+                    rgb(115, 122, 135)
+                };
                 draw_dot(mem_dc, dx, dot_y, dot_r, tw_c);
                 let tr = RECT {
                     left: dx + self.sc(6),
@@ -1051,7 +1166,14 @@ impl AppState {
                     right: dx + self.sc(30),
                     bottom: y + top_h,
                 };
-                draw_text(mem_dc, "TW", &tr, self.fonts.small, text_muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                draw_text(
+                    mem_dc,
+                    "TW",
+                    &tr,
+                    self.fonts.small,
+                    text_muted,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+                );
 
                 dx += self.sc(32);
                 let us_c = match us_phase {
@@ -1066,7 +1188,14 @@ impl AppState {
                     right: dx + self.sc(30),
                     bottom: y + top_h,
                 };
-                draw_text(mem_dc, "US", &ur, self.fonts.small, text_muted, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                draw_text(
+                    mem_dc,
+                    "US",
+                    &ur,
+                    self.fonts.small,
+                    text_muted,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+                );
             }
 
             let mut y = y;
@@ -1102,8 +1231,16 @@ impl AppState {
             let text_muted = ctx.text_muted;
             let pill_active = ctx.pill_active;
             let pill_hover = ctx.pill_hover;
-            let open_dot_col = if dark { rgb(52, 211, 130) } else { rgb(22, 163, 74) };
-            let ext_dot_col = if dark { rgb(250, 204, 21) } else { rgb(202, 138, 4) };
+            let open_dot_col = if dark {
+                rgb(52, 211, 130)
+            } else {
+                rgb(22, 163, 74)
+            };
+            let ext_dot_col = if dark {
+                rgb(250, 204, 21)
+            } else {
+                rgb(202, 138, 4)
+            };
 
             let bar_h = self.sc(22);
             let mut fx = pad;
@@ -1140,7 +1277,13 @@ impl AppState {
                 } else {
                     bg_col
                 };
-                draw_round_box(mem_dc, &fr, fill, if active { card_border } else { fill }, self.sc(5));
+                draw_round_box(
+                    mem_dc,
+                    &fr,
+                    fill,
+                    if active { card_border } else { fill },
+                    self.sc(5),
+                );
                 let txt_r = if let Some(c) = dot_col {
                     let dot_r = self.sc(3).max(2);
                     draw_dot(mem_dc, fr.left + self.sc(9), fr.top + bar_h / 2, dot_r, c);
@@ -1158,7 +1301,11 @@ impl AppState {
                     lbl,
                     &txt_r,
                     self.fonts.small,
-                    if active || hov { text_primary } else { text_muted },
+                    if active || hov {
+                        text_primary
+                    } else {
+                        text_muted
+                    },
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                 );
                 hits.push(HitRect {
@@ -1316,10 +1463,9 @@ impl AppState {
                     bottom: sum_r.bottom,
                 };
                 let avail_w = (txt_r.right - txt_r.left).max(0);
-                let fits_normal =
-                    measure_text_width_gdi(mem_dc, &summary_txt, self.fonts.small) <= avail_w
-                        || measure_text_width_gdi(mem_dc, &summary_txt, self.fonts.xs)
-                            <= avail_w;
+                let fits_normal = measure_text_width_gdi(mem_dc, &summary_txt, self.fonts.small)
+                    <= avail_w
+                    || measure_text_width_gdi(mem_dc, &summary_txt, self.fonts.xs) <= avail_w;
                 let draw_txt = if fits_normal {
                     summary_txt
                 } else {
@@ -1501,8 +1647,16 @@ impl AppState {
             let text_muted = ctx.text_muted;
             let accent_blue = ctx.accent_blue;
 
-            let fx_badge_bg = if dark { rgb(18, 72, 64) } else { rgb(209, 250, 229) };
-            let fx_badge_fg = if dark { rgb(52, 211, 153) } else { rgb(6, 110, 78) };
+            let fx_badge_bg = if dark {
+                rgb(18, 72, 64)
+            } else {
+                rgb(209, 250, 229)
+            };
+            let fx_badge_fg = if dark {
+                rgb(52, 211, 153)
+            } else {
+                rgb(6, 110, 78)
+            };
             let key = pair.key();
             let quote = self.fx_quotes.get(&key);
 
@@ -1511,7 +1665,11 @@ impl AppState {
             let border_c = if self.dragging_fx_idx == Some(idx) {
                 accent_blue
             } else if is_hovered {
-                if dark { rgb(66, 80, 108) } else { rgb(180, 198, 224) }
+                if dark {
+                    rgb(66, 80, 108)
+                } else {
+                    rgb(180, 198, 224)
+                }
             } else {
                 card_border
             };
@@ -1534,7 +1692,13 @@ impl AppState {
                     text_muted,
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                 );
-                push_clipped_hit(hits, drag_r, list_top, list_bottom, HitTarget::FxDragHandle(idx));
+                push_clipped_hit(
+                    hits,
+                    drag_r,
+                    list_top,
+                    list_bottom,
+                    HitTarget::FxDragHandle(idx),
+                );
                 lx += self.sc(22);
             }
 
@@ -1565,7 +1729,10 @@ impl AppState {
             let max_rate_w = (right_pad - rate_min_left).max(0);
             let rate_fonts = [self.fonts.price, self.fonts.name, self.fonts.small_bold];
             let (rate_str, rate_col) = if let Some(q) = quote {
-                (format_fx_rate(q.rate), self.price_color(Market::Tw, q.change))
+                (
+                    format_fx_rate(q.rate),
+                    self.price_color(Market::Tw, q.change),
+                )
             } else {
                 ("--".to_string(), text_muted)
             };
@@ -1614,8 +1781,7 @@ impl AppState {
                         format_fx_change(q.change, q.rate),
                     )
                 };
-                let max_chg_w =
-                    ((card_r.right - card_r.left) * 55 / 100).max(self.sc(48));
+                let max_chg_w = ((card_r.right - card_r.left) * 55 / 100).max(self.sc(48));
                 let chg_fonts = [self.fonts.small, self.fonts.xs];
                 let chg_w = fit_text_width(mem_dc, &chg_str, &chg_fonts, max_chg_w);
                 let chg_r = RECT {
@@ -1814,7 +1980,11 @@ impl AppState {
             let border_c = if self.dragging_idx == Some(idx) {
                 accent_blue
             } else if is_hovered {
-                if dark { rgb(66, 80, 108) } else { rgb(180, 198, 224) }
+                if dark {
+                    rgb(66, 80, 108)
+                } else {
+                    rgb(180, 198, 224)
+                }
             } else {
                 card_border
             };
@@ -1825,7 +1995,13 @@ impl AppState {
                 draw_focus_ring(mem_dc, &card_r, accent_blue, self.sc(8), self.sc(2));
             }
 
-            push_clipped_hit(hits, card_r, list_top, list_bottom, HitTarget::StockCard(idx));
+            push_clipped_hit(
+                hits,
+                card_r,
+                list_top,
+                list_bottom,
+                HitTarget::StockCard(idx),
+            );
 
             let mut lx = card_r.left + self.sc(10);
             if allow_drag {
@@ -1843,7 +2019,13 @@ impl AppState {
                     text_muted,
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                 );
-                push_clipped_hit(hits, drag_r, list_top, list_bottom, HitTarget::DragHandle(idx));
+                push_clipped_hit(
+                    hits,
+                    drag_r,
+                    list_top,
+                    list_bottom,
+                    HitTarget::DragHandle(idx),
+                );
                 lx += self.sc(22);
             }
 
@@ -1892,7 +2074,13 @@ impl AppState {
                 sym_col,
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
             );
-            push_clipped_hit(hits, sym_r, list_top, list_bottom, HitTarget::OpenQuote(idx));
+            push_clipped_hit(
+                hits,
+                sym_r,
+                list_top,
+                list_bottom,
+                HitTarget::OpenQuote(idx),
+            );
 
             let row1_left_end = if !is_compact {
                 let pos_btn_r = RECT {
@@ -1922,7 +2110,13 @@ impl AppState {
                     },
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                 );
-                push_clipped_hit(hits, pos_btn_r, list_top, list_bottom, HitTarget::EditPos(idx));
+                push_clipped_hit(
+                    hits,
+                    pos_btn_r,
+                    list_top,
+                    list_bottom,
+                    HitTarget::EditPos(idx),
+                );
                 pos_btn_r.right
             } else {
                 sym_r.right
@@ -1958,8 +2152,7 @@ impl AppState {
                     "{c_sign}{} ({pct_sign}{chg_pct:.2}%)",
                     format_number(q.change, 2),
                 );
-                let max_chg_w =
-                    ((card_r.right - card_r.left) * 58 / 100).max(self.sc(72));
+                let max_chg_w = ((card_r.right - card_r.left) * 58 / 100).max(self.sc(72));
                 let chg_fonts = [self.fonts.small, self.fonts.xs];
                 let chg_w = fit_text_width(mem_dc, &chg_str, &chg_fonts, max_chg_w);
                 let chg_r = RECT {
@@ -1979,8 +2172,7 @@ impl AppState {
 
                 // 第三列：持股與即時收益（嚴格位於第二列下方，絕不重疊）
                 if let Some((profit, pct)) = item.pnl(q.price) {
-                    let mid_x =
-                        card_r.left + (card_r.right - card_r.left) / 2 + self.sc(8);
+                    let mid_x = card_r.left + (card_r.right - card_r.left) / 2 + self.sc(8);
                     let right_left = mid_x - self.sc(18);
                     let dec = if item.market == Market::Tw { 0 } else { 2 };
                     let p_sign = if profit > 0.0 { "+" } else { "" };
@@ -2024,35 +2216,27 @@ impl AppState {
                     let pnl_avail_w = (right_pad - pnl_max_left).max(0);
                     let pill_pad = if is_loss_alert { self.sc(12) } else { 0 };
                     let pnl_text_avail = (pnl_avail_w - pill_pad).max(0);
-                    let fits_full = measure_text_width_gdi(
-                        mem_dc,
-                        &full_pnl_txt,
-                        self.fonts.small_bold,
-                    ) <= pnl_text_avail
-                        || measure_text_width_gdi(
-                            mem_dc,
-                            &full_pnl_txt,
-                            self.fonts.xs_bold,
-                        ) <= pnl_text_avail;
+                    let fits_full =
+                        measure_text_width_gdi(mem_dc, &full_pnl_txt, self.fonts.small_bold)
+                            <= pnl_text_avail
+                            || measure_text_width_gdi(mem_dc, &full_pnl_txt, self.fonts.xs_bold)
+                                <= pnl_text_avail;
                     let pnl_txt = if fits_full {
                         full_pnl_txt
                     } else {
                         format_pnl(format_compact_amount(profit, lang))
                     };
-                    let pnl_font = if measure_text_width_gdi(
-                        mem_dc,
-                        &pnl_txt,
-                        self.fonts.small_bold,
-                    ) <= pnl_text_avail
-                    {
-                        self.fonts.small_bold
-                    } else {
-                        self.fonts.xs_bold
-                    };
+                    let pnl_font =
+                        if measure_text_width_gdi(mem_dc, &pnl_txt, self.fonts.small_bold)
+                            <= pnl_text_avail
+                        {
+                            self.fonts.small_bold
+                        } else {
+                            self.fonts.xs_bold
+                        };
                     let pnl_tw = measure_text_width_gdi(mem_dc, &pnl_txt, pnl_font);
                     let alert_pill_r = if is_loss_alert {
-                        let pill_left =
-                            (right_pad - pnl_tw - self.sc(12)).max(pnl_max_left);
+                        let pill_left = (right_pad - pnl_tw - self.sc(12)).max(pnl_max_left);
                         Some(RECT {
                             left: pill_left,
                             top: row3_top + self.sc(1),
@@ -2094,26 +2278,18 @@ impl AppState {
                     if let Some(pill_r) = alert_pill_r {
                         let loss_is_green = self.config.color_scheme.is_red_up(item.market);
                         let (alert_bg, alert_bd, alert_fg) = match (dark, loss_is_green) {
-                            (true, true) => (
-                                rgb(18, 86, 54),
-                                rgb(52, 211, 130),
-                                rgb(220, 255, 236),
-                            ),
-                            (true, false) => (
-                                rgb(132, 34, 34),
-                                rgb(240, 82, 82),
-                                rgb(255, 234, 226),
-                            ),
-                            (false, true) => (
-                                rgb(220, 252, 231),
-                                rgb(22, 163, 74),
-                                rgb(15, 110, 50),
-                            ),
-                            (false, false) => (
-                                rgb(254, 226, 222),
-                                rgb(220, 68, 55),
-                                rgb(185, 28, 28),
-                            ),
+                            (true, true) => {
+                                (rgb(18, 86, 54), rgb(52, 211, 130), rgb(220, 255, 236))
+                            }
+                            (true, false) => {
+                                (rgb(132, 34, 34), rgb(240, 82, 82), rgb(255, 234, 226))
+                            }
+                            (false, true) => {
+                                (rgb(220, 252, 231), rgb(22, 163, 74), rgb(15, 110, 50))
+                            }
+                            (false, false) => {
+                                (rgb(254, 226, 222), rgb(220, 68, 55), rgb(185, 28, 28))
+                            }
                         };
                         draw_round_box(mem_dc, &pill_r, alert_bg, alert_bd, self.sc(4));
                         draw_text_fit(
@@ -2179,7 +2355,13 @@ impl AppState {
                 text_primary,
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
             );
-            push_clipped_hit(hits, name_r, list_top, list_bottom, HitTarget::OpenQuote(idx));
+            push_clipped_hit(
+                hits,
+                name_r,
+                list_top,
+                list_bottom,
+                HitTarget::OpenQuote(idx),
+            );
         }
     }
 
@@ -2206,19 +2388,22 @@ impl AppState {
                 let sb_x = width - pad - sb_w;
                 let thumb_h = ((view_h as f32 * view_h as f32) / total_h.max(1) as f32)
                     .round()
-                    .clamp(self.sc(24) as f32, view_h as f32)
-                    as i32;
+                    .clamp(self.sc(24) as f32, view_h as f32) as i32;
                 let track_span = (view_h - thumb_h).max(1);
                 let thumb_y = list_top
-                    + ((self.scroll_y as f32 / self.max_scroll as f32) * track_span as f32)
-                        .round() as i32;
+                    + ((self.scroll_y as f32 / self.max_scroll as f32) * track_span as f32).round()
+                        as i32;
                 let thumb_r = RECT {
                     left: sb_x,
                     top: thumb_y,
                     right: sb_x + sb_w,
                     bottom: thumb_y + thumb_h,
                 };
-                let sb_col = if dark { rgb(66, 78, 100) } else { rgb(184, 194, 210) };
+                let sb_col = if dark {
+                    rgb(66, 78, 100)
+                } else {
+                    rgb(184, 194, 210)
+                };
                 draw_round_box(mem_dc, &thumb_r, sb_col, sb_col, sb_w);
             } else {
                 // 細緻現代捲軸（僅在內容超出時顯示）
@@ -2232,7 +2417,11 @@ impl AppState {
                     right: width - pad,
                     bottom: thumb_y + thumb_h,
                 };
-                let sb_col = if dark { rgb(68, 78, 98) } else { rgb(185, 195, 210) };
+                let sb_col = if dark {
+                    rgb(68, 78, 98)
+                } else {
+                    rgb(185, 195, 210)
+                };
                 draw_round_box(mem_dc, &sb_r, sb_col, sb_col, self.sc(3));
             }
         }
@@ -2261,91 +2450,96 @@ impl AppState {
 
             if let (Some(hidx), Some(card_r)) = (self.hover_card, hovered_card_rect)
                 && self.dragging_idx.is_none()
-                    && let Some(item) = self.config.watchlist.get(hidx)
-                        && let Some(q) = self.quotes.get(&item.key()) {
-                            let mut lines = vec![format!(
-                                "{} ({})  {}{:.2}",
-                                q.display_name,
-                                q.symbol,
-                                lang.prev_close(),
-                                q.prev_close
-                            )];
-                            let mut ohl = Vec::new();
-                            if let Some(o) = q.open {
-                                ohl.push(format!("{}{o:.2}", lang.open_price()));
-                            }
-                            if let (Some(h), Some(l)) = (q.high, q.low) {
-                                ohl.push(format!("{}{h:.2}/{l:.2}", lang.high_low()));
-                            }
-                            if !ohl.is_empty() {
-                                lines.push(ohl.join("  "));
-                            }
-                            if item.pnl(q.price).is_some() {
-                                let cost_basis = item.shares * item.avg_cost;
-                                let market_val = item.shares * q.price;
-                                if cost_basis.is_finite() && market_val.is_finite() {
-                                    let dec = if item.market == Market::Tw { 0 } else { 2 };
-                                    let combined = format!(
-                                        "{}{}  {}{}",
-                                        lang.label_cost_basis(),
-                                        format_number(cost_basis, dec),
-                                        lang.label_market_value(),
-                                        format_number(market_val, dec)
-                                    );
-                                    let tip_inner_w = (width - pad * 2 - self.sc(28)).max(0);
-                                    if measure_text_width_gdi(mem_dc, &combined, self.fonts.small)
-                                        <= tip_inner_w
-                                    {
-                                        lines.push(combined);
-                                    } else {
-                                        lines.push(format!(
-                                            "{}{}",
-                                            lang.label_cost_basis(),
-                                            format_number(cost_basis, dec)
-                                        ));
-                                        lines.push(format!(
-                                            "{}{}",
-                                            lang.label_market_value(),
-                                            format_number(market_val, dec)
-                                        ));
-                                    }
-                                }
-                            }
-                            lines.push(lang.source_updated(q.source, &q.updated_at));
-
-                            let line_h = self.sc(17);
-                            let tip_h = lines.len() as i32 * line_h + self.sc(12);
-                            // 若下方有空間則顯示在卡片下方，否則顯示在卡片上方
-                            let tip_top = if card_r.bottom + self.sc(4) + tip_h <= list_bottom {
-                                card_r.bottom + self.sc(4)
-                            } else {
-                                (card_r.top - tip_h - self.sc(4)).max(list_top)
-                            };
-                            let tip_r = RECT {
-                                left: pad + self.sc(4),
-                                top: tip_top,
-                                right: width - pad - self.sc(4),
-                                bottom: (tip_top + tip_h).min(list_bottom),
-                            };
-                            let tip_bg = if dark { rgb(20, 26, 38) } else { rgb(252, 253, 255) };
-                            draw_round_box(mem_dc, &tip_r, tip_bg, accent_blue, self.sc(7));
-                            for (i, ln) in lines.iter().enumerate() {
-                                let lr = RECT {
-                                    left: tip_r.left + self.sc(10),
-                                    top: tip_r.top + self.sc(6) + (i as i32) * line_h,
-                                    right: tip_r.right - self.sc(10),
-                                    bottom: tip_r.top + self.sc(6) + ((i as i32) + 1) * line_h,
-                                };
-                                draw_text(
-                                    mem_dc,
-                                    ln,
-                                    &lr,
-                                    self.fonts.small,
-                                    if i == 0 { text_primary } else { text_muted },
-                                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
-                                );
-                            }
+                && let Some(item) = self.config.watchlist.get(hidx)
+                && let Some(q) = self.quotes.get(&item.key())
+            {
+                let mut lines = vec![format!(
+                    "{} ({})  {}{:.2}",
+                    q.display_name,
+                    q.symbol,
+                    lang.prev_close(),
+                    q.prev_close
+                )];
+                let mut ohl = Vec::new();
+                if let Some(o) = q.open {
+                    ohl.push(format!("{}{o:.2}", lang.open_price()));
+                }
+                if let (Some(h), Some(l)) = (q.high, q.low) {
+                    ohl.push(format!("{}{h:.2}/{l:.2}", lang.high_low()));
+                }
+                if !ohl.is_empty() {
+                    lines.push(ohl.join("  "));
+                }
+                if item.pnl(q.price).is_some() {
+                    let cost_basis = item.shares * item.avg_cost;
+                    let market_val = item.shares * q.price;
+                    if cost_basis.is_finite() && market_val.is_finite() {
+                        let dec = if item.market == Market::Tw { 0 } else { 2 };
+                        let combined = format!(
+                            "{}{}  {}{}",
+                            lang.label_cost_basis(),
+                            format_number(cost_basis, dec),
+                            lang.label_market_value(),
+                            format_number(market_val, dec)
+                        );
+                        let tip_inner_w = (width - pad * 2 - self.sc(28)).max(0);
+                        if measure_text_width_gdi(mem_dc, &combined, self.fonts.small)
+                            <= tip_inner_w
+                        {
+                            lines.push(combined);
+                        } else {
+                            lines.push(format!(
+                                "{}{}",
+                                lang.label_cost_basis(),
+                                format_number(cost_basis, dec)
+                            ));
+                            lines.push(format!(
+                                "{}{}",
+                                lang.label_market_value(),
+                                format_number(market_val, dec)
+                            ));
                         }
+                    }
+                }
+                lines.push(lang.source_updated(q.source, &q.updated_at));
+
+                let line_h = self.sc(17);
+                let tip_h = lines.len() as i32 * line_h + self.sc(12);
+                // 若下方有空間則顯示在卡片下方，否則顯示在卡片上方
+                let tip_top = if card_r.bottom + self.sc(4) + tip_h <= list_bottom {
+                    card_r.bottom + self.sc(4)
+                } else {
+                    (card_r.top - tip_h - self.sc(4)).max(list_top)
+                };
+                let tip_r = RECT {
+                    left: pad + self.sc(4),
+                    top: tip_top,
+                    right: width - pad - self.sc(4),
+                    bottom: (tip_top + tip_h).min(list_bottom),
+                };
+                let tip_bg = if dark {
+                    rgb(20, 26, 38)
+                } else {
+                    rgb(252, 253, 255)
+                };
+                draw_round_box(mem_dc, &tip_r, tip_bg, accent_blue, self.sc(7));
+                for (i, ln) in lines.iter().enumerate() {
+                    let lr = RECT {
+                        left: tip_r.left + self.sc(10),
+                        top: tip_r.top + self.sc(6) + (i as i32) * line_h,
+                        right: tip_r.right - self.sc(10),
+                        bottom: tip_r.top + self.sc(6) + ((i as i32) + 1) * line_h,
+                    };
+                    draw_text(
+                        mem_dc,
+                        ln,
+                        &lr,
+                        self.fonts.small,
+                        if i == 0 { text_primary } else { text_muted },
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                    );
+                }
+            }
         }
     }
 
@@ -2399,15 +2593,23 @@ impl AppState {
                 }
             };
             let status_col = if config_readonly {
-                if dark { rgb(245, 158, 11) } else { rgb(180, 83, 9) }
+                if dark {
+                    rgb(245, 158, 11)
+                } else {
+                    rgb(180, 83, 9)
+                }
             } else if self.last_error.is_some() {
-                if dark { rgb(245, 130, 100) } else { rgb(185, 45, 20) }
+                if dark {
+                    rgb(245, 130, 100)
+                } else {
+                    rgb(185, 45, 20)
+                }
             } else {
                 text_muted
             };
             let refresh_txt = lang.refresh_label(self.config.refresh_mode);
-            let rw = measure_text_width_gdi(mem_dc, refresh_txt, self.fonts.small)
-                .min(self.sc(120));
+            let rw =
+                measure_text_width_gdi(mem_dc, refresh_txt, self.fonts.small).min(self.sc(120));
             let right_r = RECT {
                 left: (width - pad - rw - self.sc(2)).max(pad),
                 top: bar_r.top,
@@ -2458,7 +2660,6 @@ impl AppState {
             );
         }
     }
-
 }
 
 unsafe fn draw_hline(hdc: HDC, x1: i32, x2: i32, y: i32, color: u32) {
@@ -2519,7 +2720,13 @@ unsafe fn draw_text(hdc: HDC, text: &str, rect: &RECT, font: HFONT, color: u32, 
         SetTextColor(hdc, color);
         let mut r = *rect;
         let w = to_wide(text);
-        DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut r, flags | DT_NOPREFIX);
+        DrawTextW(
+            hdc,
+            w.as_ptr(),
+            (w.len() - 1) as i32,
+            &mut r,
+            flags | DT_NOPREFIX,
+        );
         SelectObject(hdc, old_f);
     }
 }
@@ -2733,7 +2940,12 @@ fn open_edit_position(cell: &RefCell<AppState>, idx: usize) {
     open_edit_position_dialog_with_save(hwnd, &item, cur_price, &cfg, |shares, cost| {
         let mut st = cell.borrow_mut();
         let prev_cfg = st.config.clone();
-        if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == target_key) {
+        if let Some(target) = st
+            .config
+            .watchlist
+            .iter_mut()
+            .find(|i| i.key() == target_key)
+        {
             target.shares = shares;
             target.avg_cost = cost;
             let res = st.try_save_and_sync_or_rollback(prev_cfg);
@@ -2791,7 +3003,10 @@ fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
     if cmd == CMD_CTX_EDIT {
         let cur_idx = {
             let st = cell.borrow();
-            st.config.watchlist.iter().position(|i| i.key() == target_key)
+            st.config
+                .watchlist
+                .iter()
+                .position(|i| i.key() == target_key)
         };
         if let Some(i) = cur_idx {
             open_edit_position(cell, i);
@@ -3092,7 +3307,11 @@ unsafe extern "system" fn main_wndproc(
             0
         }
         WM_ENABLE => {
-            if wparam != 0 && cell.try_borrow().is_ok_and(|st| st.pending_auto_update.is_some()) {
+            if wparam != 0
+                && cell
+                    .try_borrow()
+                    .is_ok_and(|st| st.pending_auto_update.is_some())
+            {
                 unsafe {
                     PostMessageW(hwnd, WM_APP_AUTO_UPDATE, 0, 0);
                 }
@@ -3108,7 +3327,9 @@ unsafe extern "system" fn main_wndproc(
                     let prev_cfg = st.config.clone();
                     let mut changed = false;
                     for (key, shares, avg_cost) in saves {
-                        if let Some(target) = st.config.watchlist.iter_mut().find(|i| i.key() == key) {
+                        if let Some(target) =
+                            st.config.watchlist.iter_mut().find(|i| i.key() == key)
+                        {
                             target.shares = shares;
                             target.avg_cost = avg_cost;
                             changed = true;
@@ -3191,14 +3412,19 @@ unsafe extern "system" fn main_wndproc(
                         // 先取股票資訊（單次借用），離開借用後才彈確認框（避免跨 RefCell 借用重入）
                         let info_opt = {
                             let st = cell.borrow();
-                            st.visible_indices()
-                                .get(nth)
-                                .copied()
-                                .and_then(|idx| {
-                                    st.stock_delete_info(idx).map(|(key, sym, name, has_pos)| {
-                                        (st.hwnd, st.config.dark_mode, st.lang(), key, sym, name, has_pos)
-                                    })
+                            st.visible_indices().get(nth).copied().and_then(|idx| {
+                                st.stock_delete_info(idx).map(|(key, sym, name, has_pos)| {
+                                    (
+                                        st.hwnd,
+                                        st.config.dark_mode,
+                                        st.lang(),
+                                        key,
+                                        sym,
+                                        name,
+                                        has_pos,
+                                    )
                                 })
+                            })
                         };
                         if let Some((hwnd2, dark, lang, key, sym, name, has_pos)) = info_opt
                             && confirm_delete_stock(hwnd2, dark, lang, &sym, &name, has_pos)
@@ -3251,10 +3477,7 @@ unsafe extern "system" fn main_wndproc(
                 return 1;
             }
             if hit == HTCLIENT {
-                let is_btn = cell
-                    .borrow()
-                    .hover_target
-                    .is_some_and(|t| t.is_button());
+                let is_btn = cell.borrow().hover_target.is_some_and(|t| t.is_button());
                 if is_btn {
                     unsafe {
                         SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
@@ -3271,7 +3494,9 @@ unsafe extern "system" fn main_wndproc(
             let (min_x, min_y) = {
                 let st = cell.borrow();
                 match st.config.view_mode {
-                    ViewMode::Standard => st.outer_size_for_client(300.0, 220.0, WS_OVERLAPPEDWINDOW),
+                    ViewMode::Standard => {
+                        st.outer_size_for_client(300.0, 220.0, WS_OVERLAPPEDWINDOW)
+                    }
                     ViewMode::FloatingWidget => (st.sc(260), st.sc(200)),
                 }
             };
@@ -3410,15 +3635,15 @@ unsafe extern "system" fn main_wndproc(
                 if let Some(HitTarget::FxCard(to_idx) | HitTarget::FxDragHandle(to_idx)) =
                     st.hit_test(x, y)
                     && from_idx != to_idx
-                        && from_idx < st.config.fx_watchlist.len()
-                        && to_idx < st.config.fx_watchlist.len()
-                    {
-                        let item = st.config.fx_watchlist.remove(from_idx);
-                        st.config.fx_watchlist.insert(to_idx, item);
-                        st.dragging_fx_idx = Some(to_idx);
-                        st.drag_dirty = true;
-                        st.repaint();
-                    }
+                    && from_idx < st.config.fx_watchlist.len()
+                    && to_idx < st.config.fx_watchlist.len()
+                {
+                    let item = st.config.fx_watchlist.remove(from_idx);
+                    st.config.fx_watchlist.insert(to_idx, item);
+                    st.dragging_fx_idx = Some(to_idx);
+                    st.drag_dirty = true;
+                    st.repaint();
+                }
             } else if let Some(from_idx) = st.dragging_idx {
                 if let Some(
                     HitTarget::StockCard(to_idx)
@@ -3427,15 +3652,15 @@ unsafe extern "system" fn main_wndproc(
                     | HitTarget::EditPos(to_idx),
                 ) = st.hit_test(x, y)
                     && from_idx != to_idx
-                        && from_idx < st.config.watchlist.len()
-                        && to_idx < st.config.watchlist.len()
-                    {
-                        let item = st.config.watchlist.remove(from_idx);
-                        st.config.watchlist.insert(to_idx, item);
-                        st.dragging_idx = Some(to_idx);
-                        st.drag_dirty = true;
-                        st.repaint();
-                    }
+                    && from_idx < st.config.watchlist.len()
+                    && to_idx < st.config.watchlist.len()
+                {
+                    let item = st.config.watchlist.remove(from_idx);
+                    st.config.watchlist.insert(to_idx, item);
+                    st.dragging_idx = Some(to_idx);
+                    st.drag_dirty = true;
+                    st.repaint();
+                }
             } else {
                 let hit = st.hit_test(x, y);
                 let new_hover_card = match hit {
@@ -3478,7 +3703,10 @@ unsafe extern "system" fn main_wndproc(
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let (hit, is_floating) = {
                 let st = cell.borrow();
-                (st.hit_test(x, y), st.config.view_mode == ViewMode::FloatingWidget)
+                (
+                    st.hit_test(x, y),
+                    st.config.view_mode == ViewMode::FloatingWidget,
+                )
             };
             match hit {
                 Some(HitTarget::DragTitle) if is_floating => unsafe {
@@ -3541,7 +3769,10 @@ unsafe extern "system" fn main_wndproc(
                 Some(HitTarget::AddStock) => {
                     let (is_fx, cfg_copy) = {
                         let st = cell.borrow();
-                        (st.config.market_filter == MarketFilter::FxOnly, st.config.clone())
+                        (
+                            st.config.market_filter == MarketFilter::FxOnly,
+                            st.config.clone(),
+                        )
                     };
                     if is_fx {
                         open_add_fx_dialog(hwnd, &cfg_copy, |pair| {
@@ -3949,15 +4180,51 @@ mod tests {
     #[test]
     fn test_market_total_pnl_separation_and_edge_cases() {
         let watchlist = vec![
-            StockItem { symbol: "2330".into(), name: "TSMC".into(), market: Market::Tw, shares: 1000.0, avg_cost: 900.0 },
+            StockItem {
+                symbol: "2330".into(),
+                name: "TSMC".into(),
+                market: Market::Tw,
+                shares: 1000.0,
+                avg_cost: 900.0,
+            },
             // 零價與 NaN 報價應被安全忽略，不造成 -100% 或 NaN
-            StockItem { symbol: "2317".into(), name: "HH".into(), market: Market::Tw, shares: 1000.0, avg_cost: 150.0 },
-            StockItem { symbol: "0050".into(), name: "0050".into(), market: Market::Tw, shares: f64::NAN, avg_cost: 100.0 },
-            StockItem { symbol: "NVDA".into(), name: "NVDA".into(), market: Market::Us, shares: 10.0, avg_cost: 100.0 },
+            StockItem {
+                symbol: "2317".into(),
+                name: "HH".into(),
+                market: Market::Tw,
+                shares: 1000.0,
+                avg_cost: 150.0,
+            },
+            StockItem {
+                symbol: "0050".into(),
+                name: "0050".into(),
+                market: Market::Tw,
+                shares: f64::NAN,
+                avg_cost: 100.0,
+            },
+            StockItem {
+                symbol: "NVDA".into(),
+                name: "NVDA".into(),
+                market: Market::Us,
+                shares: 10.0,
+                avg_cost: 100.0,
+            },
             // 尚無報價之持股應被忽略
-            StockItem { symbol: "AAPL".into(), name: "AAPL".into(), market: Market::Us, shares: 5.0, avg_cost: 200.0 },
+            StockItem {
+                symbol: "AAPL".into(),
+                name: "AAPL".into(),
+                market: Market::Us,
+                shares: 5.0,
+                avg_cost: 200.0,
+            },
             // 無限大溢位應被忽略
-            StockItem { symbol: "OVF".into(), name: "OVF".into(), market: Market::Us, shares: 1e308, avg_cost: 1e10 },
+            StockItem {
+                symbol: "OVF".into(),
+                name: "OVF".into(),
+                market: Market::Us,
+                shares: 1e308,
+                avg_cost: 1e10,
+            },
         ];
         let mut quotes = HashMap::new();
         quotes.insert("Tw:2330".into(), mk_quote("2330", Market::Tw, 1000.0));
@@ -3977,9 +4244,18 @@ mod tests {
         assert!((us_pct - 20.0).abs() < 1e-6);
 
         // -0.0 正規化檢查
-        let eq_list = vec![StockItem { symbol: "2330".into(), name: "TSMC".into(), market: Market::Tw, shares: 10.0, avg_cost: 100.0 }];
+        let eq_list = vec![StockItem {
+            symbol: "2330".into(),
+            name: "TSMC".into(),
+            market: Market::Tw,
+            shares: 10.0,
+            avg_cost: 100.0,
+        }];
         let mut eq_q = HashMap::new();
-        eq_q.insert("Tw:2330".into(), mk_quote("2330", Market::Tw, 100.0 - 1e-13));
+        eq_q.insert(
+            "Tw:2330".into(),
+            mk_quote("2330", Market::Tw, 100.0 - 1e-13),
+        );
         let (p0, pct0) = compute_market_total_pnl(&eq_list, &eq_q, Market::Tw).unwrap();
         assert_eq!(p0, 0.0);
         assert!(!p0.is_sign_negative());
@@ -3988,7 +4264,10 @@ mod tests {
 
         // 無有效持股或無報價回傳 None
         assert_eq!(compute_market_total_pnl(&[], &quotes, Market::Tw), None);
-        assert_eq!(compute_market_total_pnl(&watchlist, &HashMap::new(), Market::Us), None);
+        assert_eq!(
+            compute_market_total_pnl(&watchlist, &HashMap::new(), Market::Us),
+            None
+        );
     }
 
     #[test]

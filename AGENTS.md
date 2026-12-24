@@ -115,6 +115,15 @@ cargo test new_strings_fit_across_dpi_and_langs -- --nocapture
 ```
 > 新增固定尺寸控制項或 UI 字串時，須同步擴充該矩陣測試涵蓋新項目。
 
+### D. Coding Style 檢查（每次修改程式碼後必跑，交付／Commit／Release 前必須通過）
+> 所有 Rust 程式碼須符合 `rustfmt` 預設風格與 `clippy` 無警告。
+```powershell
+cargo fmt --check
+cargo clippy --offline --all-targets
+```
+> - `cargo fmt --check` 有差異時，執行 `cargo fmt` 修正後再交付；不得帶著格式差異 commit。
+> - `cargo clippy` 須 0 警告、0 錯誤。
+
 ---
 
 ## 5. 封裝與發布流程（Release）

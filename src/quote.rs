@@ -179,9 +179,10 @@ fn parse_first_book_price(v: Option<&Value>) -> Option<f64> {
     let s = v?.as_str()?;
     for part in s.split('_') {
         if let Some(p) = part.trim().parse::<f64>().ok().filter(|v| v.is_finite())
-            && p > 0.0 {
-                return Some(p);
-            }
+            && p > 0.0
+        {
+            return Some(p);
+        }
     }
     None
 }
@@ -441,7 +442,10 @@ pub fn fetch_tw_batch_with_cancel(
                             }
                         }
                     } else if !rt_ok {
-                        let rt = body.get("rtcode").and_then(|v| v.as_str()).unwrap_or("missing");
+                        let rt = body
+                            .get("rtcode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("missing");
                         details.push(format!("TWSE: rtcode={rt}"));
                         last_err.get_or_insert_with(|| {
                             QuoteError::new(QuoteErrorKind::InvalidResponse).with_source("TWSE")
@@ -464,7 +468,10 @@ pub fn fetch_tw_batch_with_cancel(
             },
             Err(e) => {
                 let qe = ureq_err_to_quote_error(e, Some("TWSE"), None, false);
-                let det = qe.detail.clone().unwrap_or_else(|| format!("{:?}", qe.kind));
+                let det = qe
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}", qe.kind));
                 details.push(format!("TWSE: {det}"));
                 let stop = should_short_circuit_batch(&qe);
                 last_err = Some(qe);
@@ -494,7 +501,10 @@ pub fn fetch_tw_batch_with_cancel(
                 }
                 Err(e_tw) => {
                     if should_short_circuit_batch(&e_tw) {
-                        let d_tw = e_tw.detail.clone().unwrap_or_else(|| format!("{:?}", e_tw.kind));
+                        let d_tw = e_tw
+                            .detail
+                            .clone()
+                            .unwrap_or_else(|| format!("{:?}", e_tw.kind));
                         details.push(format!("Yahoo ({code}.TW): {d_tw}"));
                         last_err = Some(e_tw);
                         break;
@@ -511,9 +521,16 @@ pub fn fetch_tw_batch_with_cancel(
                             if !e_tw.is_network_error() || !e_two.is_network_error() {
                                 any_source_responded = true;
                             }
-                            let d_tw = e_tw.detail.clone().unwrap_or_else(|| format!("{:?}", e_tw.kind));
-                            let d_two = e_two.detail.clone().unwrap_or_else(|| format!("{:?}", e_two.kind));
-                            details.push(format!("Yahoo ({code}.TW): {d_tw}; ({code}.TWO): {d_two}"));
+                            let d_tw = e_tw
+                                .detail
+                                .clone()
+                                .unwrap_or_else(|| format!("{:?}", e_tw.kind));
+                            let d_two = e_two
+                                .detail
+                                .clone()
+                                .unwrap_or_else(|| format!("{:?}", e_two.kind));
+                            details
+                                .push(format!("Yahoo ({code}.TW): {d_tw}; ({code}.TWO): {d_two}"));
                             let stop = should_short_circuit_batch(&e_two);
                             last_err = Some(e_two);
                             if stop {
@@ -606,9 +623,7 @@ fn fetch_cnyes_tw_batch(
         };
 
         let Some(arr) = body.get("data").and_then(|v| v.as_array()) else {
-            last_err = Some(
-                QuoteError::new(QuoteErrorKind::InvalidResponse).with_source("Cnyes"),
-            );
+            last_err = Some(QuoteError::new(QuoteErrorKind::InvalidResponse).with_source("Cnyes"));
             continue;
         };
 
@@ -805,9 +820,7 @@ fn parse_yahoo_quote_from_body(
                 .and_then(|v| v.as_f64())
                 .filter(|&v| v.is_finite() && v > 0.0)
         });
-    let volume = meta
-        .get("regularMarketVolume")
-        .and_then(|v| v.as_u64());
+    let volume = meta.get("regularMarketVolume").and_then(|v| v.as_u64());
 
     let trading_period = parse_trading_period(meta);
     let intraday_points = parse_intraday_points(body, trading_period, include_extended);
@@ -844,8 +857,15 @@ pub fn fetch_yahoo_single(
 }
 
 /// Parse 1-minute intraday points `(timestamp, close, volume)` from Yahoo v8 chart JSON.
-fn parse_intraday_points(body: &Value, reg_period: Option<TradingPeriod>, include_extended: bool) -> Vec<IntradayPoint> {
-    let Some(timestamps) = body.pointer("/chart/result/0/timestamp").and_then(|v| v.as_array()) else {
+fn parse_intraday_points(
+    body: &Value,
+    reg_period: Option<TradingPeriod>,
+    include_extended: bool,
+) -> Vec<IntradayPoint> {
+    let Some(timestamps) = body
+        .pointer("/chart/result/0/timestamp")
+        .and_then(|v| v.as_array())
+    else {
         return Vec::new();
     };
     let Some(closes) = body
@@ -873,7 +893,11 @@ fn parse_intraday_points(body: &Value, reg_period: Option<TradingPeriod>, includ
             .and_then(|vs| vs.get(i))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        all_points.push(IntradayPoint { ts, price, volume: vol });
+        all_points.push(IntradayPoint {
+            ts,
+            price,
+            volume: vol,
+        });
     }
 
     if !include_extended
@@ -928,14 +952,11 @@ fn parse_cnyes_intraday_from_body(
             .with_source("Cnyes")
             .with_target(&item.symbol));
     }
-    let quote = data
-        .get("quote")
-        .filter(|v| v.is_object())
-        .ok_or_else(|| {
-            QuoteError::new(QuoteErrorKind::QuoteNotFound)
-                .with_source("Cnyes")
-                .with_target(&item.symbol)
-        })?;
+    let quote = data.get("quote").filter(|v| v.is_object()).ok_or_else(|| {
+        QuoteError::new(QuoteErrorKind::QuoteNotFound)
+            .with_source("Cnyes")
+            .with_target(&item.symbol)
+    })?;
 
     let price = parse_f64_opt(quote.get("6"))
         .filter(|&v| v > 0.0)
@@ -1021,7 +1042,9 @@ fn parse_cnyes_intraday_from_body(
         let vol = volumes
             .and_then(|vs| parse_tw_lots_to_shares(vs.get(i)))
             .unwrap_or(0);
-        if let Some(o_val) = opens.and_then(|os| parse_f64_opt(os.get(i))).filter(|&v| v > 0.0)
+        if let Some(o_val) = opens
+            .and_then(|os| parse_f64_opt(os.get(i)))
+            .filter(|&v| v > 0.0)
             && earliest_open.is_none_or(|(min_ts, _)| ts < min_ts)
         {
             earliest_open = Some((ts, o_val));
@@ -1083,12 +1106,10 @@ pub fn fetch_intraday_chart(
         return Ok(cnyes_chart);
     }
     let (quote, _body) = match item.market {
-        Market::Tw => {
-            match fetch_yahoo_raw_and_quote(agent, &format!("{code}.TW"), item, false) {
-                Ok(res) => res,
-                Err(_) => fetch_yahoo_raw_and_quote(agent, &format!("{code}.TWO"), item, false)?,
-            }
-        }
+        Market::Tw => match fetch_yahoo_raw_and_quote(agent, &format!("{code}.TW"), item, false) {
+            Ok(res) => res,
+            Err(_) => fetch_yahoo_raw_and_quote(agent, &format!("{code}.TWO"), item, false)?,
+        },
         Market::Us => fetch_yahoo_raw_and_quote(agent, &clean, item, include_us_extended)?,
     };
 
@@ -1113,13 +1134,17 @@ pub fn fetch_intraday_chart(
 
 /// 解析 Yahoo Finance `meta.currentTradingPeriod`
 pub fn parse_trading_period(meta: &Value) -> Option<TradingPeriod> {
-    let ctp = meta
-        .get("currentTradingPeriod")
-        .filter(|v| v.is_object())?;
+    let ctp = meta.get("currentTradingPeriod").filter(|v| v.is_object())?;
     let bounds = |key: &str| -> (i64, i64) {
         let obj = ctp.get(key);
-        let s = obj.and_then(|o| o.get("start")).and_then(|v| v.as_i64()).unwrap_or(0);
-        let e = obj.and_then(|o| o.get("end")).and_then(|v| v.as_i64()).unwrap_or(0);
+        let s = obj
+            .and_then(|o| o.get("start"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let e = obj
+            .and_then(|o| o.get("end"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         (s, e)
     };
     let (pre_start, pre_end) = bounds("pre");
@@ -1139,11 +1164,13 @@ pub fn parse_trading_period(meta: &Value) -> Option<TradingPeriod> {
 }
 
 /// 查詢指定市場指數（如 `^TWII`、`^GSPC`）的最新實際交易時段
-pub fn fetch_market_trading_period(agent: &ureq::Agent, yahoo_symbol: &str) -> Option<TradingPeriod> {
+pub fn fetch_market_trading_period(
+    agent: &ureq::Agent,
+    yahoo_symbol: &str,
+) -> Option<TradingPeriod> {
     let encoded = url_encode_component(yahoo_symbol);
-    let url = format!(
-        "https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?interval=1d&range=1d"
-    );
+    let url =
+        format!("https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?interval=1d&range=1d");
     let resp = agent.get(&url).call().ok()?;
     let body: Value = read_json_limited(resp, MAX_JSON_RESPONSE_BYTES).ok()?;
     let meta = body.pointer("/chart/result/0/meta")?;
@@ -1331,7 +1358,12 @@ pub(crate) fn parse_yahoo_search_quotes(body: &Value) -> Vec<SearchResult> {
 
 /// Heuristic to guess market from user input (digits => TW, letters => US).
 pub fn guess_market(symbol: &str) -> Market {
-    if symbol.trim().as_bytes().first().is_some_and(u8::is_ascii_digit) {
+    if symbol
+        .trim()
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_digit)
+    {
         Market::Tw
     } else {
         Market::Us
@@ -1385,7 +1417,11 @@ pub fn format_fx_change(change: f64, ref_rate: f64) -> String {
     }
     let dec = fx_decimals(ref_rate);
     let threshold = 0.5 * 10_f64.powi(-(dec as i32));
-    let delta = if change.abs() < threshold { 0.0 } else { change };
+    let delta = if change.abs() < threshold {
+        0.0
+    } else {
+        change
+    };
     let sign = if delta > 0.0 { "+" } else { "" };
     format!("{sign}{delta:.dec$}")
 }
@@ -1515,17 +1551,28 @@ mod tests {
 
         let tw_map = fetch_tw_batch(&agent, &[&tw_item]).expect("TW fetch failed");
         let tw_q = tw_map.get(&tw_item.key()).expect("2330 quote missing");
-        println!("TW 2330: {} @ {:.2} ({:+.2}%) via {}", tw_q.display_name, tw_q.price, tw_q.change_percent, tw_q.source);
+        println!(
+            "TW 2330: {} @ {:.2} ({:+.2}%) via {}",
+            tw_q.display_name, tw_q.price, tw_q.change_percent, tw_q.source
+        );
         assert!(tw_q.price > 0.0);
         let (tw_pnl, tw_pct) = tw_item.pnl(tw_q.price).expect("TW pnl missing");
         println!("TW 2330 P&L: {:+.0} ({:+.2}%)", tw_pnl, tw_pct);
 
         let (us_map, us_err) = fetch_us_quotes(&agent, &[&us_item], true);
-        let us_q = us_map.get(&us_item.key()).unwrap_or_else(|| panic!("NVDA quote missing: {:?}", us_err));
-        println!("US NVDA: {} @ {:.2} ({:+.2}%) via {}", us_q.display_name, us_q.price, us_q.change_percent, us_q.source);
+        let us_q = us_map
+            .get(&us_item.key())
+            .unwrap_or_else(|| panic!("NVDA quote missing: {:?}", us_err));
+        println!(
+            "US NVDA: {} @ {:.2} ({:+.2}%) via {}",
+            us_q.display_name, us_q.price, us_q.change_percent, us_q.source
+        );
         assert!(us_q.price > 0.0);
         let (us_pnl, us_pct) = us_item.pnl(us_q.price).expect("US pnl missing");
-        println!("US NVDA: {} @ {:.2} ({:+.2}%) via {}", us_q.display_name, us_q.price, us_q.change_percent, us_q.source);
+        println!(
+            "US NVDA: {} @ {:.2} ({:+.2}%) via {}",
+            us_q.display_name, us_q.price, us_q.change_percent, us_q.source
+        );
         println!("US NVDA P&L: {:+.2} ({:+.2}%)", us_pnl, us_pct);
     }
 
@@ -1556,10 +1603,22 @@ mod tests {
         });
         let res = parse_yahoo_search_quotes(&json);
         assert_eq!(res.len(), 4);
-        assert_eq!((res[0].market, res[0].symbol.as_str(), res[0].name.as_str()), (Market::Tw, "0050", "元大台灣50"));
-        assert_eq!((res[1].market, res[1].symbol.as_str(), res[1].name.as_str()), (Market::Tw, "8069", "E INK"));
-        assert_eq!((res[2].market, res[2].symbol.as_str(), res[2].name.as_str()), (Market::Us, "NVDA", "NVIDIA Corporation"));
-        assert_eq!((res[3].market, res[3].symbol.as_str(), res[3].name.as_str()), (Market::Us, "AAPL", "Apple Inc."));
+        assert_eq!(
+            (res[0].market, res[0].symbol.as_str(), res[0].name.as_str()),
+            (Market::Tw, "0050", "元大台灣50")
+        );
+        assert_eq!(
+            (res[1].market, res[1].symbol.as_str(), res[1].name.as_str()),
+            (Market::Tw, "8069", "E INK")
+        );
+        assert_eq!(
+            (res[2].market, res[2].symbol.as_str(), res[2].name.as_str()),
+            (Market::Us, "NVDA", "NVIDIA Corporation")
+        );
+        assert_eq!(
+            (res[3].market, res[3].symbol.as_str(), res[3].name.as_str()),
+            (Market::Us, "AAPL", "Apple Inc.")
+        );
     }
 
     #[test]
@@ -1578,12 +1637,24 @@ mod tests {
         assert_eq!(parse_f64_opt(Some(&serde_json::json!("-inf"))), None);
         assert_eq!(parse_f64_opt(Some(&serde_json::json!("-"))), None);
         assert_eq!(parse_f64_opt(Some(&serde_json::json!(""))), None);
-        assert_eq!(parse_f64_opt(Some(&serde_json::json!("123.45"))), Some(123.45));
+        assert_eq!(
+            parse_f64_opt(Some(&serde_json::json!("123.45"))),
+            Some(123.45)
+        );
         assert_eq!(parse_f64_opt(Some(&serde_json::json!(99.5))), Some(99.5));
 
-        assert_eq!(parse_first_book_price(Some(&serde_json::json!("NaN_100.5"))), Some(100.5));
-        assert_eq!(parse_first_book_price(Some(&serde_json::json!("inf_-inf"))), None);
-        assert_eq!(parse_first_book_price(Some(&serde_json::json!("0_250.0"))), Some(250.0));
+        assert_eq!(
+            parse_first_book_price(Some(&serde_json::json!("NaN_100.5"))),
+            Some(100.5)
+        );
+        assert_eq!(
+            parse_first_book_price(Some(&serde_json::json!("inf_-inf"))),
+            None
+        );
+        assert_eq!(
+            parse_first_book_price(Some(&serde_json::json!("0_250.0"))),
+            Some(250.0)
+        );
     }
 
     #[test]
@@ -1785,9 +1856,18 @@ mod tests {
         assert_eq!(normalize_tw_code("00406A.Tw"), "00406A");
         assert_eq!(normalize_tw_code(".TW"), ".TW");
 
-        assert_eq!(parse_tw_lots_to_shares(Some(&serde_json::json!("123"))), Some(123_000));
-        assert_eq!(parse_tw_lots_to_shares(Some(&serde_json::json!("1.5"))), Some(1_500));
-        assert_eq!(parse_tw_lots_to_shares(Some(&serde_json::json!(42))), Some(42_000));
+        assert_eq!(
+            parse_tw_lots_to_shares(Some(&serde_json::json!("123"))),
+            Some(123_000)
+        );
+        assert_eq!(
+            parse_tw_lots_to_shares(Some(&serde_json::json!("1.5"))),
+            Some(1_500)
+        );
+        assert_eq!(
+            parse_tw_lots_to_shares(Some(&serde_json::json!(42))),
+            Some(42_000)
+        );
         assert_eq!(parse_tw_lots_to_shares(Some(&serde_json::json!("-"))), None);
         assert_eq!(parse_tw_lots_to_shares(Some(&serde_json::json!(-1))), None);
     }
@@ -1864,10 +1944,18 @@ mod tests {
         assert_eq!(url_encode_component("^TWII"), "%5ETWII");
         assert_eq!(url_encode_component("2330.TW"), "2330.TW");
         assert_eq!(url_encode_component("a b&c"), "a%20b%26c");
-        assert!(should_short_circuit_batch(&QuoteError::new(QuoteErrorKind::HttpStatus(429))));
-        assert!(should_short_circuit_batch(&QuoteError::new(QuoteErrorKind::NetworkTimeout)));
-        assert!(should_short_circuit_batch(&QuoteError::new(QuoteErrorKind::NetworkConnect)));
-        assert!(!should_short_circuit_batch(&QuoteError::new(QuoteErrorKind::HttpStatus(404))));
+        assert!(should_short_circuit_batch(&QuoteError::new(
+            QuoteErrorKind::HttpStatus(429)
+        )));
+        assert!(should_short_circuit_batch(&QuoteError::new(
+            QuoteErrorKind::NetworkTimeout
+        )));
+        assert!(should_short_circuit_batch(&QuoteError::new(
+            QuoteErrorKind::NetworkConnect
+        )));
+        assert!(!should_short_circuit_batch(&QuoteError::new(
+            QuoteErrorKind::HttpStatus(404)
+        )));
         assert_eq!(sanitize_symbol("."), "");
         assert_eq!(sanitize_symbol(".."), "");
         assert_eq!(sanitize_symbol(" .. "), "");

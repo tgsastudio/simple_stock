@@ -125,9 +125,7 @@ pub fn is_allowed_external_url(url: &str) -> bool {
         return false;
     }
     !url.chars().any(|c| {
-        c.is_control()
-            || c.is_whitespace()
-            || matches!(c, '"' | '\'' | '<' | '>' | '@' | '\\')
+        c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '@' | '\\')
     })
 }
 
@@ -352,7 +350,7 @@ pub fn copy_to_clipboard(text: &str) -> bool {
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
     const CF_UNICODETEXT: u32 = 13;
 
@@ -390,10 +388,19 @@ pub fn copy_to_clipboard(text: &str) -> bool {
 /// 回傳 HICON 的位址值（失敗時回傳 0）。
 pub fn load_app_icon() -> isize {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LoadImageW};
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
     // 1 = 第一個 ICON 資源；0x0000_8040 = LR_DEFAULTSIZE | LR_SHARED（注意不可用 ptr::dangling::<u16>()，其值為對齊數 2）
-    unsafe { LoadImageW(hinst, std::ptr::without_provenance(1), IMAGE_ICON, 0, 0, 0x0000_8040) as isize }
+    unsafe {
+        LoadImageW(
+            hinst,
+            std::ptr::without_provenance(1),
+            IMAGE_ICON,
+            0,
+            0,
+            0x0000_8040,
+        ) as isize
+    }
 }
 
 /// 將數值格式化為帶千分位逗號的字串
@@ -711,15 +718,27 @@ mod tests {
         assert_eq!(format_compact_amount(10_000.0, Lang::ZhTw), "1.00萬");
         assert_eq!(format_compact_amount(-10_000.0, Lang::ZhTw), "-1.00萬");
         assert_eq!(format_compact_amount(12_345_678.0, Lang::ZhTw), "1,234.6萬");
-        assert_eq!(format_compact_amount(-12_345_678.0, Lang::ZhTw), "-1,234.6萬");
+        assert_eq!(
+            format_compact_amount(-12_345_678.0, Lang::ZhTw),
+            "-1,234.6萬"
+        );
         assert_eq!(format_compact_amount(629_561_600.0, Lang::ZhTw), "6.30億");
-        assert_eq!(format_compact_amount(-1_500_000_000.0, Lang::ZhTw), "-15.00億");
+        assert_eq!(
+            format_compact_amount(-1_500_000_000.0, Lang::ZhTw),
+            "-15.00億"
+        );
 
         // ZhCn
         assert_eq!(format_compact_amount(10_000.0, Lang::ZhCn), "1.00万");
-        assert_eq!(format_compact_amount(-12_345_678.0, Lang::ZhCn), "-1,234.6万");
+        assert_eq!(
+            format_compact_amount(-12_345_678.0, Lang::ZhCn),
+            "-1,234.6万"
+        );
         assert_eq!(format_compact_amount(629_561_600.0, Lang::ZhCn), "6.30亿");
-        assert_eq!(format_compact_amount(1_500_000_000.0, Lang::ZhCn), "15.00亿");
+        assert_eq!(
+            format_compact_amount(1_500_000_000.0, Lang::ZhCn),
+            "15.00亿"
+        );
 
         // Ja
         assert_eq!(format_compact_amount(10_000.0, Lang::Ja), "1.00万");

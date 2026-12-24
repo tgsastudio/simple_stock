@@ -320,7 +320,8 @@ mod tests {
 
     #[test]
     fn test_write_and_read_encrypted_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("stock_tw_storage_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("stock_tw_storage_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("config.dat");
         let payload = br#"{"hello":"world"}"#;

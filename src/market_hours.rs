@@ -107,7 +107,10 @@ pub fn us_eastern_offset(utc: chrono::DateTime<Utc>) -> FixedOffset {
     FixedOffset::east_opt(secs).unwrap()
 }
 
-pub fn current_market_status_at(now_utc: chrono::DateTime<Utc>, include_us_extended: bool) -> MarketStatus {
+pub fn current_market_status_at(
+    now_utc: chrono::DateTime<Utc>,
+    include_us_extended: bool,
+) -> MarketStatus {
     // Taiwan: UTC+8, Mon-Fri 08:55 - 13:35
     let tw_offset = FixedOffset::east_opt(8 * 3600).unwrap();
     let tw_now = now_utc.with_timezone(&tw_offset);
@@ -325,7 +328,10 @@ mod tests {
         };
         assert!(stale_tp.is_stale(tw_open_time.timestamp()));
         assert!(resolve_tw_open(Some(stale_tp), tw_open_time));
-        assert_eq!(resolve_us_phase(Some(stale_tp), us_reg_time, true), UsPhase::Regular);
+        assert_eq!(
+            resolve_us_phase(Some(stale_tp), us_reg_time, true),
+            UsPhase::Regular
+        );
     }
 
     #[test]

@@ -9,8 +9,8 @@ use crate::market_hours::{
     resolve_tw_open_with_freshness, resolve_us_phase_with_freshness,
 };
 use crate::quote::{
-    FxQuoteData, QuoteData, build_agent, fetch_fx_quotes_with_cancel,
-    fetch_market_trading_period, fetch_tw_batch_with_cancel, fetch_us_quotes_with_cancel,
+    FxQuoteData, QuoteData, build_agent, fetch_fx_quotes_with_cancel, fetch_market_trading_period,
+    fetch_tw_batch_with_cancel, fetch_us_quotes_with_cancel,
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -241,7 +241,11 @@ impl WorkerState {
         }
     }
 
-    fn drain_pending(&mut self, cmd_rx: &Receiver<WorkerCommand>, shutdown_worker: &AtomicBool) -> bool {
+    fn drain_pending(
+        &mut self,
+        cmd_rx: &Receiver<WorkerCommand>,
+        shutdown_worker: &AtomicBool,
+    ) -> bool {
         loop {
             match cmd_rx.try_recv() {
                 Ok(cmd) => {
@@ -438,7 +442,8 @@ impl QuoteWorker {
                                 state.last_tw_probe_utc,
                                 now_utc,
                             );
-                            let force_tw = !state.tw_initial_done || !state.config.smart_market_hours;
+                            let force_tw =
+                                !state.tw_initial_done || !state.config.smart_market_hours;
                             let has_tw = state
                                 .config
                                 .watchlist
@@ -468,11 +473,8 @@ impl QuoteWorker {
                                     .iter()
                                     .filter(|s| s.market == Market::Tw)
                                     .collect();
-                                let res = fetch_tw_batch_with_cancel(
-                                    &agent,
-                                    &tw_items,
-                                    &shutdown_worker,
-                                );
+                                let res =
+                                    fetch_tw_batch_with_cancel(&agent, &tw_items, &shutdown_worker);
                                 if shutdown_worker.load(Ordering::Acquire)
                                     || !state.drain_pending(&cmd_rx, &shutdown_worker)
                                 {
@@ -561,7 +563,8 @@ impl QuoteWorker {
                                 now_utc,
                                 state.config.include_us_extended,
                             ) != UsPhase::Closed;
-                            let force_us = !state.us_initial_done || !state.config.smart_market_hours;
+                            let force_us =
+                                !state.us_initial_done || !state.config.smart_market_hours;
                             let has_us = state
                                 .config
                                 .watchlist
@@ -653,7 +656,8 @@ impl QuoteWorker {
                             state.fx_consecutive_errors,
                         ) {
                             let fetch_gen = state.config_gen;
-                            let force_fx = !state.fx_initial_done || !state.config.smart_market_hours;
+                            let force_fx =
+                                !state.fx_initial_done || !state.config.smart_market_hours;
                             if state.config.fx_watchlist.is_empty() {
                                 state.emit_updated_if_changed(&evt_tx, &wake_ui);
                                 state.fx_initial_done = true;
@@ -787,15 +791,42 @@ mod tests {
     #[test]
     fn key_sets_ignore_order_position_and_name_changes() {
         let a = vec![
-            StockItem { symbol: "2330".into(), name: "2330".into(), market: Market::Tw, shares: 0.0, avg_cost: 0.0 },
-            StockItem { symbol: "0050".into(), name: "0050".into(), market: Market::Tw, shares: 0.0, avg_cost: 0.0 },
+            StockItem {
+                symbol: "2330".into(),
+                name: "2330".into(),
+                market: Market::Tw,
+                shares: 0.0,
+                avg_cost: 0.0,
+            },
+            StockItem {
+                symbol: "0050".into(),
+                name: "0050".into(),
+                market: Market::Tw,
+                shares: 0.0,
+                avg_cost: 0.0,
+            },
         ];
         // 重新排序、補上中文名與修改持股數，不應被視為市場標的異動
         let b = vec![
-            StockItem { symbol: "0050".into(), name: "元大台灣50".into(), market: Market::Tw, shares: 1000.0, avg_cost: 180.0 },
-            StockItem { symbol: "2330".into(), name: "台積電".into(), market: Market::Tw, shares: 500.0, avg_cost: 900.0 },
+            StockItem {
+                symbol: "0050".into(),
+                name: "元大台灣50".into(),
+                market: Market::Tw,
+                shares: 1000.0,
+                avg_cost: 180.0,
+            },
+            StockItem {
+                symbol: "2330".into(),
+                name: "台積電".into(),
+                market: Market::Tw,
+                shares: 500.0,
+                avg_cost: 900.0,
+            },
         ];
-        assert_eq!(market_key_set(&a, Market::Tw), market_key_set(&b, Market::Tw));
+        assert_eq!(
+            market_key_set(&a, Market::Tw),
+            market_key_set(&b, Market::Tw)
+        );
 
         let fx1 = vec![FxPair::new("USD", "TWD"), FxPair::new("JPY", "TWD")];
         let fx2 = vec![FxPair::new("JPY", "TWD"), FxPair::new("USD", "TWD")];
@@ -843,9 +874,18 @@ mod tests {
         assert_eq!(evt_rx.try_iter().count(), 1);
 
         let now_ts = 1_700_000_000;
-        assert_eq!(probe_interval_for(true, Some(now_ts - 60), now_ts), Duration::from_secs(900));
-        assert_eq!(probe_interval_for(false, Some(now_ts - 60), now_ts), Duration::from_secs(60));
-        assert_eq!(probe_interval_for(true, None, now_ts), Duration::from_secs(60));
+        assert_eq!(
+            probe_interval_for(true, Some(now_ts - 60), now_ts),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            probe_interval_for(false, Some(now_ts - 60), now_ts),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            probe_interval_for(true, None, now_ts),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]
