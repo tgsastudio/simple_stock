@@ -1427,6 +1427,62 @@ mod tests {
                     );
                 }
 
+                // 9.7) 大盤指數列與分頁列右側低調迷你開關（浮動 320px 與標準 480px 皆不重疊溢框）
+                let toggle_lbl_max = sc(dpi, 48);
+                let (tw, _) = measure(lang, dpi, 10, toggle_lbl_max, lang.toggle_market_indices());
+                check!(
+                    tw <= toggle_lbl_max,
+                    "toggle_market_indices '{}' 超出 48px @{}dpi {:?}: {} > {}",
+                    lang.toggle_market_indices(),
+                    dpi,
+                    lang,
+                    tw,
+                    toggle_lbl_max
+                );
+                let readonly_badge_max = sc(dpi, 72);
+                let (rbw, _) = measure(
+                    lang,
+                    dpi,
+                    10,
+                    readonly_badge_max,
+                    lang.index_readonly_badge(),
+                );
+                check!(
+                    rbw <= readonly_badge_max,
+                    "index_readonly_badge '{}' 超出 72px @{}dpi {:?}: {} > {}",
+                    lang.index_readonly_badge(),
+                    dpi,
+                    lang,
+                    rbw,
+                    readonly_badge_max
+                );
+                for id in ["^TWII", "^TWOII", "^GSPC", "^IXIC", "^DJI", "^SOX"] {
+                    let full_max = sc(dpi, 96);
+                    let (fw, _) = measure(lang, dpi, 11, full_max, lang.index_name_full(id));
+                    check!(
+                        fw <= full_max,
+                        "index_name_full({}) '{}' 超出 96px @{}dpi {:?}: {} > {}",
+                        id,
+                        lang.index_name_full(id),
+                        dpi,
+                        lang,
+                        fw,
+                        full_max
+                    );
+                    let short_max = sc(dpi, 46);
+                    let (sw, _) = measure(lang, dpi, 10, short_max, lang.index_name_short(id));
+                    check!(
+                        sw <= short_max,
+                        "index_name_short({}) '{}' 超出 46px @{}dpi {:?}: {} > {}",
+                        id,
+                        lang.index_name_short(id),
+                        dpi,
+                        lang,
+                        sw,
+                        short_max
+                    );
+                }
+
                 // 10) 個股詳情視窗：窄視窗下無持股提示折行高度 <= 90，精簡持倉金額可放入最小欄值寬
                 let (_, nph) = measure(lang, dpi, 11, sc(dpi, 225), lang.no_position_hint());
                 check!(

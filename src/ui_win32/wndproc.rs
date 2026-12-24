@@ -646,6 +646,68 @@ pub(super) unsafe extern "system" fn main_wndproc(
                 Some(HitTarget::Filter(f)) => {
                     switch_market_filter(cell, f);
                 }
+                Some(HitTarget::ToggleMarketIndices) => {
+                    let (save_err, dark) = {
+                        let mut st = cell.borrow_mut();
+                        let prev_cfg = st.config.clone();
+                        let dark = st.config.dark_mode;
+                        st.config.show_market_indices = !st.config.show_market_indices;
+                        let res = st.try_save_and_sync_or_rollback(prev_cfg);
+                        if res.is_ok() && st.config.show_market_indices {
+                            let active_mkt = match st.config.market_filter {
+                                MarketFilter::TwOnly => Some(Market::Tw),
+                                MarketFilter::UsOnly => Some(Market::Us),
+                                MarketFilter::FxOnly => None,
+                            };
+                            if let Some(m) = active_mkt
+                                && market_indices(m)
+                                    .iter()
+                                    .any(|s| !st.indices.contains_key(s.id))
+                            {
+                                st.worker_status = WorkerStatus::Updating;
+                            }
+                        }
+                        st.repaint();
+                        (res.err(), dark)
+                    };
+                    if let Some((lang, err)) = save_err {
+                        show_save_failed_alert(hwnd, dark, lang, &err);
+                    }
+                }
+                Some(HitTarget::ToggleFloatingIndexPage) => {
+                    let mut st = cell.borrow_mut();
+                    st.floating_us_index_page = (st.floating_us_index_page + 1) % 2;
+                    st.repaint();
+                }
+                Some(HitTarget::MarketIndex(idx)) => {
+                    let index_args = {
+                        let st = cell.borrow();
+                        let market = match st.config.market_filter {
+                            MarketFilter::TwOnly => Some(Market::Tw),
+                            MarketFilter::UsOnly => Some(Market::Us),
+                            MarketFilter::FxOnly => None,
+                        };
+                        market.and_then(|m| {
+                            market_indices(m).get(idx).map(|spec| {
+                                let initial_quote = st.indices.get(spec.id).cloned();
+                                let localized = st.lang().index_name_full(spec.id);
+                                let display_name = if !localized.is_empty() {
+                                    localized.to_string()
+                                } else if let Some(q) = &initial_quote
+                                    && !q.display_name.trim().is_empty()
+                                {
+                                    q.display_name.clone()
+                                } else {
+                                    spec.id.to_string()
+                                };
+                                (spec, display_name, initial_quote, st.config.clone())
+                            })
+                        })
+                    };
+                    if let Some((spec, display_name, initial_quote, cfg_copy)) = index_args {
+                        open_index_detail_window(hwnd, spec, display_name, initial_quote, cfg_copy);
+                    }
+                }
                 Some(HitTarget::EditPos(idx)) => {
                     open_edit_position(cell, idx);
                 }

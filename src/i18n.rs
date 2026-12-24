@@ -1383,6 +1383,45 @@ impl Lang {
             format!("通貨ペア {pair_key} を削除しますか？")
         )
     }
+
+    // ------------------------------------------------------------------------
+    // 台股 / 美股大盤指數相關多語系
+    // ------------------------------------------------------------------------
+    /// 大盤指數完整名稱（標準模式與走勢視窗）
+    pub fn index_name_full(self, id: &str) -> &'static str {
+        match id {
+            "^TWII" => l10n!(self, "加權指數", "加权指数", "TAIEX", "加権指数"),
+            "^TWOII" => l10n!(self, "櫃買指數", "柜买指数", "TPEx", "OTC指数"),
+            "^GSPC" => l10n!(self, "S&P 500", "S&P 500", "S&P 500", "S&P 500"),
+            "^IXIC" => l10n!(self, "NASDAQ", "NASDAQ", "NASDAQ", "NASDAQ"),
+            "^DJI" => l10n!(self, "道瓊", "道琼", "Dow", "ダウ"),
+            "^SOX" => l10n!(self, "費半", "费半", "SOX", "SOX"),
+            _ => "",
+        }
+    }
+
+    /// 大盤指數極簡名稱（浮動模式單行顯示）
+    pub fn index_name_short(self, id: &str) -> &'static str {
+        match id {
+            "^TWII" => l10n!(self, "加權", "加权", "TWII", "加権"),
+            "^TWOII" => l10n!(self, "櫃買", "柜买", "OTC", "OTC"),
+            "^GSPC" => l10n!(self, "S&P", "S&P", "S&P", "S&P"),
+            "^IXIC" => l10n!(self, "NDX", "NDX", "NDX", "NDX"),
+            "^DJI" => l10n!(self, "道瓊", "道琼", "Dow", "ダウ"),
+            "^SOX" => l10n!(self, "費半", "费半", "SOX", "SOX"),
+            _ => "",
+        }
+    }
+
+    /// 市場分頁列最右側大盤指數迷你開關標籤
+    pub fn toggle_market_indices(self) -> &'static str {
+        l10n!(self, "大盤", "大盘", "Idx", "指数")
+    }
+
+    /// 指數分時走勢視窗唯讀標記
+    pub fn index_readonly_badge(self) -> &'static str {
+        l10n!(self, "指數唯讀", "指数只读", "Index", "指数")
+    }
 }
 
 /// 報價／搜尋／分時走勢結構化錯誤類型（分離「單行四語系摘要」與「診斷技術細節」）
@@ -1885,6 +1924,8 @@ mod tests {
                 "invalid_partial_position_msg",
                 Lang::invalid_partial_position_msg,
             ),
+            ("toggle_market_indices", Lang::toggle_market_indices),
+            ("index_readonly_badge", Lang::index_readonly_badge),
         ];
 
         for lang in [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
@@ -1895,6 +1936,18 @@ mod tests {
                     "i18n method {name} returned empty string for {lang:?}"
                 );
             }
+            for id in ["^TWII", "^TWOII", "^GSPC", "^IXIC", "^DJI", "^SOX"] {
+                assert!(
+                    !lang.index_name_full(id).trim().is_empty(),
+                    "index_name_full({id}) returned empty for {lang:?}"
+                );
+                assert!(
+                    !lang.index_name_short(id).trim().is_empty(),
+                    "index_name_short({id}) returned empty for {lang:?}"
+                );
+            }
+            assert_eq!(lang.index_name_full("UNKNOWN"), "");
+            assert_eq!(lang.index_name_short("UNKNOWN"), "");
         }
     }
 }

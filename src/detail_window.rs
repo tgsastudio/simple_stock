@@ -351,6 +351,7 @@ struct DetailState {
     #[allow(dead_code)]
     item_idx: usize,
     item: StockItem,
+    pub(super) is_index: bool,
     config: AppConfig,
     initial_quote: Option<QuoteData>,
     chart: Option<IntradayChartData>,
@@ -401,9 +402,10 @@ impl DetailState {
         let lang = self.lang();
         let dark = self.config.dark_mode;
         let now_ts = Utc::now().timestamp();
+        let include_ext = self.config.include_us_extended && !self.is_index;
         let period =
             active_trading_period(self.chart.as_ref(), self.initial_quote.as_ref(), now_ts);
-        let fallback = current_market_status(self.config.include_us_extended);
+        let fallback = current_market_status(include_ext);
 
         let is_open_or_ext = match self.item.market {
             Market::Tw => {
@@ -416,9 +418,7 @@ impl DetailState {
                 } else {
                     UsPhase::Closed
                 };
-                let phase = period.map_or(fallback_phase, |tp| {
-                    tp.us_phase(now_ts, self.config.include_us_extended)
-                });
+                let phase = period.map_or(fallback_phase, |tp| tp.us_phase(now_ts, include_ext));
                 match phase {
                     UsPhase::Regular => 1,
                     UsPhase::Extended => 2,
@@ -467,6 +467,16 @@ impl DetailState {
     }
 
     fn preferred_display_name(&self) -> &str {
+        if self.is_index {
+            let trimmed = self.item.name.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+            let localized = self.lang().index_name_full(&self.item.symbol);
+            if !localized.is_empty() {
+                return localized;
+            }
+        }
         self.item.resolve_display_name(
             self.initial_quote.as_ref().map(|q| q.display_name.as_str()),
             self.chart.as_ref().map(|c| c.display_name.as_str()),
@@ -474,9 +484,12 @@ impl DetailState {
     }
 
     fn build_window_title(&self) -> String {
-        let lang = self.lang();
         let sym = self.item.symbol.to_uppercase();
         let disp_name = self.preferred_display_name();
+        if self.is_index {
+            return format_index_window_title(disp_name, &sym);
+        }
+        let lang = self.lang();
         if self.is_market_open_for_timer() {
             lang.detail_window_title(&sym, disp_name)
         } else {
@@ -489,7 +502,7 @@ impl DetailState {
             self.item.market,
             self.chart.as_ref(),
             self.initial_quote.as_ref(),
-            self.config.include_us_extended,
+            self.config.include_us_extended && !self.is_index,
             Utc::now(),
         )
     }
@@ -522,7 +535,7 @@ impl DetailState {
         self.fetch_rx = Some(rx);
 
         let item = self.item.clone();
-        let include_ext = self.config.include_us_extended;
+        let include_ext = self.config.include_us_extended && !self.is_index;
         let hwnd_num = self.hwnd as usize;
         let alive = self.alive.clone();
         let agent = shared_detail_agent();
@@ -654,8 +667,11 @@ impl DetailState {
             return None;
         }
         let plot_w = (pr.right - pr.left).max(1);
-        let axis =
-            resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
+        let axis = resolve_chart_time_axis(
+            self.item.market,
+            chart,
+            self.config.include_us_extended && !self.is_index,
+        );
         map_x_to_point_index(
             x,
             pr.left,
@@ -806,7 +822,26 @@ struct DetailVerticalLayout {
     foot_bot: i32,
 }
 
+fn format_index_window_title(display_name: &str, symbol: &str) -> String {
+    let sym = symbol.trim().to_uppercase();
+    let name = display_name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case(&sym) {
+        sym
+    } else {
+        format!("{name} ({sym})")
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn compute_detail_vertical_layout(h: i32, dpi: u32) -> DetailVerticalLayout {
+    compute_detail_vertical_layout_for_mode(h, dpi, false)
+}
+
+fn compute_detail_vertical_layout_for_mode(
+    h: i32,
+    dpi: u32,
+    is_index: bool,
+) -> DetailVerticalLayout {
     let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
     let pad = sc(14);
     let top_y = sc(12);
@@ -814,10 +849,11 @@ fn compute_detail_vertical_layout(h: i32, dpi: u32) -> DetailVerticalLayout {
     let chart_top = row2_y + sc(32);
     let footer_h = sc(24);
     let cards_gap = sc(10);
-    let ideal_cards_h = sc(146);
+    let row_count = if is_index { 2 } else { 3 };
+    let ideal_cards_h = if is_index { sc(104) } else { sc(146) };
     let min_row_h = sc(22);
-    // 卡片最小高度 = 標題與分隔線 (34) + 內容上距 (10) + 3 列最低高度 + 下內距 (8)
-    let min_cards_h = sc(34) + sc(10) + min_row_h * 3 + sc(8);
+    // 卡片最小高度 = 標題與分隔線 (34) + 內容上距 (10) + N 列最低高度 + 下內距 (8)
+    let min_cards_h = sc(34) + sc(10) + min_row_h * row_count + sc(8);
     let cards_bot = h - pad - footer_h;
     let max_chart_bottom = (cards_bot - cards_gap - min_cards_h).max(chart_top);
     let chart_bottom = (cards_bot - cards_gap - ideal_cards_h)
@@ -872,6 +908,82 @@ fn allocate_kv_cell_widths(
     (actual_lbl_w, lbl_draw_w, val_avail_w)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_kv_cell(
+    dc: HDC,
+    cell_x: i32,
+    ry: i32,
+    cell_w: i32,
+    row_h: i32,
+    raw_lbl_w: i32,
+    lbl_gap: i32,
+    min_lbl_floor: i32,
+    cell: &KvCell<'_>,
+    fonts: &DetailFonts,
+    label_col: u32,
+    tooltips: &mut Vec<KvTooltipRect>,
+) {
+    let val_fonts = [fonts.body_bold, fonts.small_bold, fonts.badge];
+    let v_std_w = measure_text_width_gdi(dc, &cell.value, fonts.body_bold);
+    let v_min_w = measure_text_width_gdi(dc, &cell.value, fonts.badge);
+    let (actual_lbl_w, lbl_draw_w, val_avail_w) =
+        allocate_kv_cell_widths(cell_w, raw_lbl_w, v_std_w, v_min_w, min_lbl_floor, lbl_gap);
+    let r_lbl = RECT {
+        left: cell_x,
+        top: ry,
+        right: cell_x + lbl_draw_w,
+        bottom: ry + row_h,
+    };
+    let r_val = RECT {
+        left: cell_x + actual_lbl_w,
+        top: ry,
+        right: cell_x + cell_w,
+        bottom: ry + row_h,
+    };
+    draw_text_rect(
+        dc,
+        cell.label,
+        &r_lbl,
+        label_col,
+        fonts.small,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    let use_compact = cell.compact_value.is_some()
+        && measure_text_width_gdi(dc, &cell.value, fonts.badge) > val_avail_w;
+    let disp_val = if use_compact {
+        cell.compact_value.as_deref().unwrap_or(&cell.value)
+    } else {
+        &cell.value
+    };
+    let truncated = draw_text_fit(
+        dc,
+        disp_val,
+        &r_val,
+        cell.color,
+        &val_fonts,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+    let label_truncated = actual_lbl_w < raw_lbl_w;
+    let tip_opt = cell.tooltip.clone().or_else(|| {
+        if use_compact || truncated || label_truncated {
+            Some(format_kv_tooltip(cell.label, &cell.value))
+        } else {
+            None
+        }
+    });
+    if let Some(tip) = tip_opt {
+        tooltips.push(KvTooltipRect {
+            rect: RECT {
+                left: cell_x,
+                top: ry,
+                right: cell_x + cell_w,
+                bottom: ry + row_h,
+            },
+            text: tip,
+        });
+    }
+}
+
 fn draw_kv_rows(
     dc: HDC,
     card: &RECT,
@@ -890,7 +1002,6 @@ fn draw_kv_rows(
     let min_col = sc(52).min(avail_total / 3).max(sc(30));
     let lbl_gap = sc(6);
     let row_h = ((card.bottom - sc(8) - start_y) / 3).max(sc(22));
-    let val_fonts = [fonts.body_bold, fonts.small_bold, fonts.badge];
 
     for (i, (c1, c2)) in rows.iter().enumerate() {
         let ry = start_y + (i as i32) * row_h;
@@ -926,64 +1037,66 @@ fn draw_kv_rows(
         for (cell_x, cell_w, raw_lbl_w, cell) in
             [(x_start, col1_w, l1_w, c1), (x2, col2_w, l2_w, c2)]
         {
-            let v_std_w = measure_text_width_gdi(dc, &cell.value, fonts.body_bold);
-            let v_min_w = measure_text_width_gdi(dc, &cell.value, fonts.badge);
-            let (actual_lbl_w, lbl_draw_w, val_avail_w) =
-                allocate_kv_cell_widths(cell_w, raw_lbl_w, v_std_w, v_min_w, sc(38), lbl_gap);
-            let r_lbl = RECT {
-                left: cell_x,
-                top: ry,
-                right: cell_x + lbl_draw_w,
-                bottom: ry + row_h,
-            };
-            let r_val = RECT {
-                left: cell_x + actual_lbl_w,
-                top: ry,
-                right: cell_x + cell_w,
-                bottom: ry + row_h,
-            };
-            draw_text_rect(
+            draw_kv_cell(
                 dc,
-                cell.label,
-                &r_lbl,
+                cell_x,
+                ry,
+                cell_w,
+                row_h,
+                raw_lbl_w,
+                lbl_gap,
+                sc(38),
+                cell,
+                fonts,
                 label_col,
-                fonts.small,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                tooltips,
             );
-            let use_compact = cell.compact_value.is_some()
-                && measure_text_width_gdi(dc, &cell.value, fonts.badge) > val_avail_w;
-            let disp_val = if use_compact {
-                cell.compact_value.as_deref().unwrap_or(&cell.value)
-            } else {
-                &cell.value
-            };
-            let truncated = draw_text_fit(
+        }
+    }
+}
+
+fn draw_kv_rows_3col(
+    dc: HDC,
+    card: &RECT,
+    start_y: i32,
+    rows: &[(KvCell<'_>, KvCell<'_>, KvCell<'_>); 2],
+    fonts: &DetailFonts,
+    label_col: u32,
+    tooltips: &mut Vec<KvTooltipRect>,
+) {
+    let sc = |px: i32| ((px as f32) * (fonts.dpi as f32) / 96.0).round() as i32;
+    let x_start = card.left + sc(14);
+    let x_end = card.right - sc(14);
+    let col_gap = sc(10);
+    let avail_total = (x_end - x_start - col_gap * 2).max(sc(90));
+    let col_w = avail_total / 3;
+    let last_col_w = avail_total - col_w * 2;
+    let lbl_gap = sc(6);
+    let row_h = ((card.bottom - sc(8) - start_y) / 2).max(sc(22));
+
+    for (i, (c1, c2, c3)) in rows.iter().enumerate() {
+        let ry = start_y + (i as i32) * row_h;
+        let cols = [
+            (x_start, col_w, c1),
+            (x_start + col_w + col_gap, col_w, c2),
+            (x_start + (col_w + col_gap) * 2, last_col_w, c3),
+        ];
+        for (cell_x, cw, cell) in cols {
+            let raw_lbl_w = measure_text_width_gdi(dc, cell.label, fonts.small) + lbl_gap;
+            draw_kv_cell(
                 dc,
-                disp_val,
-                &r_val,
-                cell.color,
-                &val_fonts,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                cell_x,
+                ry,
+                cw,
+                row_h,
+                raw_lbl_w,
+                lbl_gap,
+                sc(38),
+                cell,
+                fonts,
+                label_col,
+                tooltips,
             );
-            let label_truncated = actual_lbl_w < raw_lbl_w;
-            let tip_opt = cell.tooltip.clone().or_else(|| {
-                if use_compact || truncated || label_truncated {
-                    Some(format_kv_tooltip(cell.label, &cell.value))
-                } else {
-                    None
-                }
-            });
-            if let Some(tip) = tip_opt {
-                tooltips.push(KvTooltipRect {
-                    rect: RECT {
-                        left: cell_x,
-                        top: ry,
-                        right: cell_x + cell_w,
-                        bottom: ry + row_h,
-                    },
-                    text: tip,
-                });
-            }
         }
     }
 }
@@ -1289,7 +1402,24 @@ unsafe extern "system" fn detail_wndproc(
                 let sync_action = {
                     let mut st = state_rc.borrow_mut();
                     let key = st.item.key();
-                    if let Some(updated_item) = new_cfg.watchlist.iter().find(|w| w.key() == key) {
+                    if st.is_index {
+                        let dark_changed = st.config.dark_mode != new_cfg.dark_mode;
+                        let new_dark = new_cfg.dark_mode;
+                        let new_lang = resolve_lang(new_cfg.language);
+                        if new_lang != st.fonts.lang {
+                            let dpi = st.fonts.dpi;
+                            st.fonts.destroy();
+                            st.fonts = DetailFonts::new(dpi, new_lang);
+                        }
+                        let localized_name = new_lang.index_name_full(&st.item.symbol);
+                        if !localized_name.is_empty() {
+                            st.item.name = localized_name.to_string();
+                        }
+                        st.config = new_cfg;
+                        Some((dark_changed, new_dark, false))
+                    } else if let Some(updated_item) =
+                        new_cfg.watchlist.iter().find(|w| w.key() == key)
+                    {
                         let dark_changed = st.config.dark_mode != new_cfg.dark_mode;
                         let new_dark = new_cfg.dark_mode;
                         let ext_changed = st.item.market == Market::Us
@@ -1437,6 +1567,11 @@ unsafe extern "system" fn detail_wndproc(
                         let sym = sanitize_symbol(&st.item.symbol);
                         if sym.is_empty() {
                             None
+                        } else if st.is_index {
+                            let ysym = crate::config::find_market_index(&st.item.symbol)
+                                .map_or(sym.as_str(), |s| s.yahoo_symbol);
+                            let encoded = crate::quote::url_encode_component(ysym);
+                            Some(format!("https://finance.yahoo.com/quote/{encoded}"))
                         } else {
                             let encoded = crate::quote::url_encode_component(&sym);
                             Some(match st.item.market {
@@ -1451,10 +1586,10 @@ unsafe extern "system" fn detail_wndproc(
                         open_url_in_browser(&url);
                     }
                 }
-                Some(DetailHitTarget::EditPosition) => {
+                Some(DetailHitTarget::EditPosition) if !state_rc.borrow().is_index => {
                     trigger_edit_position(hwnd, &state_rc);
                 }
-                None => {}
+                Some(DetailHitTarget::EditPosition) | None => {}
             }
             0
         }
@@ -1469,7 +1604,9 @@ unsafe extern "system" fn detail_wndproc(
                     return 0;
                 }
                 VK_E => {
-                    trigger_edit_position(hwnd, &state_rc);
+                    if !state_rc.borrow().is_index {
+                        trigger_edit_position(hwnd, &state_rc);
+                    }
                     return 0;
                 }
                 _ => {}
@@ -1513,6 +1650,41 @@ pub fn open_stock_detail_window(
     item: StockItem,
     initial_quote: Option<QuoteData>,
     config: AppConfig,
+) {
+    open_detail_window_inner(owner, item_idx, item, initial_quote, config, false);
+}
+
+/// 開啟（或喚醒既有）唯讀大盤指數分時走勢子視窗（共用上限 6 窗與同鍵自動喚醒）
+#[allow(dead_code)]
+pub fn open_index_detail_window(
+    parent_hwnd: HWND,
+    spec: &'static crate::config::MarketIndexSpec,
+    display_name: String,
+    initial_quote: Option<QuoteData>,
+    config: AppConfig,
+) {
+    let lang = resolve_lang(config.language);
+    let effective_name = if display_name.trim().is_empty() {
+        let localized = lang.index_name_full(spec.id);
+        if localized.is_empty() {
+            spec.id.to_string()
+        } else {
+            localized.to_string()
+        }
+    } else {
+        display_name
+    };
+    let item = spec.to_stock_item(&effective_name);
+    open_detail_window_inner(parent_hwnd, 0, item, initial_quote, config, true);
+}
+
+fn open_detail_window_inner(
+    owner: HWND,
+    item_idx: usize,
+    item: StockItem,
+    initial_quote: Option<QuoteData>,
+    config: AppConfig,
+    is_index: bool,
 ) {
     let stock_key = item.key();
 
@@ -1607,9 +1779,11 @@ pub fn open_stock_detail_window(
         let owner_dpi = GetDpiForWindow(owner).max(96);
         let sc = |px: i32| ((px as f32) * (owner_dpi as f32) / 96.0).round() as i32;
         let (wa_x, wa_y, wa_w, wa_h) = monitor_work_area(owner);
-        // 依所在螢幕可用工作區（扣除工作列）自動限制初始尺寸，避免低解析度螢幕被工作列遮蔽
-        let w = sc(700).min((wa_w - sc(24)).max(sc(480)));
-        let h = sc(580).min((wa_h - sc(24)).max(sc(380)));
+        // 依所在螢幕可用工作區（扣除工作列）自動限制初始尺寸，避免低解析度或高 DPI 螢幕溢出工作區
+        let max_w = (wa_w - sc(24)).max(sc(480).min(wa_w)).min(wa_w);
+        let max_h = (wa_h - sc(24)).max(sc(380).min(wa_h)).min(wa_h);
+        let w = sc(700).min(max_w);
+        let h = sc(580).min(max_h);
         // 多視窗採階梯式錯開排列並限制於所在螢幕工作區範圍內，避免完全重疊
         let cascade = ((open_count % MAX_OPEN_DETAIL_WINDOWS) as i32) * sc(28);
         let base_x = wa_x + ((wa_w - w) / 2).max(0) - sc(40);
@@ -1620,11 +1794,16 @@ pub fn open_stock_detail_window(
         let y = (base_y + cascade).clamp(wa_y, max_y);
 
         let lang = resolve_lang(config.language);
-        let disp_name = initial_quote
-            .as_ref()
-            .map(|q| q.display_name.as_str())
-            .unwrap_or(&item.name);
-        let title_w = to_wide(&lang.detail_window_title(&item.symbol.to_uppercase(), disp_name));
+        let title_str = if is_index {
+            format_index_window_title(&item.name, &item.symbol)
+        } else {
+            let disp_name = initial_quote
+                .as_ref()
+                .map(|q| q.display_name.as_str())
+                .unwrap_or(&item.name);
+            lang.detail_window_title(&item.symbol.to_uppercase(), disp_name)
+        };
+        let title_w = to_wide(&title_str);
 
         let hwnd = CreateWindowExW(
             0,
@@ -1692,6 +1871,7 @@ pub fn open_stock_detail_window(
             owner_hwnd: owner,
             item_idx,
             item,
+            is_index,
             config,
             initial_quote,
             chart: cached_chart,
@@ -1745,3 +1925,136 @@ pub fn open_stock_detail_window(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC};
+
+    #[test]
+    fn index_window_title_formats_name_and_symbol() {
+        assert_eq!(
+            format_index_window_title("加權指數", "^twii"),
+            "加權指數 (^TWII)"
+        );
+        assert_eq!(
+            format_index_window_title("S&P 500", "^GSPC"),
+            "S&P 500 (^GSPC)"
+        );
+        assert_eq!(format_index_window_title("", "^SOX"), "^SOX");
+        assert_eq!(format_index_window_title("^DJI", "^dji"), "^DJI");
+    }
+
+    #[test]
+    fn index_vertical_layout_expands_chart_and_fits_all_dpis() {
+        for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
+            let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+            for &logical_h in &[328i32, 360, 380, 400, 460, 580] {
+                let h = sc(logical_h);
+                let stock_l = compute_detail_vertical_layout_for_mode(h, dpi, false);
+                let idx_l = compute_detail_vertical_layout_for_mode(h, dpi, true);
+                let cards_h = idx_l.cards_bot - idx_l.cards_top;
+                assert!(
+                    cards_h >= idx_l.min_cards_h,
+                    "dpi={dpi} logical_h={logical_h}: cards_h ({cards_h}) < min_cards_h ({})",
+                    idx_l.min_cards_h
+                );
+                let start_y = idx_l.cards_top + sc(34) + sc(10);
+                let row_h = ((idx_l.cards_bot - sc(8) - start_y) / 2).max(sc(22));
+                let second_row_bot = start_y + row_h * 2;
+                assert!(
+                    second_row_bot <= idx_l.cards_bot - sc(8),
+                    "dpi={dpi} logical_h={logical_h}: second_row_bot ({second_row_bot}) overflows card bottom ({})",
+                    idx_l.cards_bot - sc(8)
+                );
+                assert!(idx_l.cards_bot < idx_l.foot_top);
+                assert!(idx_l.chart_bottom < idx_l.cards_top);
+                assert!(idx_l.total_plot_h > 0);
+                assert!(idx_l.line_b > idx_l.plot_t);
+                assert!(idx_l.vol_b > idx_l.vol_t);
+                assert!(idx_l.vol_t > idx_l.line_b);
+                assert!(
+                    idx_l.chart_bottom > stock_l.chart_bottom,
+                    "dpi={dpi} logical_h={logical_h}: index chart_bottom ({}) should exceed stock ({})",
+                    idx_l.chart_bottom,
+                    stock_l.chart_bottom
+                );
+            }
+            let tiny = compute_detail_vertical_layout_for_mode(sc(200), dpi, true);
+            assert!(tiny.total_plot_h > 0);
+            assert!(tiny.line_b > tiny.plot_t);
+            assert!(tiny.vol_b >= tiny.vol_t);
+        }
+    }
+
+    #[test]
+    fn index_readonly_badge_and_3col_card_fit_across_dpi_and_langs() {
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            let dc = CreateCompatibleDC(screen_dc);
+            let langs = [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja];
+            let dpis = [96u32, 120, 144, 168, 192, 240, 288];
+            for &dpi in &dpis {
+                let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+                let min_win_w = sc(560);
+                let pad = sc(14);
+                for &lang in &langs {
+                    let fonts = DetailFonts::new(dpi, lang);
+                    let web_w = pill_width_for_text(
+                        dc,
+                        lang.btn_web_link(),
+                        fonts.small_bold,
+                        sc(18),
+                        sc(58),
+                    );
+                    let rx =
+                        min_win_w - pad - web_w - sc(6) - sc(30) - sc(8) - sc(36) * 3 - sc(4) * 2;
+                    let lx = pad + sc(30) + sc(8);
+                    let title_max_r = (rx - sc(10)).max(lx + sc(80));
+                    let ro_txt = lang.index_readonly_badge();
+                    let ro_w = pill_width_for_text(dc, ro_txt, fonts.badge, sc(14), sc(42));
+                    let ro_meas = measure_text_width_gdi(dc, ro_txt, fonts.badge);
+                    assert!(
+                        ro_w >= ro_meas + sc(6),
+                        "dpi={dpi} lang={lang:?}: ro_w={ro_w} < measured={ro_meas}"
+                    );
+                    let avail_for_title = title_max_r - lx - ro_w - sc(6);
+                    assert!(
+                        avail_for_title >= sc(80),
+                        "dpi={dpi} lang={lang:?}: title width too cramped ({avail_for_title})"
+                    );
+
+                    // 3 欄全寬當日行情卡片在最小視窗寬下不應壓縮核心數值
+                    let full_card = RECT {
+                        left: pad,
+                        top: 0,
+                        right: min_win_w - pad,
+                        bottom: sc(104),
+                    };
+                    let rows = [
+                        (
+                            KvCell::new(lang.lbl_open_price(), "42,589.12".to_string(), 0),
+                            KvCell::new(lang.lbl_high_price(), "42,710.50".to_string(), 0),
+                            KvCell::new(lang.volume(), "3.21B".to_string(), 0),
+                        ),
+                        (
+                            KvCell::new(lang.lbl_prev_close_price(), "42,400.00".to_string(), 0),
+                            KvCell::new(lang.lbl_low_price(), "42,350.00".to_string(), 0),
+                            KvCell::new(lang.lbl_amplitude(), "0.85%".to_string(), 0),
+                        ),
+                    ];
+                    let mut tooltips = Vec::new();
+                    draw_kv_rows_3col(dc, &full_card, sc(44), &rows, &fonts, 0, &mut tooltips);
+                    let cell_w = ((full_card.right - full_card.left) - sc(28) - sc(20)) / 3;
+                    let val_w = measure_text_width_gdi(dc, "42,589.12", fonts.body_bold);
+                    assert!(
+                        cell_w > val_w + sc(30),
+                        "dpi={dpi} lang={lang:?}: 3-col cell_w={cell_w} too narrow for value={val_w}"
+                    );
+                }
+            }
+            DeleteDC(dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+        }
+    }
+}

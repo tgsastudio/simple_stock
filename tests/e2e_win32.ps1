@@ -310,7 +310,7 @@ try {
     $dpi = $c.DPI
     $sc = { param($px) [int][Math]::Round($px * $dpi / 96.0) }
     $cardX = [int]($c.W / 2)
-    $cardY = & $sc 120
+    $cardY = & $sc 168
     [void][E2EFull.U32]::PostMessageW($main, 0x0203, [IntPtr]1, (MakeLParam $cardX $cardY)) # WM_LBUTTONDBLCLK
     $epDlg = Wait-Window "StockTW_EditPosDlg_v2" 4000
     if ($epDlg -eq [IntPtr]::Zero) { throw "FAIL: Edit Position dialog did not open!" }
@@ -494,6 +494,42 @@ try {
     [void][E2EFull.U32]::PostMessageW($det1, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) # VK_ESCAPE
     if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000)) { throw "FAIL: Detail window did not close on Esc!" }
     Write-Host "[PASS] 8b. Keyboard navigation & Detail window lifecycle (open, single-wake, Esc close) verified"
+
+    # 8b2. 跨分頁大盤開關排列組合（美股關閉 -> 切台股 -> 台股開啟 -> 點大盤開唯讀走勢視窗 -> 浮動模式切換組別）
+    $idxToggleX = $c.W - (& $sc 24)
+    ClickAt $main (& $sc 80) $filterY    # 切到美股分頁
+    Start-Sleep -Milliseconds 200
+    ClickAt $main $idxToggleX $filterY   # 在美股分頁關閉大盤
+    Start-Sleep -Milliseconds 250
+    ClickAt $main (& $sc 30) $filterY    # 切回台股分頁（大盤目前關閉）
+    Start-Sleep -Milliseconds 250
+    ClickAt $main $idxToggleX $filterY   # 在台股分頁重新開啟大盤（驗證跨頁不卡死並即時補抓）
+    Start-Sleep -Milliseconds 600
+    $idxCardY = $filterY + (& $sc 34)
+    ClickAt $main (& $sc 80) $idxCardY
+    $idxDet = Wait-Window "StockTW_DetailWindow_v1" 4000
+    if ($idxDet -eq [IntPtr]::Zero) { throw "FAIL: Market index detail window did not open!" }
+    Start-Sleep -Milliseconds 150
+    [void][E2EFull.U32]::PostMessageW($idxDet, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E must be ignored on index
+    Start-Sleep -Milliseconds 200
+    if ([E2EFull.U32]::FindWindowW("StockTW_EditPosDlg_v2", [NullString]::Value) -ne [IntPtr]::Zero) {
+        throw "FAIL: Edit Position dialog opened on read-only market index!"
+    }
+    [void][E2EFull.U32]::PostMessageW($idxDet, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) # VK_ESCAPE
+    if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000)) { throw "FAIL: Index detail window did not close on Esc!" }
+    # 切到美股分頁點擊大盤格確認同樣可開啟唯讀走勢視窗
+    ClickAt $main (& $sc 80) $filterY
+    Start-Sleep -Milliseconds 400
+    ClickAt $main (& $sc 80) $idxCardY
+    $usIdxDet = Wait-Window "StockTW_DetailWindow_v1" 4000
+    if ($usIdxDet -eq [IntPtr]::Zero) { throw "FAIL: US Market index detail window did not open!" }
+    [void][E2EFull.U32]::PostMessageW($usIdxDet, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero)
+    if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000)) { throw "FAIL: US Index detail window did not close on Esc!" }
+    ClickAt $main (& $sc 30) $filterY    # 切回台股分頁供後續 8c 測試
+    Start-Sleep -Milliseconds 200
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) # VK_DOWN -> 恢復卡片 0 鍵盤焦點
+    Start-Sleep -Milliseconds 120
+    Write-Host "[PASS] 8b2. Cross-tab index toggle (US OFF -> TW ON -> TW/US read-only index charts) verified"
 
     # 8c. 未儲存變更提示（Dirty Guard）與鍵盤刪除確認（取消保留 -> 確認刪除）
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E -> Edit Position

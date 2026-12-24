@@ -226,6 +226,104 @@ pub fn default_fx_watchlist() -> Vec<FxPair> {
     ]
 }
 
+fn default_show_market_indices() -> bool {
+    true
+}
+
+/// 靜態市場大盤指數定義
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketIndexSpec {
+    pub id: &'static str,
+    pub market: Market,
+    pub cnyes_symbol: Option<&'static str>,
+    pub mis_channel: Option<&'static str>,
+    pub mis_code: Option<&'static str>,
+    pub yahoo_symbol: &'static str,
+}
+
+pub const TW_MARKET_INDICES: &[MarketIndexSpec] = &[
+    MarketIndexSpec {
+        id: "^TWII",
+        market: Market::Tw,
+        cnyes_symbol: Some("TWS:TSE01:INDEX"),
+        mis_channel: Some("tse_t00.tw"),
+        mis_code: Some("t00"),
+        yahoo_symbol: "^TWII",
+    },
+    MarketIndexSpec {
+        id: "^TWOII",
+        market: Market::Tw,
+        cnyes_symbol: Some("TWS:OTC01:INDEX"),
+        mis_channel: Some("otc_o00.tw"),
+        mis_code: Some("o00"),
+        yahoo_symbol: "^TWOII",
+    },
+];
+
+pub const US_MARKET_INDICES: &[MarketIndexSpec] = &[
+    MarketIndexSpec {
+        id: "^GSPC",
+        market: Market::Us,
+        cnyes_symbol: Some("GI:INX:INDEX"),
+        mis_channel: None,
+        mis_code: None,
+        yahoo_symbol: "^GSPC",
+    },
+    MarketIndexSpec {
+        id: "^IXIC",
+        market: Market::Us,
+        cnyes_symbol: Some("GI:IXIC:INDEX"),
+        mis_channel: None,
+        mis_code: None,
+        yahoo_symbol: "^IXIC",
+    },
+    MarketIndexSpec {
+        id: "^DJI",
+        market: Market::Us,
+        cnyes_symbol: Some("GI:DJI:INDEX"),
+        mis_channel: None,
+        mis_code: None,
+        yahoo_symbol: "^DJI",
+    },
+    MarketIndexSpec {
+        id: "^SOX",
+        market: Market::Us,
+        cnyes_symbol: Some("GI:SOX:INDEX"),
+        mis_channel: None,
+        mis_code: None,
+        yahoo_symbol: "^SOX",
+    },
+];
+
+#[allow(dead_code)]
+pub fn market_indices(market: Market) -> &'static [MarketIndexSpec] {
+    match market {
+        Market::Tw => TW_MARKET_INDICES,
+        Market::Us => US_MARKET_INDICES,
+    }
+}
+
+pub fn find_market_index(id: &str) -> Option<&'static MarketIndexSpec> {
+    let trimmed = id.trim();
+    TW_MARKET_INDICES
+        .iter()
+        .chain(US_MARKET_INDICES.iter())
+        .find(|spec| spec.id.eq_ignore_ascii_case(trimmed))
+}
+
+impl MarketIndexSpec {
+    #[allow(clippy::wrong_self_convention)]
+    pub fn to_stock_item(&self, display_name: &str) -> StockItem {
+        StockItem {
+            symbol: self.id.to_string(),
+            name: display_name.to_string(),
+            market: self.market,
+            shares: 0.0,
+            avg_cost: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortDisplay {
     Custom,
@@ -282,6 +380,8 @@ pub struct AppConfig {
     pub loss_alert_pct: f64,
     #[serde(default = "default_fx_watchlist")]
     pub fx_watchlist: Vec<FxPair>,
+    #[serde(default = "default_show_market_indices")]
+    pub show_market_indices: bool,
     #[serde(skip)]
     pub(crate) skip_save_on_unbacked: bool,
     #[serde(skip)]
@@ -353,6 +453,7 @@ impl Default for AppConfig {
             last_update_check: 0,
             loss_alert_pct: 7.0,
             fx_watchlist: default_fx_watchlist(),
+            show_market_indices: true,
             skip_save_on_unbacked: false,
             load_issue: None,
         }
@@ -1053,5 +1154,45 @@ mod tests {
         assert_eq!(fs::read(&dat_path).unwrap(), b"not-valid-dpapi");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_market_indices_defaults_true_and_market_index_lookup() {
+        let json = r#"{"dark_mode": false}"#;
+        let cfg: AppConfig = serde_json::from_str(json).expect("legacy json parse failed");
+        assert!(cfg.show_market_indices);
+        assert!(AppConfig::default().show_market_indices);
+
+        let tw_indices = market_indices(Market::Tw);
+        assert_eq!(tw_indices.len(), 2);
+        assert_eq!(tw_indices[0].id, "^TWII");
+        assert_eq!(tw_indices[0].cnyes_symbol, Some("TWS:TSE01:INDEX"));
+        assert_eq!(tw_indices[0].mis_channel, Some("tse_t00.tw"));
+        assert_eq!(tw_indices[0].mis_code, Some("t00"));
+        assert_eq!(tw_indices[1].id, "^TWOII");
+
+        let us_indices = market_indices(Market::Us);
+        assert_eq!(us_indices.len(), 4);
+        assert_eq!(
+            us_indices.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["^GSPC", "^IXIC", "^DJI", "^SOX"]
+        );
+
+        assert_eq!(find_market_index("^twii").map(|s| s.id), Some("^TWII"));
+        assert_eq!(find_market_index("^Twoii").map(|s| s.id), Some("^TWOII"));
+        assert_eq!(find_market_index(" ^gspc ").map(|s| s.id), Some("^GSPC"));
+        assert_eq!(
+            find_market_index("^SOX").map(|s| s.yahoo_symbol),
+            Some("^SOX")
+        );
+        assert_eq!(find_market_index("2330"), None);
+
+        let spec = find_market_index("^TWII").unwrap();
+        let item = spec.to_stock_item("加權指數");
+        assert_eq!(item.symbol, "^TWII");
+        assert_eq!(item.name, "加權指數");
+        assert_eq!(item.market, Market::Tw);
+        assert_eq!(item.shares, 0.0);
+        assert_eq!(item.avg_cost, 0.0);
     }
 }

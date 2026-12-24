@@ -593,6 +593,107 @@ impl AppState {
                 fx += tab_w + self.sc(4);
             }
 
+            if self.config.market_filter != MarketFilter::FxOnly {
+                let sw_w = self.sc(24);
+                let sw_h = self.sc(12);
+                let lbl = lang.toggle_market_indices();
+                let lbl_w = measure_text_width_gdi(mem_dc, lbl, self.fonts.xs);
+                let gap = self.sc(4);
+                let right_edge = ctx.width - pad;
+                let sw_right = right_edge - self.sc(3);
+                let sw_left = sw_right - sw_w;
+                let lbl_right = sw_left - gap;
+                let lbl_left = lbl_right - lbl_w;
+                let toggle_left = lbl_left - self.sc(3);
+
+                if toggle_left > fx + self.sc(4) {
+                    let toggle_r = RECT {
+                        left: toggle_left,
+                        top: y,
+                        right: right_edge,
+                        bottom: y + bar_h,
+                    };
+                    if hover_target == Some(HitTarget::ToggleMarketIndices) {
+                        draw_round_box(mem_dc, &toggle_r, pill_hover, pill_hover, self.sc(5));
+                    }
+
+                    let is_on = self.config.show_market_indices;
+                    let (lbl_col, track_bg, track_bd, knob_col) = match (dark, is_on) {
+                        (true, true) => (
+                            rgb(166, 176, 194),
+                            rgb(64, 96, 138),
+                            rgb(86, 122, 168),
+                            rgb(222, 232, 246),
+                        ),
+                        (true, false) => (
+                            rgb(115, 124, 140),
+                            rgb(40, 48, 62),
+                            rgb(62, 72, 90),
+                            rgb(136, 146, 164),
+                        ),
+                        (false, true) => (
+                            rgb(71, 85, 105),
+                            rgb(148, 176, 214),
+                            rgb(116, 148, 192),
+                            rgb(255, 255, 255),
+                        ),
+                        (false, false) => (
+                            rgb(130, 140, 155),
+                            rgb(203, 213, 225),
+                            rgb(176, 188, 204),
+                            rgb(248, 250, 252),
+                        ),
+                    };
+
+                    let lbl_r = RECT {
+                        left: lbl_left,
+                        top: y,
+                        right: lbl_right,
+                        bottom: y + bar_h,
+                    };
+                    draw_text(
+                        mem_dc,
+                        lbl,
+                        &lbl_r,
+                        self.fonts.xs,
+                        lbl_col,
+                        DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                    );
+
+                    let sw_top = y + (bar_h - sw_h) / 2;
+                    let sw_r = RECT {
+                        left: sw_left,
+                        top: sw_top,
+                        right: sw_right,
+                        bottom: sw_top + sw_h,
+                    };
+                    draw_round_box(mem_dc, &sw_r, track_bg, track_bd, sw_h);
+
+                    let knob_d = (sw_h - self.sc(4)).max(4);
+                    let inset = ((sw_h - knob_d) / 2).max(1);
+                    let knob_t = sw_r.top + (sw_h - knob_d) / 2;
+                    let knob_l = if is_on {
+                        sw_r.right - inset - knob_d
+                    } else {
+                        sw_r.left + inset
+                    };
+                    let knob_br = CreateSolidBrush(knob_col);
+                    let knob_pen = CreatePen(PS_SOLID, 1, knob_col);
+                    let old_b = SelectObject(mem_dc, knob_br as _);
+                    let old_p = SelectObject(mem_dc, knob_pen as _);
+                    Ellipse(mem_dc, knob_l, knob_t, knob_l + knob_d, knob_t + knob_d);
+                    SelectObject(mem_dc, old_b);
+                    SelectObject(mem_dc, old_p);
+                    DeleteObject(knob_br as _);
+                    DeleteObject(knob_pen as _);
+
+                    hits.push(HitRect {
+                        rect: toggle_r,
+                        target: HitTarget::ToggleMarketIndices,
+                    });
+                }
+            }
+
             let mut y = y;
             y += bar_h + self.sc(6);
 
@@ -602,10 +703,367 @@ impl AppState {
                     y = self.paint_fx_converter_bar(ctx, y, hits);
                 }
             } else {
+                if self.config.show_market_indices {
+                    y = self.paint_market_indices_bar(ctx, y, hits);
+                }
                 // 總收益摘要列（依目前分頁獨立顯示 TWD 或 USD）
                 y = self.paint_summary_bar(ctx, y);
             }
             y
+        }
+    }
+
+    /// 繪製台股／美股大盤指數列（標準模式為網格卡片，浮動模式為單行精簡圓角條），回傳更新後的 y 游標
+    pub(super) fn paint_market_indices_bar(
+        &self,
+        ctx: &PaintCtx,
+        y: i32,
+        hits: &mut Vec<HitRect>,
+    ) -> i32 {
+        unsafe {
+            let market = match self.config.market_filter {
+                MarketFilter::TwOnly => Market::Tw,
+                MarketFilter::UsOnly => Market::Us,
+                MarketFilter::FxOnly => return y,
+            };
+            let specs = market_indices(market);
+            if specs.is_empty() {
+                return y;
+            }
+
+            let mem_dc = ctx.mem_dc;
+            let width = ctx.width;
+            let pad = ctx.pad;
+            let lang = ctx.lang;
+            let hover_target = ctx.hover_target;
+            let card_col = ctx.card_col;
+            let card_hover = ctx.card_hover;
+            let card_border = ctx.card_border;
+            let divider_col = ctx.divider_col;
+            let text_primary = ctx.text_primary;
+            let text_muted = ctx.text_muted;
+            let pill_hover = ctx.pill_hover;
+            let accent_blue = ctx.accent_blue;
+
+            if !ctx.is_compact {
+                let cell_h = self.sc(38);
+                let gap_x = self.sc(6);
+                let gap_y = self.sc(5);
+                let total_w = (width - pad * 2).max(1);
+                let cell_w = (total_w - gap_x) / 2;
+
+                for (i, spec) in specs.iter().enumerate() {
+                    let row = (i / 2) as i32;
+                    let col = (i % 2) as i32;
+                    let cx = if col == 0 { pad } else { pad + cell_w + gap_x };
+                    let cr_right = if col == 0 { pad + cell_w } else { width - pad };
+                    let cy = y + row * (cell_h + gap_y);
+                    let cell_r = RECT {
+                        left: cx,
+                        top: cy,
+                        right: cr_right,
+                        bottom: cy + cell_h,
+                    };
+                    let is_hov = hover_target == Some(HitTarget::MarketIndex(i));
+                    draw_round_box(
+                        mem_dc,
+                        &cell_r,
+                        if is_hov { card_hover } else { card_col },
+                        if is_hov { accent_blue } else { card_border },
+                        self.sc(6),
+                    );
+                    hits.push(HitRect {
+                        rect: cell_r,
+                        target: HitTarget::MarketIndex(i),
+                    });
+
+                    let inner_pad = self.sc(8);
+                    let inner_l = cell_r.left + inner_pad;
+                    let inner_r = (cell_r.right - inner_pad).max(inner_l);
+                    let row1_top = cell_r.top + self.sc(1);
+                    let row1_bot = row1_top + self.sc(19);
+                    let row2_top = row1_bot;
+                    let row2_bot = (row2_top + self.sc(17)).min(cell_r.bottom - self.sc(1));
+
+                    let q_opt = self.indices.get(spec.id);
+                    let (price_str, val_col) = if let Some(q) = q_opt
+                        && q.price.is_finite()
+                    {
+                        let col = if q.change.abs() < 1e-6 {
+                            text_muted
+                        } else {
+                            self.price_color(market, q.change)
+                        };
+                        (format_number(q.price, 2), col)
+                    } else {
+                        ("--".to_string(), text_muted)
+                    };
+
+                    let inner_w = (inner_r - inner_l).max(0);
+                    let price_fonts = [self.fonts.body, self.fonts.small, self.fonts.xs];
+                    let max_price_w = (inner_w - self.sc(24)).max(inner_w / 2);
+                    let price_w = fit_text_width(mem_dc, &price_str, &price_fonts, max_price_w);
+                    let price_r = RECT {
+                        left: (inner_r - price_w).max(inner_l),
+                        top: row1_top,
+                        right: inner_r,
+                        bottom: row1_bot,
+                    };
+                    draw_text_fit(
+                        mem_dc,
+                        &price_str,
+                        &price_r,
+                        val_col,
+                        &price_fonts,
+                        DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                    );
+
+                    let name_r = RECT {
+                        left: inner_l,
+                        top: row1_top,
+                        right: (price_r.left - self.sc(4)).max(inner_l),
+                        bottom: row1_bot,
+                    };
+                    draw_text(
+                        mem_dc,
+                        lang.index_name_full(spec.id),
+                        &name_r,
+                        self.fonts.small,
+                        text_primary,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                    );
+
+                    let row2_r = RECT {
+                        left: inner_l,
+                        top: row2_top,
+                        right: inner_r,
+                        bottom: row2_bot,
+                    };
+                    if let Some(q) = q_opt
+                        && q.price.is_finite()
+                        && q.change.is_finite()
+                    {
+                        let (full_chg, short_chg, chg_col) = if q.change.abs() < 1e-6 {
+                            ("0.00 (0.00%)".to_string(), "0.00%".to_string(), text_muted)
+                        } else {
+                            let pct = norm_zero_pct(q.change_percent);
+                            let pct_sign = if pct > 0.0 { "+" } else { "" };
+                            let (arrow, chg_sign) = if q.change > 0.0 {
+                                ("▲ ", "+")
+                            } else {
+                                ("▼ ", "")
+                            };
+                            (
+                                format!(
+                                    "{arrow}{chg_sign}{} ({pct_sign}{pct:.2}%)",
+                                    format_number(q.change, 2)
+                                ),
+                                format!("{arrow}{pct_sign}{pct:.2}%"),
+                                self.price_color(market, q.change),
+                            )
+                        };
+                        let avail_w = (row2_r.right - row2_r.left).max(0);
+                        let chg_txt = if measure_text_width_gdi(mem_dc, &full_chg, self.fonts.xs)
+                            <= avail_w
+                        {
+                            &full_chg
+                        } else {
+                            &short_chg
+                        };
+                        draw_text_fit(
+                            mem_dc,
+                            chg_txt,
+                            &row2_r,
+                            chg_col,
+                            &[self.fonts.xs],
+                            DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                        );
+                    } else {
+                        draw_text(
+                            mem_dc,
+                            "--",
+                            &row2_r,
+                            self.fonts.xs,
+                            text_muted,
+                            DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                        );
+                    }
+                }
+
+                let rows = specs.len().div_ceil(2) as i32;
+                return y + rows * cell_h + (rows - 1).max(0) * gap_y + self.sc(6);
+            }
+
+            // 浮動模式：單行精簡圓角條
+            let bar_h = self.sc(24);
+            let bar_r = RECT {
+                left: pad,
+                top: y,
+                right: width - pad,
+                bottom: y + bar_h,
+            };
+            draw_round_box(mem_dc, &bar_r, card_col, card_border, self.sc(6));
+
+            let has_pager = specs.len() > 2;
+            let pager_w = if has_pager { self.sc(18) } else { 0 };
+            let content_right = bar_r.right - pager_w;
+
+            let start = if has_pager {
+                (self.floating_us_index_page % 2) * 2
+            } else {
+                0
+            };
+            let end = (start + 2).min(specs.len());
+            let visible_count = end.saturating_sub(start);
+            let content_w = (content_right - bar_r.left).max(1);
+            let mid_x = bar_r.left + content_w / 2;
+
+            for (slot, spec) in specs[start..end].iter().enumerate() {
+                let actual_idx = start + slot;
+                let (slot_l, slot_r) = if visible_count == 1 {
+                    (bar_r.left, content_right)
+                } else if slot == 0 {
+                    (bar_r.left, mid_x)
+                } else {
+                    (mid_x, content_right)
+                };
+
+                let hit_r = RECT {
+                    left: slot_l,
+                    top: bar_r.top,
+                    right: slot_r,
+                    bottom: bar_r.bottom,
+                };
+                if hover_target == Some(HitTarget::MarketIndex(actual_idx)) {
+                    let hov_r = RECT {
+                        left: slot_l + 1,
+                        top: bar_r.top + 1,
+                        right: slot_r - 1,
+                        bottom: bar_r.bottom - 1,
+                    };
+                    draw_round_box(mem_dc, &hov_r, card_hover, card_hover, self.sc(5));
+                }
+                hits.push(HitRect {
+                    rect: hit_r,
+                    target: HitTarget::MarketIndex(actual_idx),
+                });
+
+                let inner_pad = self.sc(6);
+                let cell_l = slot_l + inner_pad;
+                let cell_r = (slot_r - inner_pad).max(cell_l);
+                let avail_w = (cell_r - cell_l).max(0);
+                let short_name = lang.index_name_short(spec.id);
+                let name_w = measure_text_width_gdi(mem_dc, short_name, self.fonts.xs);
+                let gap = self.sc(4);
+
+                let (val_str, val_col) = if let Some(q) = self.indices.get(spec.id) {
+                    let col = if q.change.abs() < 1e-6 {
+                        text_muted
+                    } else {
+                        self.price_color(market, q.change)
+                    };
+                    let pct = norm_zero_pct(q.change_percent);
+                    let pct_sign = if pct > 0.0 { "+" } else { "" };
+                    let pct_only = format!("{pct_sign}{pct:.2}%");
+                    let full_val = if q.price.is_finite() {
+                        format!("{} {pct_only}", format_number(q.price, 0))
+                    } else {
+                        pct_only.clone()
+                    };
+                    let full_w = measure_text_width_gdi(mem_dc, &full_val, self.fonts.xs);
+                    if name_w + gap + full_w <= avail_w {
+                        (full_val, col)
+                    } else {
+                        (pct_only, col)
+                    }
+                } else {
+                    ("--".to_string(), text_muted)
+                };
+
+                let max_val_w = (avail_w - self.sc(20)).max(avail_w / 2);
+                let val_w = fit_text_width(mem_dc, &val_str, &[self.fonts.xs], max_val_w);
+                let val_r = RECT {
+                    left: (cell_r - val_w).max(cell_l),
+                    top: bar_r.top,
+                    right: cell_r,
+                    bottom: bar_r.bottom,
+                };
+                draw_text_fit(
+                    mem_dc,
+                    &val_str,
+                    &val_r,
+                    val_col,
+                    &[self.fonts.xs],
+                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+                );
+
+                let name_r = RECT {
+                    left: cell_l,
+                    top: bar_r.top,
+                    right: (val_r.left - gap).max(cell_l),
+                    bottom: bar_r.bottom,
+                };
+                draw_text(
+                    mem_dc,
+                    short_name,
+                    &name_r,
+                    self.fonts.xs,
+                    text_primary,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                );
+            }
+
+            let div_pen = CreatePen(PS_SOLID, 1, divider_col);
+            let old_p = SelectObject(mem_dc, div_pen as _);
+            let div_top = bar_r.top + self.sc(4);
+            let div_bot = bar_r.bottom - self.sc(4);
+            if visible_count == 2 {
+                MoveToEx(mem_dc, mid_x, div_top, ptr::null_mut());
+                LineTo(mem_dc, mid_x, div_bot);
+            }
+            if has_pager {
+                MoveToEx(mem_dc, content_right, div_top, ptr::null_mut());
+                LineTo(mem_dc, content_right, div_bot);
+            }
+            SelectObject(mem_dc, old_p);
+            DeleteObject(div_pen as _);
+
+            if has_pager {
+                let pager_r = RECT {
+                    left: content_right,
+                    top: bar_r.top,
+                    right: bar_r.right,
+                    bottom: bar_r.bottom,
+                };
+                let is_pager_hov = hover_target == Some(HitTarget::ToggleFloatingIndexPage);
+                if is_pager_hov {
+                    let hov_r = RECT {
+                        left: content_right + 1,
+                        top: bar_r.top + 1,
+                        right: bar_r.right - 1,
+                        bottom: bar_r.bottom - 1,
+                    };
+                    draw_round_box(mem_dc, &hov_r, pill_hover, pill_hover, self.sc(4));
+                }
+                draw_text(
+                    mem_dc,
+                    "›",
+                    &pager_r,
+                    self.fonts.small,
+                    if is_pager_hov {
+                        text_primary
+                    } else {
+                        text_muted
+                    },
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                );
+                hits.push(HitRect {
+                    rect: pager_r,
+                    target: HitTarget::ToggleFloatingIndexPage,
+                });
+            }
+
+            y + bar_h + self.sc(6)
         }
     }
 

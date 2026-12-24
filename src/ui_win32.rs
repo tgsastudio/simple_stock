@@ -6,11 +6,12 @@
 
 use crate::config::{
     AppConfig, ConfigLoadIssue, FxPair, Market, MarketFilter, StockItem, ViewMode, WindowRect,
+    market_indices,
 };
 use crate::detail_window::{
     DetailPosSaveSyncReq, WM_APP_DETAIL_POS_SAVE_SYNC, WM_APP_DETAIL_POS_SAVED,
-    close_all_detail_windows, notify_detail_windows_config_changed, open_stock_detail_window,
-    take_pending_pos_saves,
+    close_all_detail_windows, notify_detail_windows_config_changed, open_index_detail_window,
+    open_stock_detail_window, take_pending_pos_saves,
 };
 use crate::dialogs::{
     open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog_with_save,
@@ -274,6 +275,9 @@ enum HitTarget {
     Settings,
     CloseApp,
     Filter(MarketFilter),
+    ToggleMarketIndices,
+    MarketIndex(usize),
+    ToggleFloatingIndexPage,
     DragHandle(usize),
     EditPos(usize),
     OpenQuote(usize),
@@ -368,7 +372,9 @@ struct AppState {
     hwnd: HWND,
     config: AppConfig,
     quotes: HashMap<String, QuoteData>,
+    indices: HashMap<String, QuoteData>,
     fx_quotes: HashMap<String, FxQuoteData>,
+    floating_us_index_page: usize,
     worker: Option<QuoteWorker>,
     worker_status: WorkerStatus,
     last_error: Option<QuoteError>,
@@ -652,6 +658,10 @@ impl AppState {
                         self.fx_quotes.insert(k, q);
                     }
                     self.last_error = None;
+                }
+                WorkerEvent::IndicesUpdated(map) => {
+                    self.indices.extend(map);
+                    dirty = true;
                 }
                 WorkerEvent::MarketPeriods { tw, us } => {
                     self.tw_period = tw;
@@ -1274,7 +1284,9 @@ pub fn run_win32_app() {
             hwnd,
             config: initial_cfg.clone(),
             quotes: HashMap::new(),
+            indices: HashMap::new(),
             fx_quotes: HashMap::new(),
+            floating_us_index_page: 0,
             worker: None,
             worker_status: WorkerStatus::Initializing,
             last_error: None,

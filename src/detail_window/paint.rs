@@ -344,20 +344,67 @@ impl DetailState {
         };
 
         let title_max_r = (rx - sc(10)).max(lx + sc(80));
-        let title_rc = RECT {
-            left: lx,
-            top: top_y,
-            right: title_max_r,
-            bottom: top_y + sc(26),
-        };
-        draw_text_rect(
-            dc,
-            &title_str,
-            &title_rc,
-            text_primary,
-            self.fonts.title,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+        if self.is_index {
+            let ro_txt = lang.index_readonly_badge();
+            let ro_w = pill_width_for_text(dc, ro_txt, self.fonts.badge, sc(14), sc(42));
+            let ro_gap = sc(6);
+            let avail_for_title = (title_max_r - lx - ro_w - ro_gap).max(sc(40));
+            let title_meas_w = measure_text_width_gdi(dc, &title_str, self.fonts.title);
+            let actual_title_w = title_meas_w.min(avail_for_title);
+            let title_rc = RECT {
+                left: lx,
+                top: top_y,
+                right: lx + actual_title_w,
+                bottom: top_y + sc(26),
+            };
+            draw_text_rect(
+                dc,
+                &title_str,
+                &title_rc,
+                text_primary,
+                self.fonts.title,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let ro_left = title_rc.right + ro_gap;
+            if ro_left + ro_w <= title_max_r {
+                let ro_rc = RECT {
+                    left: ro_left,
+                    top: top_y + sc(4),
+                    right: ro_left + ro_w,
+                    bottom: top_y + sc(22),
+                };
+                let ro_bg = if dark {
+                    rgb(33, 40, 54)
+                } else {
+                    rgb(235, 240, 247)
+                };
+                draw_pill(
+                    dc,
+                    &ro_rc,
+                    sc(5),
+                    ro_bg,
+                    card_border,
+                    ro_txt,
+                    text_muted,
+                    self.fonts.badge,
+                );
+            }
+        } else {
+            let title_rc = RECT {
+                left: lx,
+                top: top_y,
+                right: title_max_r,
+                bottom: top_y + sc(26),
+            };
+            draw_text_rect(
+                dc,
+                &title_str,
+                &title_rc,
+                text_primary,
+                self.fonts.title,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
 
         // 第二行：現價 + 漲跌 + 開休市徽章
         let row2_y = top_y + sc(30);
@@ -465,7 +512,7 @@ impl DetailState {
         }
 
         // ─── 2. 中央當日走勢折線圖 + 成交量副圖 ───
-        let vlayout = compute_detail_vertical_layout(h, self.dpi());
+        let vlayout = compute_detail_vertical_layout_for_mode(h, self.dpi(), self.is_index);
         let chart_bottom = vlayout.chart_bottom;
         let chart_rc = RECT {
             left: pad,
@@ -621,31 +668,42 @@ impl DetailState {
             draw_wrapped_centered_text(dc, &summary, &self.plot_rect, err_col, self.fonts.body);
         }
 
-        // ─── 3. 底部雙欄詳情卡片 ───
+        // ─── 3. 底部詳情卡片（指數模式隱藏持股區塊，當日行情展開為全寬緊湊列） ───
         let cards_top = vlayout.cards_top;
         let cards_bot = vlayout.cards_bot;
-        let gap = sc(10);
-        let half_w = (w - pad * 2 - gap) / 2;
+        if self.is_index {
+            let full_card = RECT {
+                left: pad,
+                top: cards_top,
+                right: w - pad,
+                bottom: cards_bot,
+            };
+            draw_round_card(dc, &full_card, sc(10), card_bg, card_border);
+            self.paint_market_card(dc, &full_card, cur_price, prev_close, &pal);
+        } else {
+            let gap = sc(10);
+            let half_w = (w - pad * 2 - gap) / 2;
 
-        // 左卡：當日行情
-        let left_card = RECT {
-            left: pad,
-            top: cards_top,
-            right: pad + half_w,
-            bottom: cards_bot,
-        };
-        draw_round_card(dc, &left_card, sc(10), card_bg, card_border);
-        self.paint_market_card(dc, &left_card, cur_price, prev_close, &pal);
+            // 左卡：當日行情
+            let left_card = RECT {
+                left: pad,
+                top: cards_top,
+                right: pad + half_w,
+                bottom: cards_bot,
+            };
+            draw_round_card(dc, &left_card, sc(10), card_bg, card_border);
+            self.paint_market_card(dc, &left_card, cur_price, prev_close, &pal);
 
-        // 右卡：持股與損益
-        let right_card = RECT {
-            left: left_card.right + gap,
-            top: cards_top,
-            right: w - pad,
-            bottom: cards_bot,
-        };
-        draw_round_card(dc, &right_card, sc(10), card_bg, card_border);
-        self.paint_position_card(dc, &right_card, cur_price, &pal, dark);
+            // 右卡：持股與損益
+            let right_card = RECT {
+                left: left_card.right + gap,
+                top: cards_top,
+                right: w - pad,
+                bottom: cards_bot,
+            };
+            draw_round_card(dc, &right_card, sc(10), card_bg, card_border);
+            self.paint_position_card(dc, &right_card, cur_price, &pal, dark);
+        }
 
         // ─── 4. 底部狀態列 ───
         let foot_top = vlayout.foot_top;
@@ -775,8 +833,11 @@ impl DetailState {
             .max()
             .unwrap_or(1)
             .max(1);
-        let axis =
-            resolve_chart_time_axis(self.item.market, chart, self.config.include_us_extended);
+        let axis = resolve_chart_time_axis(
+            self.item.market,
+            chart,
+            self.config.include_us_extended && !self.is_index,
+        );
         let ctx = ChartPaintCtx {
             chart,
             geom: *geom,
@@ -1580,52 +1641,99 @@ impl DetailState {
             .filter(|&v| v >= 10_000)
             .map(|v| format_kv_tooltip(lang.volume(), &format_number(v as f64, 0)));
 
-        let rows = [
-            (
-                KvCell::new(
-                    lang.lbl_open_price(),
-                    open_v.map_or("--".to_string(), |v| format_number(v, dec)),
-                    open_col,
+        if self.is_index {
+            let rows = [
+                (
+                    KvCell::new(
+                        lang.lbl_open_price(),
+                        open_v.map_or("--".to_string(), |v| format_number(v, dec)),
+                        open_col,
+                    ),
+                    KvCell::new(
+                        lang.lbl_high_price(),
+                        high_v.map_or("--".to_string(), |v| format_number(v, dec)),
+                        hi_col,
+                    ),
+                    KvCell {
+                        label: lang.volume(),
+                        value: vol_disp,
+                        compact_value: None,
+                        color: text_primary,
+                        tooltip: vol_tip,
+                    },
                 ),
-                KvCell::new(
-                    lang.lbl_prev_close_price(),
-                    prev_close.map_or("--".to_string(), |v| format_number(v, dec)),
-                    text_primary,
+                (
+                    KvCell::new(
+                        lang.lbl_prev_close_price(),
+                        prev_close.map_or("--".to_string(), |v| format_number(v, dec)),
+                        text_primary,
+                    ),
+                    KvCell::new(
+                        lang.lbl_low_price(),
+                        low_v.map_or("--".to_string(), |v| format_number(v, dec)),
+                        lo_col,
+                    ),
+                    KvCell::new(lang.lbl_amplitude(), amp_str, text_primary),
                 ),
-            ),
-            (
-                KvCell::new(
-                    lang.lbl_high_price(),
-                    high_v.map_or("--".to_string(), |v| format_number(v, dec)),
-                    hi_col,
-                ),
-                KvCell::new(
-                    lang.lbl_low_price(),
-                    low_v.map_or("--".to_string(), |v| format_number(v, dec)),
-                    lo_col,
-                ),
-            ),
-            (
-                KvCell {
-                    label: lang.volume(),
-                    value: vol_disp,
-                    compact_value: None,
-                    color: text_primary,
-                    tooltip: vol_tip,
-                },
-                KvCell::new(lang.lbl_amplitude(), amp_str, text_primary),
-            ),
-        ];
+            ];
 
-        draw_kv_rows(
-            dc,
-            card,
-            div_y + sc(10),
-            &rows,
-            &self.fonts,
-            text_muted,
-            &mut self.kv_tooltips,
-        );
+            draw_kv_rows_3col(
+                dc,
+                card,
+                div_y + sc(10),
+                &rows,
+                &self.fonts,
+                text_muted,
+                &mut self.kv_tooltips,
+            );
+        } else {
+            let rows = [
+                (
+                    KvCell::new(
+                        lang.lbl_open_price(),
+                        open_v.map_or("--".to_string(), |v| format_number(v, dec)),
+                        open_col,
+                    ),
+                    KvCell::new(
+                        lang.lbl_prev_close_price(),
+                        prev_close.map_or("--".to_string(), |v| format_number(v, dec)),
+                        text_primary,
+                    ),
+                ),
+                (
+                    KvCell::new(
+                        lang.lbl_high_price(),
+                        high_v.map_or("--".to_string(), |v| format_number(v, dec)),
+                        hi_col,
+                    ),
+                    KvCell::new(
+                        lang.lbl_low_price(),
+                        low_v.map_or("--".to_string(), |v| format_number(v, dec)),
+                        lo_col,
+                    ),
+                ),
+                (
+                    KvCell {
+                        label: lang.volume(),
+                        value: vol_disp,
+                        compact_value: None,
+                        color: text_primary,
+                        tooltip: vol_tip,
+                    },
+                    KvCell::new(lang.lbl_amplitude(), amp_str, text_primary),
+                ),
+            ];
+
+            draw_kv_rows(
+                dc,
+                card,
+                div_y + sc(10),
+                &rows,
+                &self.fonts,
+                text_muted,
+                &mut self.kv_tooltips,
+            );
+        }
     }
 
     pub(super) fn paint_position_card(
