@@ -53,9 +53,19 @@ pub fn monitor_work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
     virtual_screen_bounds()
 }
 
-/// 建立微軟正黑體 UI 字型（直接使用 Windows 內建 ClearType 字型引擎，零額外字型檔記憶體）
-pub fn create_ui_font(height_px: i32, weight: u32) -> HFONT {
-    let face = to_wide("Microsoft JhengHei UI");
+/// 依語系選用 Windows 內建原生 UI 字型，避免非繁中系統字型回退或英日文字寬過寬
+pub fn ui_font_face(lang: crate::i18n::Lang) -> &'static str {
+    match lang {
+        crate::i18n::Lang::ZhTw => "Microsoft JhengHei UI",
+        crate::i18n::Lang::ZhCn => "Microsoft YaHei UI",
+        crate::i18n::Lang::Ja => "Yu Gothic UI",
+        crate::i18n::Lang::En => "Segoe UI",
+    }
+}
+
+/// 建立指定語系的 Windows 內建 ClearType UI 字型（零額外字型檔記憶體）
+pub fn create_ui_font_for_lang(lang: crate::i18n::Lang, height_px: i32, weight: u32) -> HFONT {
+    let face = to_wide(ui_font_face(lang));
     unsafe {
         CreateFontW(
             -height_px,
@@ -76,14 +86,35 @@ pub fn create_ui_font(height_px: i32, weight: u32) -> HFONT {
     }
 }
 
+pub fn font_regular_for_lang(lang: crate::i18n::Lang, height_px: i32) -> HFONT {
+    create_ui_font_for_lang(lang, height_px, FW_NORMAL)
+}
+
+pub fn font_semibold_for_lang(lang: crate::i18n::Lang, height_px: i32) -> HFONT {
+    create_ui_font_for_lang(lang, height_px, FW_SEMIBOLD)
+}
+
+pub fn font_bold_for_lang(lang: crate::i18n::Lang, height_px: i32) -> HFONT {
+    create_ui_font_for_lang(lang, height_px, FW_BOLD)
+}
+
+/// 建立微軟正黑體 UI 字型（向下相容預設繁中呼叫點）
+#[allow(dead_code)]
+pub fn create_ui_font(height_px: i32, weight: u32) -> HFONT {
+    create_ui_font_for_lang(crate::i18n::Lang::ZhTw, height_px, weight)
+}
+
+#[allow(dead_code)]
 pub fn font_regular(height_px: i32) -> HFONT {
     create_ui_font(height_px, FW_NORMAL)
 }
 
+#[allow(dead_code)]
 pub fn font_semibold(height_px: i32) -> HFONT {
     create_ui_font(height_px, FW_SEMIBOLD)
 }
 
+#[allow(dead_code)]
 pub fn font_bold(height_px: i32) -> HFONT {
     create_ui_font(height_px, FW_BOLD)
 }

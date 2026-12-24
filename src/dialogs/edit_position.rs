@@ -327,7 +327,7 @@ where
     apply_dark_title_bar(dlg, cfg.dark_mode);
 
     let dark = cfg.dark_mode;
-    let font = font_regular(sc(dpi, 13));
+    let font = font_regular_for_lang(lang, sc(dpi, 13));
     let (shares_init, cost_init) = if item.has_position() {
         (
             format_shares(item.shares).replace(',', ""),

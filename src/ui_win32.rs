@@ -25,9 +25,10 @@ use crate::updater::{
     UpdateCheckResult, check_for_updates, is_microsoft_store_package, should_auto_check_update,
 };
 use crate::win32_util::{
-    apply_dark_title_bar, draw_text_fit, font_bold, font_regular, font_semibold,
-    format_compact_amount, format_number, format_shares, load_app_icon, measure_text_width_gdi,
-    monitor_work_area, open_url_in_browser, rgb, set_prevent_sleep, to_wide, virtual_screen_bounds,
+    apply_dark_title_bar, draw_text_fit, font_bold_for_lang, font_regular_for_lang,
+    font_semibold_for_lang, format_compact_amount, format_number, format_shares, load_app_icon,
+    measure_text_width_gdi, monitor_work_area, open_url_in_browser, rgb, set_prevent_sleep,
+    to_wide, virtual_screen_bounds,
 };
 use crate::worker::{QuoteWorker, WM_APP_WORKER_EVENT, WorkerCommand, WorkerEvent, WorkerStatus};
 use chrono::{Local, Utc};
@@ -291,7 +292,7 @@ struct HitRect {
     target: HitTarget,
 }
 
-/// 依視窗 DPI 快取的 GDI ClearType 字型組合
+/// 依視窗 DPI 與語系快取的 GDI ClearType 字型組合
 struct FontSet {
     title: HFONT,
     symbol: HFONT,
@@ -304,23 +305,25 @@ struct FontSet {
     xs_bold: HFONT,
     badge: HFONT,
     dpi: u32,
+    lang: Lang,
 }
 
 impl FontSet {
-    fn new(dpi: u32) -> Self {
+    fn new(dpi: u32, lang: Lang) -> Self {
         let s = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
         Self {
-            title: font_bold(s(15)),
-            symbol: font_semibold(s(12)),
-            name: font_bold(s(13)),
-            price: font_bold(s(16)),
-            body: font_regular(s(13)),
-            small: font_regular(s(12)),
-            small_bold: font_bold(s(12)),
-            xs: font_regular(s(10)),
-            xs_bold: font_bold(s(10)),
-            badge: font_bold(s(10)),
+            title: font_bold_for_lang(lang, s(15)),
+            symbol: font_semibold_for_lang(lang, s(12)),
+            name: font_bold_for_lang(lang, s(13)),
+            price: font_bold_for_lang(lang, s(16)),
+            body: font_regular_for_lang(lang, s(13)),
+            small: font_regular_for_lang(lang, s(12)),
+            small_bold: font_bold_for_lang(lang, s(12)),
+            xs: font_regular_for_lang(lang, s(10)),
+            xs_bold: font_bold_for_lang(lang, s(10)),
+            badge: font_bold_for_lang(lang, s(10)),
             dpi,
+            lang,
         }
     }
 
@@ -2243,7 +2246,13 @@ impl AppState {
                         }
                     };
                     let full_pnl_txt = format_pnl(format_number(profit, dec));
-                    let pnl_max_left = right_left - self.sc(42);
+                    let gap = self.sc(6);
+                    let row3_w = (right_pad - lx).max(0);
+                    // 極窄視窗下為左側持股區保留合理最小寬度（避免被壓至 <= 48px），同時優先保留右側損益數字空間
+                    let min_hold_w = self.sc(64).min((row3_w - gap).max(0) * 35 / 100);
+                    let pnl_max_left = (right_left - self.sc(42))
+                        .max(lx + min_hold_w + gap)
+                        .min(right_pad);
                     let pnl_avail_w = (right_pad - pnl_max_left).max(0);
                     let pill_pad = if is_loss_alert { self.sc(12) } else { 0 };
                     let pnl_text_avail = (pnl_avail_w - pill_pad).max(0);
@@ -2279,8 +2288,8 @@ impl AppState {
                     };
                     let pnl_actual_left = (right_pad - pnl_tw).max(pnl_max_left);
                     let hold_right = alert_pill_r
-                        .map(|pr| (pr.left - self.sc(6)).max(lx))
-                        .unwrap_or_else(|| (pnl_actual_left - self.sc(6)).max(lx));
+                        .map(|pr| (pr.left - gap).max(lx))
+                        .unwrap_or_else(|| (pnl_actual_left - gap).max(lx));
                     let hold_r = RECT {
                         left: lx,
                         top: row3_top,
@@ -2301,11 +2310,7 @@ impl AppState {
                         &[self.fonts.small_bold, self.fonts.xs_bold],
                         DT_SINGLELINE | DT_VCENTER | DT_LEFT,
                     );
-                    let pnl_fonts: &[HFONT] = if pnl_font == self.fonts.small_bold {
-                        &[self.fonts.small_bold, self.fonts.xs_bold]
-                    } else {
-                        &[self.fonts.xs_bold]
-                    };
+                    let pnl_fonts = [self.fonts.small_bold, self.fonts.xs_bold];
                     if let Some(pill_r) = alert_pill_r {
                         let loss_is_green = self.config.color_scheme.is_red_up(item.market);
                         let (alert_bg, alert_bd, alert_fg) = match (dark, loss_is_green) {
@@ -2323,12 +2328,19 @@ impl AppState {
                             }
                         };
                         draw_round_box(mem_dc, &pill_r, alert_bg, alert_bd, self.sc(4));
+                        let pill_pad_x = self.sc(6).min((pill_r.right - pill_r.left) / 2);
+                        let inner_pill_r = RECT {
+                            left: pill_r.left + pill_pad_x,
+                            top: pill_r.top,
+                            right: pill_r.right - pill_pad_x,
+                            bottom: pill_r.bottom,
+                        };
                         draw_text_fit(
                             mem_dc,
                             &pnl_txt,
-                            &pill_r,
+                            &inner_pill_r,
                             alert_fg,
-                            pnl_fonts,
+                            &pnl_fonts,
                             DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                         );
                     } else {
@@ -2343,7 +2355,7 @@ impl AppState {
                             &pnl_txt,
                             &pnl_r,
                             pnl_col,
-                            pnl_fonts,
+                            &pnl_fonts,
                             DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
                         );
                     }
@@ -2664,20 +2676,29 @@ impl AppState {
             } else {
                 status_str
             };
-            draw_text(
-                mem_dc,
-                left_text,
-                &left_r,
-                self.fonts.small,
-                status_col,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
-            );
-            // 有錯誤時，狀態列左側可點擊開啟「錯誤詳情」
+            // 有錯誤時維持固定字型與結尾省略（保留前置操作入口），一般提示則嘗試 small/xs 降階防截斷
             if !config_readonly && self.last_error.is_some() {
+                draw_text(
+                    mem_dc,
+                    left_text,
+                    &left_r,
+                    self.fonts.small,
+                    status_col,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+                );
                 hits.push(HitRect {
                     rect: left_r,
                     target: HitTarget::ErrorDetail,
                 });
+            } else {
+                draw_text_fit(
+                    mem_dc,
+                    left_text,
+                    &left_r,
+                    status_col,
+                    &[self.fonts.small, self.fonts.xs],
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
             }
 
             // 右側固定顯示刷新頻率標籤
@@ -3591,8 +3612,9 @@ unsafe extern "system" fn main_wndproc(
             {
                 let mut st = cell.borrow_mut();
                 if new_dpi != st.fonts.dpi {
+                    let lang = st.fonts.lang;
                     st.fonts.destroy();
-                    st.fonts = FontSet::new(new_dpi);
+                    st.fonts = FontSet::new(new_dpi, lang);
                     st.backbuf.destroy();
                 }
             }
@@ -3887,6 +3909,11 @@ unsafe extern "system" fn main_wndproc(
                         st.config.always_on_top = new_cfg.always_on_top;
                         st.config.last_update_check = new_cfg.last_update_check;
                         let res = st.try_save_and_sync_or_rollback(prev_cfg);
+                        let new_lang = st.lang();
+                        if new_lang != st.fonts.lang {
+                            st.fonts.destroy();
+                            st.fonts = FontSet::new(st.fonts.dpi, new_lang);
+                        }
                         st.repaint();
                         res
                     });
@@ -4119,7 +4146,7 @@ pub fn run_win32_app() {
         }
 
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let fonts = FontSet::new(dpi);
+        let fonts = FontSet::new(dpi, resolve_lang(initial_cfg.language));
 
         let mut state = AppState {
             hwnd,

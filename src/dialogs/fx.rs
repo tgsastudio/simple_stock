@@ -219,8 +219,8 @@ where
     apply_dark_title_bar(dlg, cfg.dark_mode);
 
     let dark = cfg.dark_mode;
-    let font = font_regular(sc(dpi, 13));
-    let font_sm = font_regular(sc(dpi, 12));
+    let font = font_regular_for_lang(lang, sc(dpi, 13));
+    let font_sm = font_regular_for_lang(lang, sc(dpi, 12));
 
     create_ctrl(
         dlg,
@@ -800,8 +800,8 @@ pub fn open_fx_converter_dialog(
     }
 
     let dark = cfg.dark_mode;
-    let font = font_regular(sc(dpi, 14));
-    let font_sm = font_regular(sc(dpi, 12));
+    let font = font_regular_for_lang(lang, sc(dpi, 14));
+    let font_sm = font_regular_for_lang(lang, sc(dpi, 12));
 
     let ed_amt1 = create_ctrl(
         dlg,

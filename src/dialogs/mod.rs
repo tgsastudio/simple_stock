@@ -17,11 +17,13 @@ use crate::updater::{
     GITHUB_WIKI_URL, UpdateCheckResult, check_for_updates, is_microsoft_store_package,
     open_store_update_page,
 };
+#[cfg(test)]
+use crate::win32_util::create_ui_font_for_lang;
 use crate::win32_util::{
-    apply_dark_title_bar, copy_to_clipboard, font_bold, font_regular, font_semibold, format_number,
-    format_shares, is_autostart_supported, is_windows_autostart_enabled, measure_text_width_gdi,
-    monitor_work_area, open_url_in_browser, rgb, set_windows_autostart, to_wide,
-    virtual_screen_bounds,
+    apply_dark_title_bar, copy_to_clipboard, font_bold_for_lang, font_regular_for_lang,
+    font_semibold_for_lang, format_number, format_shares, is_autostart_supported,
+    is_windows_autostart_enabled, measure_text_width_gdi, monitor_work_area, open_url_in_browser,
+    rgb, set_windows_autostart, to_wide, virtual_screen_bounds,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

@@ -998,9 +998,9 @@ where
     }
     apply_dark_title_bar(dlg, cfg.dark_mode);
     let dark = cfg.dark_mode;
-    let font = font_regular(sc(dpi, 13));
-    let font_semi = font_semibold(sc(dpi, 13));
-    let small_font = font_regular(sc(dpi, 12));
+    let font = font_regular_for_lang(lang, sc(dpi, 13));
+    let font_semi = font_semibold_for_lang(lang, sc(dpi, 13));
+    let small_font = font_regular_for_lang(lang, sc(dpi, 12));
 
     // 頂部分頁列（一般 / 外觀 / 刷新 / 關於）
     let tab_labels = [
@@ -1405,7 +1405,7 @@ where
         SS_NOPREFIX,
         18,
         61,
-        182,
+        188,
         22,
         0,
         font,
@@ -1417,9 +1417,9 @@ where
         "BUTTON",
         lang.btn_check_update(),
         BS_OWNERDRAW as u32 | WS_TABSTOP,
-        204,
+        210,
         58,
-        112,
+        108,
         26,
         ID_SET_CHECK_UPD,
         font,

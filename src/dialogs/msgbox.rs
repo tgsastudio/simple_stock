@@ -94,7 +94,7 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
     }
 
     let body = lang.update_prompt_body(env!("CARGO_PKG_VERSION"), latest_version);
-    let body_h_phys = wrap_height(dpi, 13, sc(dpi, 334), &body);
+    let body_h_phys = wrap_height(lang, dpi, 13, sc(dpi, 334), &body);
     let scale = dpi as f32 / 96.0;
     let body_h_l = ((body_h_phys as f32 / scale).ceil() as i32).max(44);
     let btn_y_l = 18 + body_h_l + 16;
@@ -125,7 +125,7 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
     }
     apply_dark_title_bar(dlg, cfg.dark_mode);
     let dark = cfg.dark_mode;
-    let font = font_regular(sc(dpi, 13));
+    let font = font_regular_for_lang(lang, sc(dpi, 13));
 
     create_ctrl(
         dlg,
@@ -333,8 +333,8 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
     }
     apply_dark_title_bar(dlg, cfg.dark_mode);
     let dark = cfg.dark_mode;
-    let font = font_regular(sc(dpi, 13));
-    let font_sm = font_regular(sc(dpi, 12));
+    let font = font_regular_for_lang(lang, sc(dpi, 13));
+    let font_sm = font_regular_for_lang(lang, sc(dpi, 12));
 
     // 上方：可能原因提示（靜態文字，自動換行；高度加大以容納英/日文於各 DPI 的換行）
     create_ctrl(
@@ -474,14 +474,14 @@ const ID_MSG_OK: i32 = IDOK;
 const ID_MSG_YES: i32 = IDYES;
 const ID_MSG_NO: i32 = IDNO;
 
-/// 量測文字在指定 DPI/字型/可用寬下的換行高度（供動態決定對話框高度）
-fn wrap_height(dpi: u32, font_px: i32, avail_w: i32, text: &str) -> i32 {
+/// 量測文字在指定語系/DPI/字型/可用寬下的換行高度（供動態決定對話框高度）
+fn wrap_height(lang: Lang, dpi: u32, font_px: i32, avail_w: i32, text: &str) -> i32 {
     let s = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
     let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
     if hdc.is_null() {
         return s(font_px + 8);
     }
-    let font = font_regular(s(font_px));
+    let font = font_regular_for_lang(lang, s(font_px));
     let old = unsafe { SelectObject(hdc, font as _) };
     let w = to_wide(text);
     let mut r = RECT {
@@ -736,7 +736,7 @@ pub fn show_themed_message(
     let btn_h_l = 22i32;
     let text_avail_l = client_w_l - pad_l * 2 - icon_w_l - gap_l;
     // body 靜態文字（邏輯）：先以實體量測再換回邏輯，至少一行高
-    let body_h_phys = wrap_height(dpi, 13, s(text_avail_l), body);
+    let body_h_phys = wrap_height(lang, dpi, 13, s(text_avail_l), body);
     let body_h_l = ((body_h_phys as f32 / scale).ceil() as i32).max(19);
     let content_top_l = 16i32;
     let body_area_h_l = body_h_l.max(icon_w_l);
@@ -788,9 +788,9 @@ pub fn show_themed_message(
     }
     apply_dark_title_bar(dlg, dark);
 
-    let body_font = font_regular(s(13));
-    let btn_font = font_semibold(s(12));
-    let icon_font = font_bold(s(20));
+    let body_font = font_regular_for_lang(lang, s(13));
+    let btn_font = font_semibold_for_lang(lang, s(12));
+    let icon_font = font_bold_for_lang(lang, s(20));
 
     // body 靜態文字（邏輯座標；自動換行、主題色）
     create_ctrl(
@@ -900,9 +900,16 @@ pub fn show_themed_message(
 mod tests {
     use super::*;
 
-    /// 以 GDI DT_CALCRECT 實測字串在指定 DPI/字型大小/字重/可用寬度下的尺寸。
+    /// 以 GDI DT_CALCRECT 實測字串在指定語系/DPI/字型大小/字重/可用寬度下的尺寸。
     /// 回傳 (single_line_width, wrapped_height)。
-    fn measure_w(dpi: u32, font_px: i32, weight: u32, avail_w: i32, text: &str) -> (i32, i32) {
+    fn measure_w(
+        lang: Lang,
+        dpi: u32,
+        font_px: i32,
+        weight: u32,
+        avail_w: i32,
+        text: &str,
+    ) -> (i32, i32) {
         use windows_sys::Win32::Graphics::Gdi::{
             CreateCompatibleDC, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
             DeleteDC, DrawTextW, SelectObject,
@@ -910,7 +917,7 @@ mod tests {
         let s = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
         let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
         assert!(!hdc.is_null());
-        let font = crate::win32_util::create_ui_font(s(font_px), weight);
+        let font = create_ui_font_for_lang(lang, s(font_px), weight);
         let old = unsafe { SelectObject(hdc, font as _) };
         let w = to_wide(text);
         let mut r1 = RECT {
@@ -953,8 +960,8 @@ mod tests {
         (single_w, wrapped_h)
     }
 
-    fn measure(dpi: u32, font_px: i32, avail_w: i32, text: &str) -> (i32, i32) {
-        measure_w(dpi, font_px, 400, avail_w, text)
+    fn measure(lang: Lang, dpi: u32, font_px: i32, avail_w: i32, text: &str) -> (i32, i32) {
+        measure_w(lang, dpi, font_px, 400, avail_w, text)
     }
 
     /// 量測 4 語系 × 多 DPI 的全專案固定尺寸控制項與主視窗／詳情視窗邊界，
@@ -965,14 +972,22 @@ mod tests {
         let dpis = [96u32, 120, 144, 168, 192, 240, 288];
         let langs = [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja];
         let sc = |dpi: u32, px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+        let mut errs: Vec<String> = Vec::new();
+        macro_rules! check {
+            ($cond:expr, $($arg:tt)*) => {
+                if !$cond {
+                    errs.push(format!($($arg)*));
+                }
+            };
+        }
 
         for &dpi in &dpis {
             let scale = dpi as f32 / 96.0;
             for &lang in &langs {
-                // 1) 錯誤詳情「可能原因」：固定靜態 384x72 邏輯、12px 字、換行
+                // 1) 錯誤詳情「可能原因」與底部三按鈕 (w=110, 13px)
                 let causes_box_h = sc(dpi, 72);
-                let (_, h) = measure(dpi, 12, sc(dpi, 384), lang.possible_causes());
-                assert!(
+                let (_, h) = measure(lang, dpi, 12, sc(dpi, 384), lang.possible_causes());
+                check!(
                     h <= causes_box_h,
                     "possible_causes 跑版 @{}dpi {:?}: 高 {} > 容高 {}",
                     dpi,
@@ -980,20 +995,36 @@ mod tests {
                     h,
                     causes_box_h
                 );
+                let ed_btn_box = sc(dpi, 110 - 6);
+                for (name, lbl) in [
+                    ("btn_copy_error", lang.btn_copy_error()),
+                    ("btn_refresh", lang.btn_refresh()),
+                    ("btn_close", lang.btn_close()),
+                ] {
+                    let (bw, _) = measure(lang, dpi, 13, ed_btn_box, lbl);
+                    check!(
+                        bw <= ed_btn_box,
+                        "錯誤詳情按鈕 {} '{}' 超出 110px @{}dpi {:?}: {} > {}",
+                        name,
+                        lbl,
+                        dpi,
+                        lang,
+                        bw,
+                        ed_btn_box
+                    );
+                }
 
                 // 2) 主視窗總收益列「無持股／尚無報價提示」：
-                //    - 標準預設 (480 -> 可用 400+) 以 12px 單行可完整容納
-                //    - 浮動預設 (320 -> 可用 284) 經 draw_text_fit 降級 10px (xs) 亦可完整容納不出現 '...'
                 let std_avail = sc(dpi, 400);
-                let (w1, _) = measure(dpi, 12, std_avail, lang.hint_no_position_summary());
-                let (w2, _) = measure(dpi, 12, std_avail, lang.hint_no_quote_yet());
-                assert!(
+                let (w1, _) = measure(lang, dpi, 12, std_avail, lang.hint_no_position_summary());
+                let (w2, _) = measure(lang, dpi, 12, std_avail, lang.hint_no_quote_yet());
+                check!(
                     w1 <= std_avail,
                     "hint_no_position_summary 標準寬跑版 @{}dpi {:?}",
                     dpi,
                     lang
                 );
-                assert!(
+                check!(
                     w2 <= std_avail,
                     "hint_no_quote_yet 標準寬跑版 @{}dpi {:?}",
                     dpi,
@@ -1001,9 +1032,9 @@ mod tests {
                 );
 
                 let float_avail = sc(dpi, 284);
-                let (fw1, _) = measure(dpi, 10, float_avail, lang.hint_no_position_summary());
-                let (fw2, _) = measure(dpi, 10, float_avail, lang.hint_no_quote_yet());
-                assert!(
+                let (fw1, _) = measure(lang, dpi, 10, float_avail, lang.hint_no_position_summary());
+                let (fw2, _) = measure(lang, dpi, 10, float_avail, lang.hint_no_quote_yet());
+                check!(
                     fw1 <= float_avail,
                     "hint_no_position_summary 浮動預設 284 @10px 超寬 @{}dpi {:?}: {} > {}",
                     dpi,
@@ -1011,7 +1042,7 @@ mod tests {
                     fw1,
                     float_avail
                 );
-                assert!(
+                check!(
                     fw2 <= float_avail,
                     "hint_no_quote_yet 浮動預設 284 @10px 超寬 @{}dpi {:?}: {} > {}",
                     dpi,
@@ -1023,9 +1054,9 @@ mod tests {
                 // 3) 主視窗空清單提示（股票 & 匯率）：浮動最小寬 260（扣 pad+h_pad 後可用寬 224）折行後高度須 <= 80
                 let empty_avail = sc(dpi, 224);
                 let empty_max_h = sc(dpi, 80);
-                let (_, eh1) = measure(dpi, 13, empty_avail, lang.empty_watchlist());
-                let (_, eh2) = measure(dpi, 13, empty_avail, lang.empty_fx_watchlist());
-                assert!(
+                let (_, eh1) = measure(lang, dpi, 13, empty_avail, lang.empty_watchlist());
+                let (_, eh2) = measure(lang, dpi, 13, empty_avail, lang.empty_fx_watchlist());
+                check!(
                     eh1 <= empty_max_h,
                     "empty_watchlist 折行溢高 @{}dpi {:?}: {} > {}",
                     dpi,
@@ -1033,7 +1064,7 @@ mod tests {
                     eh1,
                     empty_max_h
                 );
-                assert!(
+                check!(
                     eh2 <= empty_max_h,
                     "empty_fx_watchlist 折行溢高 @{}dpi {:?}: {} > {}",
                     dpi,
@@ -1050,8 +1081,8 @@ mod tests {
                     (lang.btn_top_settings(), 32),
                 ] {
                     let box_w = sc(dpi, bw - 2);
-                    let (tw, _) = measure(dpi, 12, box_w, lbl);
-                    assert!(
+                    let (tw, _) = measure(lang, dpi, 12, box_w, lbl);
+                    check!(
                         tw <= box_w,
                         "主視窗頂部按鈕 '{}' 超出寬 {} @{}dpi {:?}: tw={}",
                         lbl,
@@ -1062,12 +1093,66 @@ mod tests {
                     );
                 }
 
-                // 5) 設定視窗「關於」分頁：Check Updates (semibold 13, w=112) 與 Download/Website (regular 13, w=104)
-                let chk_upd_box = sc(dpi, 112 - 4);
-                let (cu_w, _) = measure_w(dpi, 13, 600, chk_upd_box, lang.btn_check_update());
-                assert!(
+                // 5) 設定視窗：
+                //    - 4 個分頁按鈕 (w=98, semibold 13px)
+                let tab_box = sc(dpi, 98 - 6);
+                for (tname, tlbl) in [
+                    ("tab_general", lang.tab_general()),
+                    ("tab_appearance", lang.tab_appearance()),
+                    ("tab_refresh", lang.tab_refresh()),
+                    ("tab_about", lang.tab_about()),
+                ] {
+                    let (tw, _) = measure_w(lang, dpi, 13, 600, tab_box, tlbl);
+                    check!(
+                        tw <= tab_box,
+                        "設定分頁按鈕 {} '{}' 超出 98px @{}dpi {:?}: {} > {}",
+                        tname,
+                        tlbl,
+                        dpi,
+                        lang,
+                        tw,
+                        tab_box
+                    );
+                }
+                //    - 底部儲存/取消按鈕 (w=84, regular 13px)
+                let set_btn_box = sc(dpi, 84 - 6);
+                for (bname, blbl) in [
+                    ("btn_save", lang.btn_save()),
+                    ("btn_cancel", lang.btn_cancel()),
+                ] {
+                    let (bw, _) = measure(lang, dpi, 13, set_btn_box, blbl);
+                    check!(
+                        bw <= set_btn_box,
+                        "設定底部按鈕 {} '{}' 超出 84px @{}dpi {:?}: {} > {}",
+                        bname,
+                        blbl,
+                        dpi,
+                        lang,
+                        bw,
+                        set_btn_box
+                    );
+                }
+                //    - 外觀分頁虧損警示提示 (w=110, h=22, regular 12px)
+                let loss_hint_w = sc(dpi, 110);
+                let loss_hint_h = sc(dpi, 22);
+                let (lhw, lhh) = measure(lang, dpi, 12, loss_hint_w, lang.loss_alert_hint());
+                check!(
+                    lhw <= loss_hint_w && lhh <= loss_hint_h,
+                    "loss_alert_hint '{}' 超出 110x22 @{}dpi {:?}: {}x{} > {}x{}",
+                    lang.loss_alert_hint(),
+                    dpi,
+                    lang,
+                    lhw,
+                    lhh,
+                    loss_hint_w,
+                    loss_hint_h
+                );
+                //    - 「關於」分頁：Check Updates (semibold 13, w=108) 與 Download/Website (regular 13, w=104)
+                let chk_upd_box = sc(dpi, 108 - 4);
+                let (cu_w, _) = measure_w(lang, dpi, 13, 600, chk_upd_box, lang.btn_check_update());
+                check!(
                     cu_w <= chk_upd_box,
-                    "btn_check_update 超出 112px 按鈕 @{}dpi {:?}: {} > {}",
+                    "btn_check_update 超出 108px 按鈕 @{}dpi {:?}: {} > {}",
                     dpi,
                     lang,
                     cu_w,
@@ -1075,22 +1160,24 @@ mod tests {
                 );
                 for dl_lbl in [lang.btn_download_update(), lang.btn_go_website()] {
                     let dl_box = sc(dpi, 104 - 4);
-                    let (dl_w, _) = measure(dpi, 13, dl_box, dl_lbl);
-                    assert!(
+                    let (dl_w, _) = measure(lang, dpi, 13, dl_box, dl_lbl);
+                    check!(
                         dl_w <= dl_box,
-                        "關於分頁右側按鈕 '{}' 超出 104px @{}dpi {:?}",
+                        "關於分頁右側按鈕 '{}' 超出 104px @{}dpi {:?}: {} > {}",
                         dl_lbl,
                         dpi,
-                        lang
+                        lang,
+                        dl_w,
+                        dl_box
                     );
                 }
-                let ver_box = sc(dpi, 182);
+                let ver_box = sc(dpi, 188);
                 for is_store in [true, false] {
                     let ver_lbl = lang.about_version_label("99.99.99", is_store);
-                    let (vw, _) = measure(dpi, 13, ver_box, &ver_lbl);
-                    assert!(
+                    let (vw, _) = measure(lang, dpi, 13, ver_box, &ver_lbl);
+                    check!(
                         vw <= ver_box,
-                        "about_version_label '{}' 超出 182px @{}dpi {:?}: {} > {}",
+                        "about_version_label '{}' 超出 188px @{}dpi {:?}: {} > {}",
                         ver_lbl,
                         dpi,
                         lang,
@@ -1099,12 +1186,21 @@ mod tests {
                     );
                 }
                 let upd_status_box = sc(dpi, 408);
+                let upd_checking = lang.update_checking();
+                let upd_up_to_date = lang.update_up_to_date("99.99.99");
+                let upd_available = lang.update_available("99.99.99");
+                let upd_fail_net = lang.update_failed(&UpdateError::Network.summary(lang));
+                let upd_fail_store = lang.update_failed(lang.store_unavailable());
                 for upd_msg in [
-                    lang.update_failed(&UpdateError::Network.summary(lang)),
-                    lang.update_failed(lang.store_unavailable()),
+                    lang.store_update_note(),
+                    upd_up_to_date.as_str(),
+                    upd_available.as_str(),
+                    upd_checking,
+                    upd_fail_net.as_str(),
+                    upd_fail_store.as_str(),
                 ] {
-                    let (uw, _) = measure(dpi, 12, upd_status_box, &upd_msg);
-                    assert!(
+                    let (uw, _) = measure(lang, dpi, 12, upd_status_box, upd_msg);
+                    check!(
                         uw <= upd_status_box,
                         "ID_SET_UPD_STATUS '{}' 超出 408px @{}dpi {:?}: {} > {}",
                         upd_msg,
@@ -1117,8 +1213,8 @@ mod tests {
 
                 // 6) 設定視窗「一般」分頁 Store 版開機自動啟動多行 Checkbox (w~384, h=42)
                 let store_chk_h = sc(dpi, 42);
-                let (_, sh) = measure(dpi, 13, sc(dpi, 384), lang.autostart_unsupported());
-                assert!(
+                let (_, sh) = measure(lang, dpi, 13, sc(dpi, 384), lang.autostart_unsupported());
+                check!(
                     sh <= store_chk_h,
                     "autostart_unsupported 雙行高度超出 42px @{}dpi {:?}: {} > {}",
                     dpi,
@@ -1129,8 +1225,8 @@ mod tests {
 
                 // 7) 新增自選股對話框：線上搜尋按鈕 (w=108)、頂部提示 (408x20, 12px)、直接加入按鈕 (w=118, 13px) 與雙行驗證狀態列 (406x34, 12px)
                 let search_btn_box = sc(dpi, 108 - 6);
-                let (sb_w, _) = measure(dpi, 13, search_btn_box, lang.btn_search());
-                assert!(
+                let (sb_w, _) = measure(lang, dpi, 13, search_btn_box, lang.btn_search());
+                check!(
                     sb_w <= search_btn_box,
                     "btn_search 超出 108px 按鈕 @{}dpi {:?}: {} > {}",
                     dpi,
@@ -1138,8 +1234,8 @@ mod tests {
                     sb_w,
                     search_btn_box
                 );
-                let (ap_w, ap_h) = measure(dpi, 12, sc(dpi, 408), lang.add_prompt());
-                assert!(
+                let (ap_w, ap_h) = measure(lang, dpi, 12, sc(dpi, 408), lang.add_prompt());
+                check!(
                     ap_w <= sc(dpi, 408) && ap_h <= sc(dpi, 20),
                     "add_prompt 超出 408x20 @{}dpi {:?}: {}x{} > {}x{}",
                     dpi,
@@ -1150,8 +1246,8 @@ mod tests {
                     sc(dpi, 20)
                 );
                 let add_direct_box = sc(dpi, 118 - 6);
-                let (ad_w, _) = measure(dpi, 13, add_direct_box, lang.btn_add_direct());
-                assert!(
+                let (ad_w, _) = measure(lang, dpi, 13, add_direct_box, lang.btn_add_direct());
+                check!(
                     ad_w <= add_direct_box,
                     "btn_add_direct 超出 118px 按鈕 @{}dpi {:?}: {} > {}",
                     dpi,
@@ -1160,8 +1256,8 @@ mod tests {
                     add_direct_box
                 );
                 let rep_box = sc(dpi, 78 - 6);
-                let (rep_w, _) = measure(dpi, 12, rep_box, lang.btn_report_issue());
-                assert!(
+                let (rep_w, _) = measure(lang, dpi, 12, rep_box, lang.btn_report_issue());
+                check!(
                     rep_w <= rep_box,
                     "ID_SET_REPORT_ISSUE 超出 78px 按鈕 @{}dpi {:?}: {} > {}",
                     dpi,
@@ -1169,8 +1265,9 @@ mod tests {
                     rep_w,
                     rep_box
                 );
-                let (_, dpapi_h) = measure(dpi, 12, sc(dpi, 408), lang.dpapi_encrypted_note());
-                assert!(
+                let (_, dpapi_h) =
+                    measure(lang, dpi, 12, sc(dpi, 408), lang.dpapi_encrypted_note());
+                check!(
                     dpapi_h <= sc(dpi, 34),
                     "dpapi_encrypted_note 超出 408x34 @{}dpi {:?}: {} > {}",
                     dpi,
@@ -1188,8 +1285,8 @@ mod tests {
                     lang.invalid_partial_position_msg(),
                     search_conn_err.as_str(),
                 ] {
-                    let (_, mh) = measure(dpi, 12, sc(dpi, 406), st_msg);
-                    assert!(
+                    let (_, mh) = measure(lang, dpi, 12, sc(dpi, 406), st_msg);
+                    check!(
                         mh <= add_status_h,
                         "ID_ADD_STATUS 訊息溢高 @{}dpi {:?}: {} > {} ({})",
                         dpi,
@@ -1203,9 +1300,9 @@ mod tests {
                 // 8) 新版本更新提示彈窗：動態高度 body_h_l 須能完整容納換行實體高度（含日文 3 行）
                 let upd_body = lang.update_prompt_body("1.4.4", "1.4.5");
                 let upd_w = sc(dpi, 334);
-                let (_, upd_phys_h) = measure(dpi, 13, upd_w, &upd_body);
+                let (_, upd_phys_h) = measure(lang, dpi, 13, upd_w, &upd_body);
                 let body_h_l = ((upd_phys_h as f32 / scale).ceil() as i32).max(44);
-                assert!(
+                check!(
                     upd_phys_h <= sc(dpi, body_h_l),
                     "update_prompt_body 動態高度不足 @{}dpi {:?}: phys={} > box={}",
                     dpi,
@@ -1214,28 +1311,134 @@ mod tests {
                     sc(dpi, body_h_l)
                 );
 
-                // 9) 新增貨幣對對話框：基準/目標標籤 (w=48) 與取消按鈕 (w=84)
+                // 9) 新增貨幣對與換匯對話框：基準/目標標籤 (w=48)、取消 (w=84)、新增 (w=82)、互換 (w=96) 與錯誤提示 (316x20)
                 for fx_lbl in [lang.fx_base_label(), lang.fx_quote_label()] {
-                    let (lw, _) = measure(dpi, 13, sc(dpi, 48), fx_lbl);
-                    assert!(
+                    let (lw, _) = measure(lang, dpi, 13, sc(dpi, 48), fx_lbl);
+                    check!(
                         lw <= sc(dpi, 48),
-                        "FX 標籤 '{}' 超出 48px @{}dpi {:?}",
+                        "FX 標籤 '{}' 超出 48px @{}dpi {:?}: {} > {}",
                         fx_lbl,
                         dpi,
-                        lang
+                        lang,
+                        lw,
+                        sc(dpi, 48)
                     );
                 }
-                let (cancel_w, _) = measure(dpi, 13, sc(dpi, 84 - 6), lang.btn_cancel());
-                assert!(
+                let (cancel_w, _) = measure(lang, dpi, 13, sc(dpi, 84 - 6), lang.btn_cancel());
+                check!(
                     cancel_w <= sc(dpi, 84 - 6),
-                    "FX 取消鈕超出 84px @{}dpi {:?}",
+                    "FX 取消鈕超出 84px @{}dpi {:?}: {} > {}",
                     dpi,
-                    lang
+                    lang,
+                    cancel_w,
+                    sc(dpi, 84 - 6)
                 );
+                let fx_add_box = sc(dpi, 82 - 6);
+                let (fx_add_w, _) = measure(lang, dpi, 13, fx_add_box, lang.fx_btn_add());
+                check!(
+                    fx_add_w <= fx_add_box,
+                    "fx_btn_add '{}' 超出 82px @{}dpi {:?}: {} > {}",
+                    lang.fx_btn_add(),
+                    dpi,
+                    lang,
+                    fx_add_w,
+                    fx_add_box
+                );
+                let fx_swap_box = sc(dpi, 96 - 6);
+                let (fx_swap_w, _) = measure(lang, dpi, 12, fx_swap_box, lang.fx_swap_btn());
+                check!(
+                    fx_swap_w <= fx_swap_box,
+                    "fx_swap_btn '{}' 超出 96px @{}dpi {:?}: {} > {}",
+                    lang.fx_swap_btn(),
+                    dpi,
+                    lang,
+                    fx_swap_w,
+                    fx_swap_box
+                );
+                let fx_hint_w = sc(dpi, 316);
+                let fx_hint_h = sc(dpi, 20);
+                for (hname, hmsg) in [
+                    ("fx_err_same_currency", lang.fx_err_same_currency()),
+                    ("fx_err_duplicate", lang.fx_err_duplicate()),
+                ] {
+                    let (hw, hh) = measure(lang, dpi, 12, fx_hint_w, hmsg);
+                    check!(
+                        hw <= fx_hint_w && hh <= fx_hint_h,
+                        "FX 錯誤提示 {} '{}' 超出 316x20 @{}dpi {:?}: {}x{} > {}x{}",
+                        hname,
+                        hmsg,
+                        dpi,
+                        lang,
+                        hw,
+                        hh,
+                        fx_hint_w,
+                        fx_hint_h
+                    );
+                }
+
+                // 9.5) 編輯持股對話框：左側標籤 (92x22) 與底部三按鈕 (w=82)
+                let ep_lbl_w = sc(dpi, 92);
+                let ep_lbl_h = sc(dpi, 22);
+                for (lname, llbl) in [
+                    ("label_shares", lang.label_shares()),
+                    ("label_avg_cost", lang.label_avg_cost()),
+                ] {
+                    let (lw, lh) = measure(lang, dpi, 13, ep_lbl_w, llbl);
+                    check!(
+                        lw <= ep_lbl_w && lh <= ep_lbl_h,
+                        "編輯持股標籤 {} '{}' 超出 92x22 @{}dpi {:?}: {}x{} > {}x{}",
+                        lname,
+                        llbl,
+                        dpi,
+                        lang,
+                        lw,
+                        lh,
+                        ep_lbl_w,
+                        ep_lbl_h
+                    );
+                }
+                let ep_btn_box = sc(dpi, 82 - 6);
+                for (bname, blbl) in [
+                    ("btn_save", lang.btn_save()),
+                    ("btn_clear_pos", lang.btn_clear_pos()),
+                    ("btn_cancel", lang.btn_cancel()),
+                ] {
+                    let (bw, _) = measure(lang, dpi, 13, ep_btn_box, blbl);
+                    check!(
+                        bw <= ep_btn_box,
+                        "編輯持股按鈕 {} '{}' 超出 82px @{}dpi {:?}: {} > {}",
+                        bname,
+                        blbl,
+                        dpi,
+                        lang,
+                        bw,
+                        ep_btn_box
+                    );
+                }
+
+                // 9.6) 主題訊息框按鈕：確定 / 是 / 否 (w=64, semibold 12px)
+                let msg_btn_box = sc(dpi, 64 - 6);
+                for (mname, mlbl) in [
+                    ("btn_ok", lang.btn_ok()),
+                    ("btn_yes", lang.btn_yes()),
+                    ("btn_no", lang.btn_no()),
+                ] {
+                    let (mw, _) = measure_w(lang, dpi, 12, 600, msg_btn_box, mlbl);
+                    check!(
+                        mw <= msg_btn_box,
+                        "主題訊息框按鈕 {} '{}' 超出 64px @{}dpi {:?}: {} > {}",
+                        mname,
+                        mlbl,
+                        dpi,
+                        lang,
+                        mw,
+                        msg_btn_box
+                    );
+                }
 
                 // 10) 個股詳情視窗：窄視窗下無持股提示折行高度 <= 90，精簡持倉金額可放入最小欄值寬
-                let (_, nph) = measure(dpi, 11, sc(dpi, 225), lang.no_position_hint());
-                assert!(
+                let (_, nph) = measure(lang, dpi, 11, sc(dpi, 225), lang.no_position_hint());
+                check!(
                     nph <= sc(dpi, 90),
                     "detail no_position_hint 折行溢高 @{}dpi {:?}",
                     dpi,
@@ -1245,8 +1448,8 @@ mod tests {
                     "+{}",
                     crate::win32_util::format_compact_amount(138_250_000.0, lang)
                 );
-                let (cw, _) = measure_w(dpi, 10, 700, sc(dpi, 80), &compact_sample);
-                assert!(
+                let (cw, _) = measure_w(lang, dpi, 10, 700, sc(dpi, 80), &compact_sample);
+                check!(
                     cw <= sc(dpi, 68),
                     "detail 精簡大額損益 '{}' 過寬 @{}dpi {:?}: {}",
                     compact_sample,
@@ -1256,12 +1459,13 @@ mod tests {
                 );
             }
         }
+        assert!(errs.is_empty(), "LAYOUT FAILURES:\n{}", errs.join("\n"));
 
         // 11) 鍵盤提示：標準預設左側可用寬約 368 邏輯，驗證各語系/解析度可容納
         for &dpi in &dpis {
             let left_avail = sc(dpi, 368);
             for &lang in &langs {
-                let (w, _) = measure(dpi, 12, left_avail, lang.hint_keyboard());
+                let (w, _) = measure(lang, dpi, 12, left_avail, lang.hint_keyboard());
                 assert!(
                     w <= left_avail,
                     "hint_keyboard 跑版 @{}dpi {:?}: {} > {}",
@@ -1285,9 +1489,9 @@ mod tests {
                     crate::win32_util::format_compact_amount(5_000_000_000_000.0, lang)
                 );
                 let two_line = format!("{line1}\r\n{line2}");
-                let (w1, _) = measure(dpi, 13, preview_w, &line1);
-                let (w2, _) = measure(dpi, 13, preview_w, &line2);
-                let (_, h) = measure(dpi, 13, preview_w, &two_line);
+                let (w1, _) = measure(lang, dpi, 13, preview_w, &line1);
+                let (w2, _) = measure(lang, dpi, 13, preview_w, &line2);
+                let (_, h) = measure(lang, dpi, 13, preview_w, &two_line);
                 assert!(
                     w1 <= preview_w,
                     "edit_pos_preview line1 超寬 @{}dpi {:?}",
@@ -1354,18 +1558,18 @@ mod tests {
     /// 確保對話框不會過矮（截斷）或過高（超出螢幕）。
     #[test]
     fn themed_msgbox_body_sizing_bounded() {
-        let bodies = [
-            Lang::ZhTw.save_failed_msg("disk full"),
-            Lang::ZhCn.save_failed_msg("disk full"),
-            Lang::En.save_failed_msg("disk full"),
-            Lang::Ja.save_failed_msg("disk full"),
+        let cases = [
+            (Lang::ZhTw, Lang::ZhTw.save_failed_msg("disk full")),
+            (Lang::ZhCn, Lang::ZhCn.save_failed_msg("disk full")),
+            (Lang::En, Lang::En.save_failed_msg("disk full")),
+            (Lang::Ja, Lang::Ja.save_failed_msg("disk full")),
         ];
         for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
             let scale = dpi as f32 / 96.0;
             // text_avail = 380 - 16*2 - 40 - 12（邏輯）→ 實體
             let avail = ((380.0 - 32.0 - 40.0 - 12.0) * scale).round() as i32;
-            for body in &bodies {
-                let h = wrap_height(dpi, 13, avail, body);
+            for (lang, body) in &cases {
+                let h = wrap_height(*lang, dpi, 13, avail, body);
                 let logical = h as f32 / scale;
                 assert!(
                     logical >= 13.0,
@@ -1398,7 +1602,13 @@ mod tests {
             let btn_w_l = 64i32;
             let btn_h_l = 22i32;
             let text_avail_l = client_w_l - pad_l * 2 - icon_w_l - gap_l;
-            let body_h_phys = wrap_height(dpi, 13, s(text_avail_l), "此股票已在自選股清單中");
+            let body_h_phys = wrap_height(
+                Lang::ZhTw,
+                dpi,
+                13,
+                s(text_avail_l),
+                "此股票已在自選股清單中",
+            );
             let body_h_l = ((body_h_phys as f32 / scale).round() as i32).max(19);
             let content_top_l = 16i32;
             let body_area_h_l = body_h_l.max(icon_w_l);

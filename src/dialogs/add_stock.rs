@@ -287,7 +287,7 @@ unsafe extern "system" fn add_stock_wndproc(
                             ptr::null_mut()
                         };
                         let list_font = if !hdc.is_null() {
-                            font_regular(sc(st.dpi, 13))
+                            font_regular_for_lang(st.lang, sc(st.dpi, 13))
                         } else {
                             ptr::null_mut()
                         };
@@ -596,8 +596,8 @@ where
     }
     apply_dark_title_bar(dlg, cfg.dark_mode);
     let dark = cfg.dark_mode;
-    let font = font_regular(sc(dpi, 13));
-    let small_font = font_regular(sc(dpi, 12));
+    let font = font_regular_for_lang(lang, sc(dpi, 13));
+    let small_font = font_regular_for_lang(lang, sc(dpi, 12));
 
     // 頂部輸入提示
     create_ctrl(

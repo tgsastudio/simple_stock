@@ -14,9 +14,10 @@ use crate::quote::{
     IntradayChartData, QuoteData, build_agent, fetch_intraday_chart, sanitize_symbol,
 };
 use crate::win32_util::{
-    apply_dark_title_bar, draw_text_fit, font_bold, font_regular, font_semibold,
-    format_compact_amount, format_compact_volume, format_number, format_shares, load_app_icon,
-    measure_text_width_gdi, monitor_work_area, open_url_in_browser, rgb, to_wide,
+    apply_dark_title_bar, draw_text_fit, font_bold_for_lang, font_regular_for_lang,
+    font_semibold_for_lang, format_compact_amount, format_compact_volume, format_number,
+    format_shares, load_app_icon, measure_text_width_gdi, monitor_work_area, open_url_in_browser,
+    rgb, to_wide,
 };
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use std::cell::RefCell;
@@ -229,22 +230,24 @@ struct DetailFonts {
     small_bold: HFONT,
     badge: HFONT,
     dpi: u32,
+    lang: Lang,
 }
 
 impl DetailFonts {
-    fn new(dpi: u32) -> Self {
+    fn new(dpi: u32, lang: Lang) -> Self {
         let s = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
         Self {
-            title: font_bold(s(17)),
-            price: font_bold(s(20)),
-            change: font_semibold(s(13)),
-            card_title: font_bold(s(13)),
-            body: font_regular(s(12)),
-            body_bold: font_semibold(s(12)),
-            small: font_regular(s(11)),
-            small_bold: font_bold(s(11)),
-            badge: font_bold(s(10)),
+            title: font_bold_for_lang(lang, s(17)),
+            price: font_bold_for_lang(lang, s(20)),
+            change: font_semibold_for_lang(lang, s(13)),
+            card_title: font_bold_for_lang(lang, s(13)),
+            body: font_regular_for_lang(lang, s(12)),
+            body_bold: font_semibold_for_lang(lang, s(12)),
+            small: font_regular_for_lang(lang, s(11)),
+            small_bold: font_bold_for_lang(lang, s(11)),
+            badge: font_bold_for_lang(lang, s(10)),
             dpi,
+            lang,
         }
     }
 
@@ -813,7 +816,13 @@ impl DetailState {
         let mut rx = w - pad;
 
         // 網頁 ↗ 按鈕
-        let web_w = sc(58);
+        let web_w = pill_width_for_text(
+            dc,
+            lang.btn_web_link(),
+            self.fonts.small_bold,
+            sc(18),
+            sc(58),
+        );
         let web_rc = RECT {
             left: rx - web_w,
             top: top_y,
@@ -1051,7 +1060,7 @@ impl DetailState {
         };
 
         let (st_label, st_bg, st_fg) = self.market_status_badge();
-        let st_w = (measure_text_width_gdi(dc, st_label, self.fonts.badge) + sc(18)).max(sc(68));
+        let st_w = pill_width_for_text(dc, st_label, self.fonts.badge, sc(18), sc(68));
         let st_rc = RECT {
             left: w - pad - st_w,
             top: row2_y + sc(3),
@@ -1310,10 +1319,12 @@ impl DetailState {
         } else {
             lang.detail_footer_source("Yahoo", "--:--:--")
         };
+        let esc_txt = lang.esc_to_close();
+        let esc_w = pill_width_for_text(dc, esc_txt, self.fonts.small, sc(10), sc(120));
         let foot_l_rc = RECT {
             left: pad + sc(2),
             top: foot_top,
-            right: w - pad - sc(120),
+            right: (w - pad - esc_w).max(pad + sc(42)),
             bottom: foot_bot,
         };
         draw_text_rect(
@@ -1325,14 +1336,14 @@ impl DetailState {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         let foot_r_rc = RECT {
-            left: w - pad - sc(120),
+            left: w - pad - esc_w,
             top: foot_top,
             right: w - pad - sc(2),
             bottom: foot_bot,
         };
         draw_text_rect(
             dc,
-            lang.esc_to_close(),
+            esc_txt,
             &foot_r_rc,
             text_dim,
             self.fonts.small,
@@ -2302,7 +2313,13 @@ impl DetailState {
         let lang = self.lang();
         let dec = self.price_decimals();
 
-        let btn_w = sc(74);
+        let btn_w = pill_width_for_text(
+            dc,
+            lang.btn_edit_position(),
+            self.fonts.small_bold,
+            sc(18),
+            sc(74),
+        );
         let btn_rc = RECT {
             left: card.right - sc(14) - btn_w,
             top: card.top + sc(8),
@@ -2821,6 +2838,11 @@ fn draw_round_card(dc: HDC, rc: &RECT, radius: i32, fill: u32, border: u32) {
     }
 }
 
+/// 依文字 GDI 寬度加上左右留白與最小下限計算膠囊按鈕／標籤寬度
+fn pill_width_for_text(dc: HDC, text: &str, font: HFONT, pad_x: i32, min_w: i32) -> i32 {
+    (measure_text_width_gdi(dc, text, font) + pad_x).max(min_w)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_pill(
     dc: HDC,
@@ -3010,8 +3032,9 @@ unsafe extern "system" fn detail_wndproc(
             {
                 let mut st = state_rc.borrow_mut();
                 if new_dpi != st.fonts.dpi {
+                    let lang = st.fonts.lang;
                     st.fonts.destroy();
-                    st.fonts = DetailFonts::new(new_dpi);
+                    st.fonts = DetailFonts::new(new_dpi, lang);
                     st.backbuf.destroy();
                 }
             }
@@ -3099,6 +3122,12 @@ unsafe extern "system" fn detail_wndproc(
                         let new_dark = new_cfg.dark_mode;
                         let ext_changed = st.item.market == Market::Us
                             && st.config.include_us_extended != new_cfg.include_us_extended;
+                        let new_lang = resolve_lang(new_cfg.language);
+                        if new_lang != st.fonts.lang {
+                            let dpi = st.fonts.dpi;
+                            st.fonts.destroy();
+                            st.fonts = DetailFonts::new(dpi, new_lang);
+                        }
                         st.item = updated_item.clone();
                         st.config = new_cfg;
                         Some((dark_changed, new_dark, ext_changed))
@@ -3485,6 +3514,7 @@ pub fn open_stock_detail_window(
         let need_initial_fetch = cached_chart.is_none();
 
         let actual_dpi = GetDpiForWindow(hwnd).max(96);
+        let initial_lang = resolve_lang(config.language);
         let mut detail_state = DetailState {
             hwnd,
             owner_hwnd: owner,
@@ -3500,7 +3530,7 @@ pub fn open_stock_detail_window(
             fetch_gen: 0,
             alive: std::sync::Arc::new(AtomicBool::new(true)),
             last_market_open: false,
-            fonts: DetailFonts::new(actual_dpi),
+            fonts: DetailFonts::new(actual_dpi, initial_lang),
             backbuf: BackBuffer::empty(),
             hits: Vec::new(),
             hover_target: None,
@@ -3897,7 +3927,7 @@ mod tests {
             let dc = CreateCompatibleDC(screen_dc);
             for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
                 let sc = |px: i32| ((px as f64 * dpi as f64) / 96.0).round() as i32;
-                let fonts = DetailFonts::new(dpi);
+                let fonts = DetailFonts::new(dpi, Lang::ZhTw);
                 let chart_w = sc(560);
                 for tz in ["GMT+8", "GMT-5", "GMT-4"] {
                     let w_tz = measure_text_width_gdi(dc, tz, fonts.small_bold);
@@ -4126,12 +4156,12 @@ mod tests {
             let langs = [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja];
             for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
                 let sc = |px: i32| ((px as f64 * dpi as f64) / 96.0).round() as i32;
-                let fonts = DetailFonts::new(dpi);
                 // 對應最小視窗寬度 560 下的繪圖區寬度（約 460）
                 let plot_w = sc(460);
                 let reg_span_w = (plot_w as f64 * (390.0 / 960.0)).round() as i32;
                 let post_span_w = (plot_w as f64 * (240.0 / 960.0)).round() as i32;
                 for &lang in &langs {
+                    let fonts = DetailFonts::new(dpi, lang);
                     let open_w = measure_text_width_gdi(dc, lang.chart_regular_open(), fonts.badge);
                     let close_w =
                         measure_text_width_gdi(dc, lang.chart_regular_close(), fonts.badge);
@@ -4423,7 +4453,7 @@ mod tests {
             let dc = CreateCompatibleDC(screen_dc);
             for &dpi in &[96u32, 144, 192, 240] {
                 let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
-                let fonts = DetailFonts::new(dpi);
+                let fonts = DetailFonts::new(dpi, Lang::En);
                 let cell_w = sc(112);
                 let lbl_gap = sc(6);
 
@@ -4475,6 +4505,92 @@ mod tests {
                     "dpi={dpi}: expected tooltip containing full label and value, got {:?}",
                     tooltips.iter().map(|t| &t.text).collect::<Vec<_>>()
                 );
+            }
+            DeleteDC(dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+        }
+    }
+
+    #[test]
+    fn detail_labels_and_buttons_fit_across_dpi_and_langs() {
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            let dc = CreateCompatibleDC(screen_dc);
+            let langs = [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja];
+            let dpis = [96u32, 120, 144, 168, 192, 240, 288];
+            for &dpi in &dpis {
+                let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+                let min_win_w = sc(560);
+                let pad = sc(14);
+                let gap = sc(10);
+                let half_w = (min_win_w - pad * 2 - gap) / 2;
+
+                for &lang in &langs {
+                    let fonts = DetailFonts::new(dpi, lang);
+
+                    // 1. 頂部「網頁 ↗」按鈕與「Esc 關閉視窗」提示
+                    let web_txt = lang.btn_web_link();
+                    let web_w = pill_width_for_text(dc, web_txt, fonts.small_bold, sc(18), sc(58));
+                    let web_meas = measure_text_width_gdi(dc, web_txt, fonts.small_bold);
+                    assert!(
+                        web_w >= web_meas + sc(8),
+                        "dpi={dpi} lang={lang:?}: web_w={web_w} < measured={web_meas}"
+                    );
+
+                    let esc_txt = lang.esc_to_close();
+                    let esc_w = pill_width_for_text(dc, esc_txt, fonts.small, sc(10), sc(120));
+                    let esc_meas = measure_text_width_gdi(dc, esc_txt, fonts.small);
+                    assert!(
+                        esc_w - sc(2) >= esc_meas,
+                        "dpi={dpi} lang={lang:?}: esc_inner={} < measured={esc_meas}",
+                        esc_w - sc(2)
+                    );
+                    assert!(
+                        min_win_w - pad * 2 - esc_w >= sc(120),
+                        "dpi={dpi} lang={lang:?}: footer source left width too narrow (esc_w={esc_w})"
+                    );
+
+                    // 2. 市場狀態徽章（開市中 / 已休市 / 盤前/盤後）
+                    for badge in [
+                        lang.market_open_badge(),
+                        lang.market_closed_badge(),
+                        lang.market_extended_badge(),
+                    ] {
+                        let badge_w = pill_width_for_text(dc, badge, fonts.badge, sc(18), sc(68));
+                        let badge_meas = measure_text_width_gdi(dc, badge, fonts.badge);
+                        assert!(
+                            badge_w >= badge_meas + sc(8),
+                            "dpi={dpi} lang={lang:?} badge={badge}: badge_w={badge_w} < measured={badge_meas}"
+                        );
+                    }
+
+                    // 3. 左卡標題（開市 / 收盤 + 日期標籤）
+                    let mkt_title_avail = half_w - sc(28);
+                    for title in [lang.detail_market_card(), lang.detail_market_card_closed()] {
+                        let title_w = measure_text_width_gdi(dc, title, fonts.card_title);
+                        assert!(
+                            title_w <= mkt_title_avail,
+                            "dpi={dpi} lang={lang:?} title={title}: title_w={title_w} > avail={mkt_title_avail}"
+                        );
+                    }
+
+                    // 4. 右卡「編輯持股」按鈕與「持股與損益」標題不重疊、不溢出
+                    let edit_txt = lang.btn_edit_position();
+                    let edit_w =
+                        pill_width_for_text(dc, edit_txt, fonts.small_bold, sc(18), sc(74));
+                    let edit_meas = measure_text_width_gdi(dc, edit_txt, fonts.small_bold);
+                    assert!(
+                        edit_w >= edit_meas + sc(8),
+                        "dpi={dpi} lang={lang:?}: edit_w={edit_w} < measured={edit_meas}"
+                    );
+                    let pos_title = lang.detail_position_card();
+                    let pos_title_avail = half_w - sc(14) - sc(14) - sc(8) - edit_w;
+                    let pos_title_w = measure_text_width_gdi(dc, pos_title, fonts.card_title);
+                    assert!(
+                        pos_title_w <= pos_title_avail,
+                        "dpi={dpi} lang={lang:?}: pos_title={pos_title} ({pos_title_w}) > avail={pos_title_avail} (edit_w={edit_w})"
+                    );
+                }
             }
             DeleteDC(dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
