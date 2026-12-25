@@ -1085,6 +1085,23 @@ mod tests {
         };
         assert!(!zero_cost.has_position());
         assert_eq!(zero_cost.pnl(120.0), None);
+
+        // 對稱單邊無效持股（shares == 0.0 && avg_cost > 0.0）與負現價
+        let zero_shares = StockItem {
+            shares: 0.0,
+            avg_cost: 100.0,
+            ..tw.clone()
+        };
+        assert!(!zero_shares.has_position());
+        assert_eq!(zero_shares.pnl(100.0), None);
+
+        let valid_pos = StockItem {
+            shares: 10.0,
+            avg_cost: 100.0,
+            ..tw.clone()
+        };
+        assert!(valid_pos.has_position());
+        assert_eq!(valid_pos.pnl(-5.0), None);
     }
 
     #[test]
@@ -1258,5 +1275,31 @@ mod tests {
         assert_eq!(item.market, Market::Tw);
         assert_eq!(item.shares, 0.0);
         assert_eq!(item.avg_cost, 0.0);
+    }
+
+    #[test]
+    fn load_from_path_refuses_overwrite_when_config_is_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "stock_tw_cfg_dir_io_fail_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let dat_as_dir = dir.join("config.dat");
+        fs::create_dir_all(&dat_as_dir).unwrap();
+
+        let cfg = AppConfig::load_from_path(&dat_as_dir);
+        assert_eq!(cfg.load_issue, Some(ConfigLoadIssue::ReadFailed));
+        assert!(cfg.skip_save_on_unbacked);
+        assert!(
+            !dir.join("config.dat.bak").exists(),
+            "I/O read failure must not create .bak"
+        );
+        assert_eq!(
+            cfg.try_save_to_path(&dat_as_dir),
+            Err(SaveError::RefuseOverwriteUnbacked)
+        );
+        assert!(dat_as_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

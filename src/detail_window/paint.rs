@@ -85,8 +85,6 @@ impl DetailState {
             text_primary,
             text_muted,
             text_dim,
-            up_col,
-            down_col,
             cyan_col,
             blue_col,
             ..
@@ -397,15 +395,13 @@ impl DetailState {
         let price_str = valid_cur.map_or("--".to_string(), |p| format_number(p, dec));
         let p_col = if valid_cur.is_none() {
             text_muted
-        } else if !chg.is_finite() || chg >= 0.0 {
-            up_col
         } else {
-            down_col
+            crate::win32_util::price_fg_color(dark, self.is_red_up(), chg)
         };
 
         let chg_str = if valid_cur.is_some() && chg.is_finite() {
-            let sign = if chg >= 0.0 { "+" } else { "" };
-            let pct_str = format_pct_value(pct, chg >= 0.0);
+            let sign = crate::win32_util::price_change_sign(chg);
+            let pct_str = format_pct_value(pct, crate::win32_util::norm_zero_pct(pct) > 0.0);
             format!("{sign}{} ({pct_str})", format_number(chg, dec))
         } else {
             "--".to_string()
@@ -505,16 +501,18 @@ impl DetailState {
             let (chg_disp, pct_disp, col) = if has_pc {
                 let d_chg = pt.price - c.prev_close;
                 let d_pct = (d_chg / c.prev_close) * 100.0;
-                let sgn = if d_chg >= 0.0 { "+" } else { "" };
-                let col = if d_chg >= 0.0 { up_col } else { down_col };
+                let sgn = crate::win32_util::price_change_sign(d_chg);
+                let col = crate::win32_util::price_fg_color(dark, self.is_red_up(), d_chg);
                 (
                     format!("{sgn}{}", format_number(d_chg, dec)),
-                    format_pct_value(d_pct, d_chg >= 0.0),
+                    format_pct_value(d_pct, crate::win32_util::norm_zero_pct(d_pct) > 0.0),
                     col,
                 )
             } else {
-                let col =
-                    valid_open.map_or(up_col, |op| if pt.price >= op { up_col } else { down_col });
+                let col = valid_open.map_or_else(
+                    || crate::win32_util::price_fg_color(dark, self.is_red_up(), 0.0),
+                    |op| crate::win32_util::price_fg_color(dark, self.is_red_up(), pt.price - op),
+                );
                 ("--".to_string(), "--".to_string(), col)
             };
             let msg = format!(
@@ -1715,8 +1713,6 @@ impl DetailState {
             text_primary,
             text_muted,
             div_col,
-            up_col,
-            down_col,
             blue_col,
             card_border,
             ..
@@ -1843,8 +1839,8 @@ impl DetailState {
         let (mkt_val_str, mkt_compact, pnl_str, pnl_compact, pct_str, pnl_col) =
             match cur_price.and_then(|p| self.item.pnl(p).map(|res| (p, res))) {
                 Some((p, (pnl, pct))) => {
-                    let sgn = if pnl >= 0.0 { "+" } else { "" };
-                    let col = if pnl >= 0.0 { up_col } else { down_col };
+                    let sgn = crate::win32_util::price_change_sign(pnl);
+                    let col = crate::win32_util::price_fg_color(dark, self.is_red_up(), pnl);
                     let mkt_val = self.item.shares * p;
                     let mkt_c = (mkt_val.is_finite() && mkt_val.abs() >= 10_000.0)
                         .then(|| format_compact_amount(mkt_val, lang));
@@ -1855,7 +1851,7 @@ impl DetailState {
                         mkt_c,
                         format!("{sgn}{}", format_number(pnl, dec)),
                         pnl_c,
-                        format_pct_value(pct, pnl >= 0.0),
+                        format_pct_value(pct, crate::win32_util::norm_zero_pct(pct) > 0.0),
                         col,
                     )
                 }

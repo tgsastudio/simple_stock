@@ -2742,4 +2742,179 @@ mod tests {
         let us_idx = fetch_us_indices_with_cancel(&agent, &cancel);
         assert!(us_idx.is_empty());
     }
+
+    #[test]
+    fn test_parse_cnyes_tw_and_us_error_and_invalid_price_boundaries() {
+        let tw_2330 = StockItem {
+            symbol: "2330".into(),
+            name: "台積電".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        let mut by_tw: HashMap<String, Vec<&StockItem>> = HashMap::new();
+        by_tw.insert("2330".to_string(), vec![&tw_2330]);
+
+        let us_nvda = StockItem {
+            symbol: "NVDA".into(),
+            name: "NVIDIA".into(),
+            market: Market::Us,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        let mut by_us: HashMap<String, Vec<&StockItem>> = HashMap::new();
+        by_us.insert("NVDA".to_string(), vec![&us_nvda]);
+
+        for bad_body in [
+            serde_json::json!({}),
+            serde_json::json!({ "data": null }),
+            serde_json::json!({ "data": { "bad": 1 } }),
+            serde_json::json!({ "data": "not-an-array" }),
+        ] {
+            let mut s = HashMap::new();
+            let mut i = HashMap::new();
+            let err_tw = parse_cnyes_tw_response(&bad_body, &by_tw, false, &mut s, &mut i)
+                .expect_err("missing/non-array data must fail for TW");
+            assert_eq!(err_tw.kind, QuoteErrorKind::InvalidResponse);
+
+            let err_us = parse_cnyes_us_response(&bad_body, &by_us, false, &mut s, &mut i)
+                .expect_err("missing/non-array data must fail for US");
+            assert_eq!(err_us.kind, QuoteErrorKind::InvalidResponse);
+        }
+
+        // 成交價 "6" 為 0.0 / 負數 / null 時安全略過，同批合法項目不受影響
+        let tw_mixed = serde_json::json!({
+            "data": [
+                { "0": "TWS:2317:STOCK", "6": 0.0, "21": 150.0 },
+                { "0": "TWS:0050:STOCK", "6": -10.0, "21": 190.0 },
+                { "0": "TWS:2454:STOCK", "6": null, "21": 1200.0 },
+                { "0": "TWS:2330:STOCK", "6": 1050.0, "21": 1040.0, "200009": "台積電" }
+            ]
+        });
+        let mut tw_stocks = HashMap::new();
+        let mut tw_indices = HashMap::new();
+        parse_cnyes_tw_response(&tw_mixed, &by_tw, false, &mut tw_stocks, &mut tw_indices)
+            .expect("mixed TW array should succeed");
+        assert_eq!(tw_stocks.len(), 1);
+        assert!(tw_stocks.contains_key(&tw_2330.key()));
+
+        let us_mixed = serde_json::json!({
+            "data": [
+                { "0": "USS:AAPL:STOCK", "6": 0.0, "21": 220.0 },
+                { "0": "USS:TSLA:STOCK", "6": -5.0, "21": 250.0 },
+                { "0": "USS:MSFT:STOCK", "6": null, "21": 400.0 },
+                { "0": "USS:NVDA:STOCK", "6": 140.0, "21": 138.0, "200009": "NVIDIA" }
+            ]
+        });
+        let mut us_stocks = HashMap::new();
+        let mut us_indices = HashMap::new();
+        parse_cnyes_us_response(&us_mixed, &by_us, false, &mut us_stocks, &mut us_indices)
+            .expect("mixed US array should succeed");
+        assert_eq!(us_stocks.len(), 1);
+        assert!(us_stocks.contains_key(&us_nvda.key()));
+    }
+
+    #[test]
+    fn test_parse_cnyes_intraday_from_body_error_kinds() {
+        let item = StockItem {
+            symbol: "2330".into(),
+            name: "台積電".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+
+        let missing_data = serde_json::json!({});
+        assert_eq!(
+            parse_cnyes_intraday_from_body(&item, &missing_data)
+                .unwrap_err()
+                .kind,
+            QuoteErrorKind::InvalidResponse
+        );
+
+        let bad_status = serde_json::json!({ "data": { "s": "no_data" } });
+        assert_eq!(
+            parse_cnyes_intraday_from_body(&item, &bad_status)
+                .unwrap_err()
+                .kind,
+            QuoteErrorKind::NoIntradayData
+        );
+
+        let missing_quote = serde_json::json!({ "data": { "s": "ok" } });
+        assert_eq!(
+            parse_cnyes_intraday_from_body(&item, &missing_quote)
+                .unwrap_err()
+                .kind,
+            QuoteErrorKind::QuoteNotFound
+        );
+
+        let non_object_quote = serde_json::json!({ "data": { "s": "ok", "quote": [] } });
+        assert_eq!(
+            parse_cnyes_intraday_from_body(&item, &non_object_quote)
+                .unwrap_err()
+                .kind,
+            QuoteErrorKind::QuoteNotFound
+        );
+
+        for bad_price in [
+            serde_json::json!(0.0),
+            serde_json::json!(-12.5),
+            serde_json::json!(null),
+        ] {
+            let body = serde_json::json!({
+                "data": { "s": "ok", "quote": { "6": bad_price, "21": 1000.0 } }
+            });
+            assert_eq!(
+                parse_cnyes_intraday_from_body(&item, &body)
+                    .unwrap_err()
+                    .kind,
+                QuoteErrorKind::NoCurrentPrice
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_mis_quote_entry_fallback_and_prev_close_guard() {
+        // z 為 "-" 時依序退回最佳買價 b
+        let bid_fallback = serde_json::json!({
+            "c": "2330",
+            "n": "台積電",
+            "z": "-",
+            "b": "100.50_100.00_",
+            "a": "101.00_101.50_",
+            "y": "99.00"
+        });
+        let q_bid =
+            parse_mis_quote_entry(&bid_fallback, "2330".into(), "2330", Market::Tw, "09:00:00")
+                .expect("should fall back to best bid");
+        assert!((q_bid.price - 100.50).abs() < 1e-9);
+        assert!((q_bid.change - 1.50).abs() < 1e-9);
+
+        // b 無效時退回最佳賣價 a
+        let ask_fallback = serde_json::json!({
+            "c": "2330",
+            "n": "台積電",
+            "z": "-",
+            "b": "-",
+            "a": "101.25_101.50_",
+            "y": "99.00"
+        });
+        let q_ask =
+            parse_mis_quote_entry(&ask_fallback, "2330".into(), "2330", Market::Tw, "09:00:00")
+                .expect("should fall back to best ask");
+        assert!((q_ask.price - 101.25).abs() < 1e-9);
+
+        // 昨收 y <= 0 或缺失時安全拒絕回傳 None
+        for bad_entry in [
+            serde_json::json!({ "z": "100.00", "y": "0.00" }),
+            serde_json::json!({ "z": "100.00", "y": "-5.00" }),
+            serde_json::json!({ "z": "100.00", "y": "-" }),
+            serde_json::json!({ "z": "100.00" }),
+        ] {
+            assert!(
+                parse_mis_quote_entry(&bad_entry, "2330".into(), "2330", Market::Tw, "09:00:00")
+                    .is_none()
+            );
+        }
+    }
 }

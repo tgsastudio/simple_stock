@@ -1274,6 +1274,10 @@ mod tests {
                     lang.invalid_number_msg(),
                     lang.symbol_not_found(),
                     lang.invalid_partial_position_msg(),
+                    lang.searching(),
+                    lang.verifying_symbol(),
+                    lang.search_no_results(),
+                    lang.add_err_duplicate(),
                     search_conn_err.as_str(),
                 ] {
                     let (_, mh) = measure(lang, dpi, 12, sc(dpi, 406), st_msg);
@@ -1287,8 +1291,68 @@ mod tests {
                         st_msg
                     );
                 }
+                // AddStock 其餘窄控制項（label_avg_cost=82px, label_market=90px, label_shares=90px, btn_close=84px）
+                for (lname, llbl, lw_l) in [
+                    ("label_avg_cost", lang.label_avg_cost(), 82),
+                    ("label_market", lang.label_market(), 90),
+                    ("label_shares", lang.label_shares(), 90),
+                ] {
+                    let avail = sc(dpi, lw_l);
+                    let (lw, _) = measure(lang, dpi, 13, avail, llbl);
+                    check!(
+                        lw <= avail,
+                        "AddStock 標籤 {} '{}' 超出 {}px @{}dpi {:?}: {} > {}",
+                        lname,
+                        llbl,
+                        lw_l,
+                        dpi,
+                        lang,
+                        lw,
+                        avail
+                    );
+                }
+                let add_close_box = sc(dpi, 84 - 6);
+                let (add_close_w, _) = measure(lang, dpi, 13, add_close_box, lang.btn_close());
+                check!(
+                    add_close_w <= add_close_box,
+                    "AddStock btn_close '{}' 超出 84px @{}dpi {:?}: {} > {}",
+                    lang.btn_close(),
+                    dpi,
+                    lang,
+                    add_close_w,
+                    add_close_box
+                );
 
-                // 8) 新版本更新提示彈窗：動態高度 body_h_l 須能完整容納換行實體高度（含日文 3 行）
+                // 7.5) 主視窗個股卡第 1 列持股膠囊 (36px 寬, badge 11px 粗體) 與狀態列右側刷新模式 (120px 上限, 12px)
+                let pos_pill_box = sc(dpi, 36 - 6);
+                let (pos_w, _) =
+                    measure_w(lang, dpi, 11, 700, pos_pill_box, lang.btn_edit_pos_short());
+                check!(
+                    pos_w <= pos_pill_box,
+                    "btn_edit_pos_short '{}' 超出 36px 膠囊 @{}dpi {:?}: {} > {}",
+                    lang.btn_edit_pos_short(),
+                    dpi,
+                    lang,
+                    pos_w,
+                    pos_pill_box
+                );
+                let refresh_max = sc(dpi, 120);
+                for rm in RefreshMode::all() {
+                    let rlbl = lang.refresh_label(rm);
+                    let (rw, _) = measure(lang, dpi, 12, refresh_max, rlbl);
+                    check!(
+                        rw <= refresh_max,
+                        "refresh_label({:?}) '{}' 超出 120px @{}dpi {:?}: {} > {}",
+                        rm,
+                        rlbl,
+                        dpi,
+                        lang,
+                        rw,
+                        refresh_max
+                    );
+                }
+
+                // 8) 新版本更新提示彈窗：動態高度 body_h_l 須能完整容納換行實體高度（含日文 3 行），且兩顆按鈕不溢出
                 let upd_body = lang.update_prompt_body("1.4.4", "1.4.5");
                 let upd_w = sc(dpi, 334);
                 let (_, upd_phys_h) = measure(lang, dpi, 13, upd_w, &upd_body);
@@ -1300,6 +1364,28 @@ mod tests {
                     lang,
                     upd_phys_h,
                     sc(dpi, body_h_l)
+                );
+                let upd_dl_box = sc(dpi, 104 - 6);
+                let (upd_dl_w, _) = measure(lang, dpi, 13, upd_dl_box, lang.btn_download_update());
+                check!(
+                    upd_dl_w <= upd_dl_box,
+                    "UpdatePrompt btn_download_update '{}' 超出 104px @{}dpi {:?}: {} > {}",
+                    lang.btn_download_update(),
+                    dpi,
+                    lang,
+                    upd_dl_w,
+                    upd_dl_box
+                );
+                let upd_close_box = sc(dpi, 96 - 6);
+                let (upd_close_w, _) = measure(lang, dpi, 13, upd_close_box, lang.btn_close());
+                check!(
+                    upd_close_w <= upd_close_box,
+                    "UpdatePrompt btn_close '{}' 超出 96px @{}dpi {:?}: {} > {}",
+                    lang.btn_close(),
+                    dpi,
+                    lang,
+                    upd_close_w,
+                    upd_close_box
                 );
 
                 // 9) 新增貨幣對與換匯對話框：基準/目標標籤 (w=48)、取消 (w=84)、新增 (w=82)、互換 (w=96) 與錯誤提示 (316x20)
@@ -1588,6 +1674,7 @@ mod tests {
             ("AddFx", 348, 224, 332, 208),
             ("FxConverter", 348, 202, 334, 186),
             ("ErrorDetail", 420, 316, 402, 300),
+            ("UpdatePrompt", 370, 122, 352, 106),
         ];
         for &dpi in &dpis {
             for &(name, cw_l, ch_l, mr_l, mb_l) in &dlg_specs {

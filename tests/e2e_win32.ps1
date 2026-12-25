@@ -38,6 +38,18 @@ public static IntPtr FindProcessWindow(string cls, uint pid) {
     }
     return IntPtr.Zero;
 }
+public static System.Collections.Generic.List<IntPtr> FindAllProcessWindows(string cls, uint pid) {
+    var list = new System.Collections.Generic.List<IntPtr>();
+    IntPtr cur = IntPtr.Zero;
+    while ((cur = FindWindowExW(IntPtr.Zero, cur, cls, null)) != IntPtr.Zero) {
+        uint wPid = 0;
+        GetWindowThreadProcessId(cur, out wPid);
+        if (wPid == pid && IsWindowVisible(cur)) {
+            list.Add(cur);
+        }
+    }
+    return list;
+}
 ' -Name U32 -Namespace E2EFull
 
 [void][E2EFull.U32]::SetProcessDpiAwarenessContext([IntPtr](-4))
@@ -50,6 +62,12 @@ function ClickAt([IntPtr]$hwnd, [int]$x, [int]$y) {
     $lp = MakeLParam $x $y
     [void][E2EFull.U32]::PostMessageW($hwnd, 0x0201, [IntPtr]1, $lp) # WM_LBUTTONDOWN
     [void][E2EFull.U32]::PostMessageW($hwnd, 0x0202, [IntPtr]0, $lp) # WM_LBUTTONUP
+}
+
+function GetWindowTitle([IntPtr]$hwnd) {
+    $sb = New-Object System.Text.StringBuilder 512
+    [void][E2EFull.U32]::GetWindowTextW($hwnd, $sb, 512)
+    return $sb.ToString()
 }
 
 function GetCtrlText([IntPtr]$dlg, [int]$id) {
@@ -162,7 +180,11 @@ function GetTopBarCoords([IntPtr]$main) {
     $pad = & $sc 10
     $topY = (& $sc 8) + (& $sc 12)
     $rx = $w - $pad
-    if ($isFloating) { $rx -= (& $sc 22) + (& $sc 4) }
+    $closeX = 0
+    if ($isFloating) {
+        $closeX = $rx - (& $sc 11)
+        $rx -= (& $sc 22) + (& $sc 4)
+    }
     $setX = $rx - (& $sc 16); $rx -= (& $sc 32) + (& $sc 4)
     $addX = $rx - (& $sc 11); $rx -= (& $sc 22) + (& $sc 4)
     $refX = $rx - (& $sc 11); $rx -= (& $sc 22) + (& $sc 4)
@@ -175,7 +197,7 @@ function GetTopBarCoords([IntPtr]$main) {
 
     return @{
         W=$w; H=($rc.Bottom - $rc.Top); DPI=$dpi; Floating=$isFloating; TopY=$topY;
-        SetX=$setX; AddX=$addX; RefX=$refX; PinX=$pinX; FloatX=$floatX; StdX=$stdX
+        CloseX=$closeX; SetX=$setX; AddX=$addX; RefX=$refX; PinX=$pinX; FloatX=$floatX; StdX=$stdX
     }
 }
 
@@ -185,6 +207,8 @@ if (Get-Process -Name simple_stock -ErrorAction SilentlyContinue) {
 
 $exe = Join-Path $PSScriptRoot "..\target\release\simple_stock.exe"
 $cfgPath = "$env:APPDATA\tgsastudio\simple_stock\config\config.dat"
+$cfgDir = Split-Path $cfgPath -Parent
+$preExistingBaks = @(Get-ChildItem "$cfgDir\config.dat*.bak" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
 $backupPath = "$env:TEMP\stock_tw_config_e2e_backup.dat"
 $hadBackup = $false
 if (Test-Path $cfgPath) {
@@ -214,6 +238,8 @@ try {
     if ($main -eq [IntPtr]::Zero) { throw "FAIL: Main window did not appear!" }
     Start-Sleep -Milliseconds 1500
     $c = GetTopBarCoords $main
+    if ($c.Floating) { throw "FAIL: Default launch should be Standard mode!" }
+    if ($c.W -le 0 -or $c.H -le 0) { throw "FAIL: Main window client size invalid ($($c.W)x$($c.H))!" }
     Write-Host "[PASS] 1. Fresh launch visible (Standard=$($c.Floating -eq $false), Size=$($c.W)x$($c.H), DPI=$($c.DPI))"
 
     # 2. 切換兩種視窗模式（標準 -> 浮動 -> 標準）
@@ -319,9 +345,22 @@ try {
     Start-Sleep -Milliseconds 250
     $preview = GetCtrlText $epDlg 103
     if ([string]::IsNullOrWhiteSpace($preview)) { throw "FAIL: Edit Position live preview is empty!" }
+    if ($preview -notmatch "450,000") { throw "FAIL: Edit Position live preview missing expected 450,000 cost basis! Got: '$preview'" }
     [void][E2EFull.U32]::PostMessageW($epDlg, 0x0111, [IntPtr]104, [IntPtr]::Zero) # ID_EP_SAVE
     if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000)) { throw "FAIL: Edit Position dialog did not close on Save!" }
-    Write-Host "[PASS] 6. Edit Position saved with live preview: '$preview'"
+    # 重新開啟 EditPosDlg 驗證 500 @ 900 真實落盤持久化
+    Start-Sleep -Milliseconds 150
+    [void][E2EFull.U32]::PostMessageW($main, 0x0203, [IntPtr]1, (MakeLParam $cardX $cardY)) # WM_LBUTTONDBLCLK
+    $epVerify = Wait-Window "StockTW_EditPosDlg_v2" 4000
+    if ($epVerify -eq [IntPtr]::Zero) { throw "FAIL: Edit Position dialog did not reopen to verify persistence!" }
+    $savedShares = (GetCtrlText $epVerify 101).Trim()
+    $savedCost = GetCtrlText $epVerify 102
+    if ($savedShares -ne "500" -or $savedCost -notmatch "900") {
+        throw "FAIL: Edit Position did not persist! Expected shares='500', cost~'900', got shares='$savedShares', cost='$savedCost'"
+    }
+    [void][E2EFull.U32]::PostMessageW($epVerify, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL
+    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000)) { throw "FAIL: Edit Position verification dialog did not close!" }
+    Write-Host "[PASS] 6. Edit Position saved, persisted (500 @ 900), & live preview verified: '$preview'"
 
     # 7. 設定對話框（四分頁切換驗證 + Windows 開機自動啟動寫入/移除 + GitHub 更新檢查 + 切換語系為英文）
     ClickAt $main $c.SetX $c.TopY
@@ -389,11 +428,15 @@ try {
         throw "FAIL: Windows auto-start registry value was not written on Save!"
     }
 
-    # 重新開啟設定驗證自動啟動核取狀態，取消勾選並儲存以驗證移除機碼
+    # 重新開啟設定驗證英文語系標題重繪與自動啟動核取狀態，取消勾選並儲存以驗證移除機碼
     Start-Sleep -Milliseconds 200
     ClickAt $main $c.SetX $c.TopY
     $setDlg2 = Wait-Window "StockTW_SettingsDlg_v2" 4000
     if ($setDlg2 -eq [IntPtr]::Zero) { throw "FAIL: Settings dialog did not reopen!" }
+    $setTitle = GetWindowTitle $setDlg2
+    if ($setTitle -ne "Settings") {
+        throw "FAIL: Language switch to English did not apply to Settings title! Expected 'Settings', got '$setTitle'"
+    }
     $hAuto2 = [E2EFull.U32]::GetDlgItem($setDlg2, 315)
     $chkState = [int][E2EFull.U32]::SendMessageW($hAuto2, 0x00F0, [IntPtr]::Zero, [IntPtr]::Zero) # BM_GETCHECK
     if ($chkState -ne 1) { throw "FAIL: Auto-start checkbox did not reflect enabled registry state (got $chkState)!" }
@@ -404,7 +447,7 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($regAfterOff)) {
         throw "FAIL: Windows auto-start registry value was not removed when unchecked!"
     }
-    Write-Host "[PASS] 7. Settings 4-tab switch, Windows auto-start toggle (ON/OFF), & GitHub update check succeeded: '$updText'"
+    Write-Host "[PASS] 7. Settings 4-tab switch, English title ('Settings'), auto-start toggle (ON/OFF), & GitHub update check succeeded: '$updText'"
 
     # 7c. 淺色主題驗證：此時 App 已切為淺色，再觸發一次重複股票自繪警示框，
     #     驗證版面（按鈕在客戶區內）且背景為淺色（各通道 > 200），確認有跟著深/淺色設定走。
@@ -460,8 +503,13 @@ try {
     if ([E2EFull.U32]::FindWindowW("StockTW_AddFxDlg_v1", [NullString]::Value) -eq [IntPtr]::Zero) {
         throw "FAIL: Add FX dialog closed despite same-currency error!"
     }
-    [void][E2EFull.U32]::PostMessageW($addFxDlg, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL
-    if (-not (Wait-WindowClosed "StockTW_AddFxDlg_v1" 3000)) { throw "FAIL: Add FX dialog did not close!" }
+    # 改選不在預設清單中的合法配對 GBP / JPY（COMMON_CURRENCIES 索引 6 與 2），送出確認寫檔並關閉
+    [void][E2EFull.U32]::SendMessageW($cbBase, 0x014E, [IntPtr]6, [IntPtr]::Zero)  # CB_SETCURSEL 6 (GBP)
+    [void][E2EFull.U32]::SendMessageW($cbQuote, 0x014E, [IntPtr]2, [IntPtr]::Zero) # CB_SETCURSEL 2 (JPY)
+    [void][E2EFull.U32]::PostMessageW($addFxDlg, 0x0111, [IntPtr]505, [IntPtr]::Zero) # ID_FX_ADD_OK
+    if (-not (Wait-WindowClosed "StockTW_AddFxDlg_v1" 3000)) {
+        throw "FAIL: Add FX dialog did not close after submitting valid pair GBP/JPY!"
+    }
     # 驗證點擊快速換匯入口列開啟「快速換匯計算機」對話框並輸入金額
     $convBarY = $filterY + (& $sc 28)
     ClickAt $main ([int]($c.W / 2)) $convBarY
@@ -477,9 +525,9 @@ try {
     Start-Sleep -Milliseconds 120
     ClickAt $main $c.RefX $c.TopY        # Force refresh
     Start-Sleep -Milliseconds 300
-    Write-Host "[PASS] 8. Filter tabs (TW/US/FX), FX same-currency guard, converter input, and manual refresh verified"
+    Write-Host "[PASS] 8. Filter tabs (TW/US/FX), FX same-currency guard, valid pair GBP/JPY added, converter input, and manual refresh verified"
 
-    # 8b. 鍵盤導覽 + 個股詳情子視窗（開啟 -> 同檔重複喚醒不重複開窗 -> Esc 關閉）
+    # 8b. 鍵盤導覽 + 個股詳情子視窗（開啟 -> 同檔重複喚醒不重複開窗）
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) # VK_DOWN -> focus card 0
     Start-Sleep -Milliseconds 120
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero) # VK_RETURN -> open detail
@@ -491,9 +539,39 @@ try {
     Start-Sleep -Milliseconds 250
     $det2 = [E2EFull.U32]::FindWindowW("StockTW_DetailWindow_v1", [NullString]::Value)
     if ($det2 -ne $det1) { throw "FAIL: Re-opening same stock created a different detail window!" }
+    $det1Title = GetWindowTitle $det1
+    Write-Host "[PASS] 8b. Keyboard navigation & Detail window single-wake verified ('$det1Title')"
+
+    # 8b-sync. 詳情子視窗內編輯持股同步主視窗 ＋ 同檔跨視窗編輯互斥
+    [void][E2EFull.U32]::PostMessageW($det1, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E -> EditPosDlg from detail
+    $epDet = Wait-Window "StockTW_EditPosDlg_v2" 4000
+    if ($epDet -eq [IntPtr]::Zero) { throw "FAIL: Edit Position dialog did not open from Detail window!" }
+    # 對主視窗同檔送出 VK_E 嘗試再開第二個編輯框，應受互斥保護而維持僅 1 窗且 HWND 相同
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E
+    Start-Sleep -Milliseconds 200
+    $epList = [E2EFull.U32]::FindAllProcessWindows("StockTW_EditPosDlg_v2", [uint32]$proc.Id)
+    if ($epList.Count -ne 1 -or $epList[0] -ne $epDet) {
+        throw "FAIL: Cross-window same-stock edit mutual exclusion failed! Count=$($epList.Count)"
+    }
+    SetCtrlText $epDet 101 "600"
+    SetCtrlText $epDet 102 "850"
+    Start-Sleep -Milliseconds 120
+    [void][E2EFull.U32]::PostMessageW($epDet, 0x0111, [IntPtr]1, [IntPtr]::Zero) # IDOK
+    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000)) { throw "FAIL: Detail Edit Position dialog did not close on IDOK!" }
     [void][E2EFull.U32]::PostMessageW($det1, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) # VK_ESCAPE
     if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000)) { throw "FAIL: Detail window did not close on Esc!" }
-    Write-Host "[PASS] 8b. Keyboard navigation & Detail window lifecycle (open, single-wake, Esc close) verified"
+    Start-Sleep -Milliseconds 150
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E
+    $epSyncVerify = Wait-Window "StockTW_EditPosDlg_v2" 4000
+    if ($epSyncVerify -eq [IntPtr]::Zero) { throw "FAIL: Main Edit Position dialog did not open after detail sync!" }
+    $syncShares = (GetCtrlText $epSyncVerify 101).Trim()
+    $syncCost = GetCtrlText $epSyncVerify 102
+    if ($syncShares -ne "600" -or $syncCost -notmatch "850") {
+        throw "FAIL: Detail position edit did not sync to main window! Expected 600 @ 850, got shares='$syncShares', cost='$syncCost'"
+    }
+    [void][E2EFull.U32]::PostMessageW($epSyncVerify, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL
+    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000)) { throw "FAIL: Sync verification Edit Position dialog did not close!" }
+    Write-Host "[PASS] 8b-sync. Detail-window edit mutex, save sync (600 @ 850) to main, & Esc close verified"
 
     # 8b2. 跨分頁大盤開關排列組合（美股關閉 -> 切台股 -> 台股開啟 -> 點大盤開唯讀走勢視窗 -> 浮動模式切換組別）
     $idxToggleX = $c.W - (& $sc 24)
@@ -554,7 +632,21 @@ try {
     if ($delBox2 -eq [IntPtr]::Zero) { throw "FAIL: Second delete confirmation MsgBox did not appear!" }
     [void][E2EFull.U32]::PostMessageW($delBox2, 0x0111, [IntPtr]6, [IntPtr]::Zero) # IDYES (confirm)
     [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000)
-    Write-Host "[PASS] 8c. Dirty-guard confirm & keyboard Delete (cancel + confirm) verified"
+    # 刪除落盤確認：原第 0 筆卡片 (2330) 已移除，按 VK_DOWN + VK_RETURN 不可再開啟原刪除個股
+    Start-Sleep -Milliseconds 200
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) # VK_DOWN
+    Start-Sleep -Milliseconds 120
+    [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero) # VK_RETURN
+    $detAfterDel = Wait-Window "StockTW_DetailWindow_v1" 600
+    if ($detAfterDel -ne [IntPtr]::Zero) {
+        $afterTitle = GetWindowTitle $detAfterDel
+        if ($afterTitle -eq $det1Title -or $afterTitle -match "\b2330\b") {
+            throw "FAIL: Deleted stock still opened at card 0 after VK_DELETE! Title: '$afterTitle'"
+        }
+        [void][E2EFull.U32]::PostMessageW($detAfterDel, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) # VK_ESCAPE
+        [void](Wait-WindowClosed "StockTW_DetailWindow_v1" 3000)
+    }
+    Write-Host "[PASS] 8c. Dirty-guard confirm & keyboard Delete (cancel + confirm + removal verified)"
 
     # 9. 驗證 DPAPI 加密檔案（檔頭為 SSTK\x01 且不含明文 2454）與低記憶體
     $pInfo = Get-Process -Id $proc.Id
@@ -571,12 +663,14 @@ try {
     if (-not $headerOk -or $textLossy.Contains("2454")) { throw "FAIL: config.dat encryption check failed!" }
     Write-Host "[PASS] 9. DPAPI encryption verified (no plaintext leak) & Memory: Private=${privMb} MB, WS=${wsMb} MB"
 
-    # 10. 重啟驗證視窗位置與狀態延續
+    # 10. 重啟驗證 DWM 隱形邊框負座標 (-7, 180) 位置記憶與狀態延續（高度取安全值避免低解析度螢幕裁切）
     $proc = Start-Process $exe -PassThru
     $main2 = Wait-Window "StockTW_MainWindow_v2" 5000
     if ($main2 -eq [IntPtr]::Zero) { throw "FAIL: Relaunch failed!" }
     Start-Sleep -Milliseconds 300
-    [void][E2EFull.U32]::MoveWindow($main2, 260, 180, 960, 1120, $true)
+    $dpi2 = [Math]::Max(96, [int][E2EFull.U32]::GetDpiForWindow($main2))
+    $sc2 = { param($px) [int][Math]::Round($px * $dpi2 / 96.0) }
+    [void][E2EFull.U32]::MoveWindow($main2, -7, 180, (& $sc2 360), (& $sc2 420), $true)
     Start-Sleep -Milliseconds 300
     [void][E2EFull.U32]::PostMessageW($main2, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     if (-not $proc.WaitForExit(4000)) { throw "FAIL: Second exit failed!" }
@@ -587,8 +681,8 @@ try {
     Start-Sleep -Milliseconds 300
     $r3 = New-Object E2EFull.U32+RECT
     [void][E2EFull.U32]::GetWindowRect($main3, [ref]$r3)
-    if ([Math]::Abs($r3.Left - 260) -gt 4 -or [Math]::Abs($r3.Top - 180) -gt 4) {
-        throw "FAIL: Window position not restored! Expected ~(260,180), got ($($r3.Left),$($r3.Top))"
+    if ([Math]::Abs($r3.Left - (-7)) -gt 4 -or [Math]::Abs($r3.Top - 180) -gt 4) {
+        throw "FAIL: DWM negative window position not restored! Expected ~(-7,180), got ($($r3.Left),$($r3.Top))"
     }
     # 驗證單一執行個體：重複開啟會立即喚醒原視窗並結束第二個行程
     $dup = Start-Process $exe -PassThru
@@ -598,7 +692,7 @@ try {
     }
     [void][E2EFull.U32]::PostMessageW($main3, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     if (-not $proc.WaitForExit(4000)) { throw "FAIL: Third exit failed!" }
-    Write-Host "[PASS] 10. Restart, window position & single-instance verified (($($r3.Left),$($r3.Top)), ExitCode=$($proc.ExitCode))"
+    Write-Host "[PASS] 10. Restart, DWM negative window position & single-instance verified (($($r3.Left),$($r3.Top)), ExitCode=$($proc.ExitCode))"
 
     # 11. 驗證 Microsoft Store 模擬模式 (STOCK_TW_FORCE_STORE=1) 的「關於」介面與作者的話/FAQ
     $prevForceStore = $env:STOCK_TW_FORCE_STORE
@@ -640,13 +734,21 @@ try {
 
     [void][E2EFull.U32]::PostMessageW($setDlg4, 0x0111, [IntPtr]314, [IntPtr]::Zero) # ID_SET_CANCEL
     [void](Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000)
+    # 關閉 Store 模擬行程，避免跨步驟污染後續一般模式驗證
+    [void][E2EFull.U32]::PostMessageW($main4, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
+    if (-not $proc.WaitForExit(4000)) { throw "FAIL: Store-mode process did not exit cleanly!" }
     Write-Host "[PASS] 11. Store-mode UI, single Check Update button, Author Note & FAQ verified"
 
-    # 12. 交易式存檔回滾：將 config.dat 設為唯讀，儲存設定應跳出警示且對話框保持開啟不誤關閉
+    # 12. 交易式存檔回滾（一般模式）：將 config.dat 設為唯讀，儲存設定應跳出警示且對話框保持開啟不誤關閉
+    $proc = Start-Process $exe -PassThru
+    $main4b = Wait-Window "StockTW_MainWindow_v2" 5000
+    if ($main4b -eq [IntPtr]::Zero) { throw "FAIL: Normal-mode relaunch for Step 12 failed!" }
+    Start-Sleep -Milliseconds 300
+    $c4b = GetTopBarCoords $main4b
     $cfgItem = Get-Item $cfgPath
     $cfgItem.IsReadOnly = $true
     try {
-        ClickAt $main4 $c4.SetX $c4.TopY
+        ClickAt $main4b $c4b.SetX $c4b.TopY
         $setRo = Wait-Window "StockTW_SettingsDlg_v2" 4000
         if ($setRo -eq [IntPtr]::Zero) { throw "FAIL: Settings dialog did not open for readonly test!" }
         [void][E2EFull.U32]::PostMessageW($setRo, 0x0111, [IntPtr]313, [IntPtr]::Zero) # ID_SET_SAVE
@@ -664,15 +766,17 @@ try {
     }
     Write-Host "[PASS] 12. Transactional save failure alert & dialog preservation verified on read-only config.dat"
 
-    # 13. 浮動模式獨立視窗位置記憶（切換至浮動 -> 移動至 (320, 220) -> WM_CLOSE -> 重啟驗證仍為浮動且座標還原）
-    ClickAt $main4 $c4.FloatX $c4.TopY
+    # 13. 浮動模式獨立視窗位置記憶（切換至浮動 -> 移動至 (320, 220) -> 點擊右上角 ✕ 關閉 -> 重啟驗證仍為浮動且座標還原）
+    ClickAt $main4b $c4b.FloatX $c4b.TopY
     Start-Sleep -Milliseconds 350
-    $cFloat = GetTopBarCoords $main4
+    $cFloat = GetTopBarCoords $main4b
     if (-not $cFloat.Floating) { throw "FAIL: Did not switch to Floating mode for Step 13!" }
-    [void][E2EFull.U32]::MoveWindow($main4, 320, 220, $cFloat.W, $cFloat.H, $true)
+    [void][E2EFull.U32]::MoveWindow($main4b, 320, 220, $cFloat.W, $cFloat.H, $true)
     Start-Sleep -Milliseconds 250
-    [void][E2EFull.U32]::PostMessageW($main4, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
-    if (-not $proc.WaitForExit(4000)) { throw "FAIL: Floating mode exit failed!" }
+    $cFloat = GetTopBarCoords $main4b
+    if ($cFloat.CloseX -le 0) { throw "FAIL: Floating CloseApp (✕) coordinate unavailable!" }
+    ClickAt $main4b $cFloat.CloseX $cFloat.TopY # 點擊浮動右上角 ✕ (HitTarget::CloseApp -> WM_CLOSE)
+    if (-not $proc.WaitForExit(4000)) { throw "FAIL: Floating mode exit via ✕ button failed!" }
 
     $proc = Start-Process $exe -PassThru
     $main5 = Wait-Window "StockTW_MainWindow_v2" 5000
@@ -687,14 +791,15 @@ try {
     }
     [void][E2EFull.U32]::PostMessageW($main5, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     if (-not $proc.WaitForExit(4000)) { throw "FAIL: Final exit failed!" }
-    Write-Host "[PASS] 13. Floating mode persistence & independent position memory verified (($($rFloat.Left),$($rFloat.Top)))"
+    Write-Host "[PASS] 13. Floating mode ✕ close, persistence & independent position memory verified (($($rFloat.Left),$($rFloat.Top)))"
 
-    Write-Host "`n=== ALL 16 FULL-FEATURE E2E TESTS PASSED! ==="
+    Write-Host "`n=== ALL 19 FULL-FEATURE E2E TESTS PASSED! ==="
 }
 finally {
     if ($proc -and -not $proc.HasExited) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     }
+    Get-Process -Name simple_stock -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     if (Test-Path $cfgPath) {
         try { (Get-Item $cfgPath).IsReadOnly = $false } catch {}
     }
@@ -704,6 +809,9 @@ finally {
     } elseif (-not $hadBackup -and (Test-Path $cfgPath)) {
         Remove-Item $cfgPath -Force -ErrorAction SilentlyContinue
     }
+    Get-ChildItem "$cfgDir\config.dat*.bak" -ErrorAction SilentlyContinue | Where-Object {
+        $preExistingBaks -notcontains $_.FullName
+    } | Remove-Item -Force -ErrorAction SilentlyContinue
     try {
         if ($hadOrigAutoStart) {
             Set-ItemProperty -Path $runRegPath -Name $runRegName -Value $origAutoStart -ErrorAction SilentlyContinue

@@ -1,3 +1,6 @@
+use super::validation::{
+    PositionPairError, has_unsaved_add_position_input, parse_and_validate_position_pair,
+};
 use super::*;
 
 // ============================================================================
@@ -32,56 +35,46 @@ struct AddStockState<'a> {
 }
 
 fn add_stock_has_unsaved_position(hwnd: HWND) -> bool {
-    [ID_ADD_SHARES, ID_ADD_COST].iter().any(|&id| {
-        let raw = get_ctrl_text(hwnd, id);
-        if raw.trim().is_empty() {
-            return false;
-        }
-        match parse_optional_nonneg_decimal(&raw) {
-            Ok(v) => v != 0.0,
-            Err(()) => true,
-        }
-    })
+    has_unsaved_add_position_input(
+        &get_ctrl_text(hwnd, ID_ADD_SHARES),
+        &get_ctrl_text(hwnd, ID_ADD_COST),
+    )
 }
 
 fn read_add_position(hwnd: HWND, st: &AddStockState<'_>) -> Option<(f64, f64)> {
-    let Some(shares) =
-        validate_decimal_field(hwnd, ID_ADD_SHARES, st.lang, st.dark, st.lang.add_title())
-    else {
-        st.status_is_error.set(true);
-        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_number_msg());
-        return None;
-    };
-    let Some(avg_cost) =
-        validate_decimal_field(hwnd, ID_ADD_COST, st.lang, st.dark, st.lang.add_title())
-    else {
-        st.status_is_error.set(true);
-        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.invalid_number_msg());
-        return None;
-    };
-    if (shares > 0.0) != (avg_cost > 0.0) {
-        let msg = st.lang.invalid_partial_position_msg();
-        st.status_is_error.set(true);
-        set_ctrl_text(hwnd, ID_ADD_STATUS, msg);
-        show_themed_message(
-            hwnd,
-            st.lang.add_title(),
-            msg,
-            MsgKind::Warn,
-            st.dark,
-            st.lang,
-        );
-        let focus_id = if shares == 0.0 {
-            ID_ADD_SHARES
-        } else {
-            ID_ADD_COST
-        };
-        unsafe {
-            SetFocus(GetDlgItem(hwnd, focus_id));
+    let shares_raw = get_ctrl_text(hwnd, ID_ADD_SHARES);
+    let cost_raw = get_ctrl_text(hwnd, ID_ADD_COST);
+    match parse_and_validate_position_pair(&shares_raw, &cost_raw) {
+        Ok(pair) => Some(pair),
+        Err(err) => {
+            let (msg, focus_id) = match err {
+                PositionPairError::InvalidShares => (st.lang.invalid_number_msg(), ID_ADD_SHARES),
+                PositionPairError::InvalidCost => (st.lang.invalid_number_msg(), ID_ADD_COST),
+                PositionPairError::PartialPosition { zero_shares } => (
+                    st.lang.invalid_partial_position_msg(),
+                    if zero_shares {
+                        ID_ADD_SHARES
+                    } else {
+                        ID_ADD_COST
+                    },
+                ),
+            };
+            st.status_is_error.set(true);
+            set_ctrl_text(hwnd, ID_ADD_STATUS, msg);
+            show_themed_message(
+                hwnd,
+                st.lang.add_title(),
+                msg,
+                MsgKind::Warn,
+                st.dark,
+                st.lang,
+            );
+            unsafe {
+                SetFocus(GetDlgItem(hwnd, focus_id));
+            }
+            None
         }
-        return None;
     }
-    Some((shares, avg_cost))
 }
 
 fn try_push_stock(hwnd: HWND, st: &AddStockState<'_>, item: StockItem) {

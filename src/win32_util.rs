@@ -488,6 +488,15 @@ pub fn price_fg_color(dark: bool, red_up: bool, change: f64) -> u32 {
     price_colors(dark, use_red).fg
 }
 
+/// 依與 `price_fg_color` 一致的平盤門檻回傳漲跌正負號前綴（嚴格大於 `1e-6` 回傳 `"+"`，平盤／下跌／非有限值回傳 `""`）
+pub fn price_change_sign(change: f64) -> &'static str {
+    if change.is_finite() && change > 1e-6 {
+        "+"
+    } else {
+        ""
+    }
+}
+
 /// 將極接近零的百分比正規化為 `0.0`，避免四捨五入出現 `-0.00%`
 pub fn norm_zero_pct(pct: f64) -> f64 {
     if !pct.is_finite() || pct.abs() < 0.005 {

@@ -558,64 +558,146 @@ fn narrow_kv_cell_protects_value_width_and_records_ellipsis_tooltip() {
     unsafe {
         let screen_dc = GetDC(ptr::null_mut());
         let dc = CreateCompatibleDC(screen_dc);
-        for &dpi in &[96u32, 144, 192, 240] {
-            let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
-            let fonts = DetailFonts::new(dpi, Lang::En);
-            let cell_w = sc(112);
-            let lbl_gap = sc(6);
+        for &lang in &[Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
+            for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
+                let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+                let fonts = DetailFonts::new(dpi, lang);
+                let cell_w = sc(112);
+                let lbl_gap = sc(6);
 
-            // 模擬英文窄寬度：長標籤 "Unrealized P&L" + 金額 "+12,345.67"
-            let lbl = Lang::En.lbl_unrealized_pnl();
-            let val = "+12,345.67".to_string();
-            let raw_lbl_w = measure_text_width_gdi(dc, lbl, fonts.small) + lbl_gap;
-            let v_std_w = measure_text_width_gdi(dc, &val, fonts.body_bold);
-            let v_min_w = measure_text_width_gdi(dc, &val, fonts.badge);
-            let (actual_lbl_w, lbl_draw_w, val_avail_w) =
-                allocate_kv_cell_widths(cell_w, raw_lbl_w, v_std_w, v_min_w, sc(38), lbl_gap);
-            assert!(
-                val_avail_w >= ((cell_w * 55) / 100).min(v_std_w),
-                "dpi={dpi}: val_avail_w={val_avail_w} compressed below protected floor (cell_w={cell_w}, v_std_w={v_std_w})"
-            );
-            assert!(
-                val_avail_w >= v_min_w.min(cell_w - sc(38).min((cell_w * 45) / 100)),
-                "dpi={dpi}: val_avail_w={val_avail_w} < v_min_w={v_min_w}"
-            );
-            assert!(actual_lbl_w >= lbl_draw_w);
+                let lbl = lang.lbl_unrealized_pnl();
+                let val = "+12,345.67".to_string();
+                let raw_lbl_w = measure_text_width_gdi(dc, lbl, fonts.small) + lbl_gap;
+                let v_std_w = measure_text_width_gdi(dc, &val, fonts.body_bold);
+                let v_min_w = measure_text_width_gdi(dc, &val, fonts.badge);
+                let (actual_lbl_w, lbl_draw_w, val_avail_w) =
+                    allocate_kv_cell_widths(cell_w, raw_lbl_w, v_std_w, v_min_w, sc(38), lbl_gap);
+                assert!(
+                    val_avail_w >= ((cell_w * 55) / 100).min(v_std_w),
+                    "lang={lang:?} dpi={dpi}: val_avail_w={val_avail_w} compressed below protected floor (cell_w={cell_w}, v_std_w={v_std_w})"
+                );
+                assert!(
+                    val_avail_w >= v_min_w.min(cell_w - sc(38).min((cell_w * 45) / 100)),
+                    "lang={lang:?} dpi={dpi}: val_avail_w={val_avail_w} < v_min_w={v_min_w}"
+                );
+                assert!(actual_lbl_w >= lbl_draw_w);
 
-            // 透過 draw_kv_rows 實際繪製窄卡片，確認標籤縮略時仍會記錄完整 tooltip
-            let card = RECT {
-                left: 0,
-                top: 0,
-                right: sc(261),
-                bottom: sc(118),
-            };
-            let rows = [
-                (
-                    KvCell::new(Lang::En.lbl_shares(), "1,000".to_string(), 0),
-                    KvCell::new(Lang::En.lbl_avg_cost(), "123.45".to_string(), 0),
-                ),
-                (
-                    KvCell::new(Lang::En.lbl_total_cost(), "123,450.00".to_string(), 0),
-                    KvCell::new(Lang::En.lbl_market_value(), "135,795.67".to_string(), 0),
-                ),
-                (
-                    KvCell::new(lbl, val.clone(), 0),
-                    KvCell::new(Lang::En.lbl_return_pct(), "+10.00%".to_string(), 0),
-                ),
-            ];
-            let mut tooltips = Vec::new();
-            draw_kv_rows(dc, &card, sc(44), &rows, &fonts, 0, &mut tooltips);
-            assert!(
-                tooltips
-                    .iter()
-                    .any(|t| t.text.contains(lbl) && t.text.contains(&val)),
-                "dpi={dpi}: expected tooltip containing full label and value, got {:?}",
-                tooltips.iter().map(|t| &t.text).collect::<Vec<_>>()
-            );
+                // 透過 draw_kv_rows 實際繪製窄卡片，確認四語系標籤縮略時皆會記錄完整 tooltip
+                let card = RECT {
+                    left: 0,
+                    top: 0,
+                    right: sc(230),
+                    bottom: sc(118),
+                };
+                let tip_val = "+1,234,567.89".to_string();
+                let rows = [
+                    (
+                        KvCell::new(lang.lbl_shares(), "1,000".to_string(), 0),
+                        KvCell::new(lang.lbl_avg_cost(), "123.45".to_string(), 0),
+                    ),
+                    (
+                        KvCell::new(lang.lbl_total_cost(), "123,450.00".to_string(), 0),
+                        KvCell::new(lang.lbl_market_value(), "135,795.67".to_string(), 0),
+                    ),
+                    (
+                        KvCell::new(lbl, tip_val.clone(), 0),
+                        KvCell::new(lang.lbl_return_pct(), "+10.00%".to_string(), 0),
+                    ),
+                ];
+                let mut tooltips = Vec::new();
+                draw_kv_rows(dc, &card, sc(44), &rows, &fonts, 0, &mut tooltips);
+                assert!(
+                    tooltips
+                        .iter()
+                        .any(|t| t.text.contains(lbl) && t.text.contains(&tip_val)),
+                    "lang={lang:?} dpi={dpi}: expected tooltip containing full label and value, got {:?}",
+                    tooltips.iter().map(|t| &t.text).collect::<Vec<_>>()
+                );
+            }
         }
         DeleteDC(dc);
         ReleaseDC(ptr::null_mut(), screen_dc);
     }
+}
+
+#[test]
+fn plan_detail_window_slot_handles_mru_eviction_and_modal_guard() {
+    // 1. 未滿 6 窗開新檔 -> OpenNew { evict: None }
+    let mut entries = vec![("Tw:2330".to_string(), 101), ("Tw:2317".to_string(), 102)];
+    assert_eq!(
+        plan_detail_window_slot(&mut entries, "Tw:0050", 6, |_| true),
+        DetailSlotPlan::OpenNew { evict: None }
+    );
+    assert_eq!(entries.len(), 2);
+
+    // 2. 已存在同檔 -> WakeExisting(h) 且該項目移至尾端（MRU 更新）
+    let mut entries = vec![
+        ("Tw:2330".to_string(), 101),
+        ("Tw:2317".to_string(), 102),
+        ("Us:NVDA".to_string(), 103),
+    ];
+    assert_eq!(
+        plan_detail_window_slot(&mut entries, "Tw:2330", 6, |_| true),
+        DetailSlotPlan::WakeExisting(101)
+    );
+    assert_eq!(
+        entries,
+        vec![
+            ("Tw:2317".to_string(), 102),
+            ("Us:NVDA".to_string(), 103),
+            ("Tw:2330".to_string(), 101),
+        ]
+    );
+
+    // 3. 已滿 6 窗且全部可淘汰 -> 淘汰最早（index 0）視窗
+    let mut full = vec![
+        ("Tw:2330".to_string(), 101),
+        ("Tw:2317".to_string(), 102),
+        ("Tw:0050".to_string(), 103),
+        ("Us:NVDA".to_string(), 104),
+        ("Us:AAPL".to_string(), 105),
+        ("Us:TSLA".to_string(), 106),
+    ];
+    assert_eq!(
+        plan_detail_window_slot(&mut full, "Us:MSFT", 6, |_| true),
+        DetailSlotPlan::OpenNew { evict: Some(101) }
+    );
+    assert_eq!(full.len(), 5);
+    assert!(!full.iter().any(|(_, h)| *h == 101));
+
+    // 4. 已滿 6 窗且最早 2 窗正開啟模態編輯（is_evictable == false）-> 跳過前 2 窗，淘汰第 3 窗
+    let mut guarded = vec![
+        ("Tw:2330".to_string(), 101),
+        ("Tw:2317".to_string(), 102),
+        ("Tw:0050".to_string(), 103),
+        ("Us:NVDA".to_string(), 104),
+        ("Us:AAPL".to_string(), 105),
+        ("Us:TSLA".to_string(), 106),
+    ];
+    assert_eq!(
+        plan_detail_window_slot(&mut guarded, "Us:MSFT", 6, |h| h != 101 && h != 102),
+        DetailSlotPlan::OpenNew { evict: Some(103) }
+    );
+    assert_eq!(guarded.len(), 5);
+    assert_eq!(guarded[0].1, 101);
+    assert_eq!(guarded[1].1, 102);
+    assert!(!guarded.iter().any(|(_, h)| *h == 103));
+
+    // 5. 已滿 6 窗且全數 6 窗皆在模態編輯中 -> BlockedFocus(last_h) 且 entries 不變
+    let locked_initial = vec![
+        ("Tw:2330".to_string(), 101),
+        ("Tw:2317".to_string(), 102),
+        ("Tw:0050".to_string(), 103),
+        ("Us:NVDA".to_string(), 104),
+        ("Us:AAPL".to_string(), 105),
+        ("Us:TSLA".to_string(), 106),
+    ];
+    let mut locked = locked_initial.clone();
+    assert_eq!(
+        plan_detail_window_slot(&mut locked, "Us:MSFT", 6, |_| false),
+        DetailSlotPlan::BlockedFocus(106)
+    );
+    assert_eq!(locked, locked_initial);
 }
 
 #[test]
@@ -700,5 +782,120 @@ fn detail_labels_and_buttons_fit_across_dpi_and_langs() {
         }
         DeleteDC(dc);
         ReleaseDC(ptr::null_mut(), screen_dc);
+    }
+}
+
+#[test]
+fn price_fg_color_sign_and_norm_zero_pct_stay_consistent_across_layers() {
+    use crate::win32_util::{norm_zero_pct, price_change_sign, price_colors, price_fg_color};
+
+    for dark in [false, true] {
+        for red_up in [false, true] {
+            let up_col = price_colors(dark, red_up).fg;
+            let down_col = price_colors(dark, !red_up).fg;
+            let flat_col = price_fg_color(dark, red_up, 0.0);
+
+            // 上漲 (+1.25)
+            assert_eq!(price_fg_color(dark, red_up, 1.25), up_col);
+            assert_eq!(price_change_sign(1.25), "+");
+            assert!(norm_zero_pct(1.25) > 0.0);
+            assert_eq!(format_pct_value(1.25, norm_zero_pct(1.25) > 0.0), "+1.25%");
+
+            // 下跌 (-1.25)
+            assert_eq!(price_fg_color(dark, red_up, -1.25), down_col);
+            assert_eq!(price_change_sign(-1.25), "");
+            assert!(norm_zero_pct(-1.25) < 0.0);
+            assert_eq!(
+                format_pct_value(-1.25, norm_zero_pct(-1.25) > 0.0),
+                "-1.25%"
+            );
+
+            // 平盤 (0.0, -0.0, 1e-9) 須與主視窗一致：中性灰且無 + 號
+            for flat in [0.0, -0.0, 1e-9, -1e-9] {
+                assert_eq!(
+                    price_fg_color(dark, red_up, flat),
+                    flat_col,
+                    "flat={flat} must match neutral flat color"
+                );
+                assert_ne!(flat_col, up_col);
+                assert_ne!(flat_col, down_col);
+                assert_eq!(price_change_sign(flat), "");
+                assert_eq!(norm_zero_pct(flat), 0.0);
+                assert_eq!(format_pct_value(flat, norm_zero_pct(flat) > 0.0), "0.00%");
+            }
+
+            // 非有限值 (NaN) 亦回傳中性灰與無正負號
+            assert_eq!(price_fg_color(dark, red_up, f64::NAN), flat_col);
+            assert_eq!(price_change_sign(f64::NAN), "");
+            assert_eq!(norm_zero_pct(f64::NAN), 0.0);
+            assert_eq!(
+                format_pct_value(f64::NAN, norm_zero_pct(f64::NAN) > 0.0),
+                "--"
+            );
+        }
+    }
+}
+
+#[test]
+fn active_pos_edit_guard_enforces_mutual_exclusion_and_cleans_stale_hwnds() {
+    let cls = to_wide("STATIC");
+    let title = to_wide("");
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let w1 = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            title.as_ptr(),
+            0,
+            0,
+            0,
+            1,
+            1,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
+        );
+        let w2 = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            title.as_ptr(),
+            0,
+            0,
+            0,
+            1,
+            1,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
+        );
+        assert!(!w1.is_null() && !w2.is_null());
+
+        let key = "TEST_GUARD_TW:2330";
+        {
+            let _guard = try_acquire_pos_edit(key, w1).expect("first acquire should succeed");
+            assert!(
+                try_acquire_pos_edit(key, w2).is_err(),
+                "second acquire for same key must fail"
+            );
+            assert!(focus_active_edit_or_detail_modal_for_key(key));
+            assert!(!focus_active_edit_or_detail_modal_for_key(
+                "TEST_GUARD_US:NONE"
+            ));
+        }
+
+        // Guard drop 後可重新取得
+        assert!(!focus_active_edit_or_detail_modal_for_key(key));
+        let leaked_guard = try_acquire_pos_edit(key, w1).expect("re-acquire after drop");
+        std::mem::forget(leaked_guard);
+
+        // 若原持有視窗已銷毀，註冊表應自動清理失效控制代碼並允許重新取得
+        DestroyWindow(w1);
+        assert!(!focus_active_edit_or_detail_modal_for_key(key));
+        {
+            let _guard2 = try_acquire_pos_edit(key, w2).expect("stale hwnd should be cleaned up");
+        }
+        DestroyWindow(w2);
     }
 }

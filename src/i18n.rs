@@ -1659,6 +1659,7 @@ pub enum SaveError {
     CreateDirFailed(String),
     WriteTempFailed(String),
     RenameFailed(String),
+    TargetNotFound,
 }
 
 impl SaveError {
@@ -1715,6 +1716,13 @@ impl SaveError {
                 format!("Failed to replace config file; it may be locked ({e})"),
                 format!("設定ファイルを置換できません。ロック中の可能性があります ({e})")
             ),
+            SaveError::TargetNotFound => l10n!(
+                lang,
+                "該自選股已不存在，無法儲存持股".to_string(),
+                "该自选股已不存在，无法保存持仓".to_string(),
+                "Stock is no longer in watchlist; cannot save position".to_string(),
+                "この銘柄はウォッチリストに存在しないため保存できません".to_string()
+            ),
         }
     }
 }
@@ -1765,6 +1773,7 @@ mod tests {
             assert!(!UpdateError::Network.summary(lang).is_empty());
             assert!(!SaveError::RefuseOverwriteUnbacked.describe(lang).is_empty());
             assert!(!SaveError::DpapiFailed.describe(lang).is_empty());
+            assert!(!SaveError::TargetNotFound.describe(lang).is_empty());
         }
     }
 

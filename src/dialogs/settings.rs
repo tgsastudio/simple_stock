@@ -528,6 +528,27 @@ fn draw_green_issue_button(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, label: 
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LossAlertParseError {
+    InvalidNumber,
+    OutOfRange,
+}
+
+fn parse_loss_alert_pct_detail(raw: &str) -> Result<f64, LossAlertParseError> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    match parse_optional_nonneg_decimal(trimmed) {
+        Ok(v) if v <= 100.0 => Ok(v),
+        Ok(_) => Err(LossAlertParseError::OutOfRange),
+        Err(()) => Err(LossAlertParseError::InvalidNumber),
+    }
+}
+
+/// 解析虧損警示百分比（`0..=100`，支援尾隨 `%`，拒絕空白／負數／超過 100／非數字）
+fn parse_loss_alert_pct(raw: &str) -> Result<f64, ()> {
+    parse_loss_alert_pct_detail(raw).map_err(|_| ())
+}
+
 /// 判斷設定對話框目前控制項是否與初始快照不同（有未儲存的變更）
 fn settings_is_dirty(hwnd: HWND, st: &SettingsState<'_>) -> bool {
     let init = &st.init;
@@ -599,14 +620,9 @@ fn settings_is_dirty(hwnd: HWND, st: &SettingsState<'_>) -> bool {
     if st.autostart_supported && is_checked(hwnd, ID_SET_AUTOSTART) != st.initial_autostart {
         return true;
     }
-    // 虧損警示門檻（留空視為 0；格式錯誤視為有變更）
+    // 虧損警示門檻（留空／格式錯誤／超界視為有變更）
     let loss_raw = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT);
-    let loss_trimmed = loss_raw.trim();
-    let loss_trimmed = loss_trimmed
-        .strip_suffix('%')
-        .unwrap_or(loss_trimmed)
-        .trim();
-    match parse_optional_nonneg_decimal(loss_trimmed) {
+    match parse_loss_alert_pct(&loss_raw) {
         Ok(v) => (v - init.loss_alert_pct).abs() > 1e-6,
         Err(()) => true,
     }
@@ -876,34 +892,18 @@ unsafe extern "system" fn settings_wndproc(
                 let dark_mode = is_checked(hwnd, ID_SET_DARK);
                 let always_on_top = is_checked(hwnd, ID_SET_TOP);
                 let loss_raw = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT);
-                let loss_trimmed = loss_raw.trim();
-                let loss_trimmed = loss_trimmed
-                    .strip_suffix('%')
-                    .unwrap_or(loss_trimmed)
-                    .trim();
-                let loss_val = match parse_optional_nonneg_decimal(loss_trimmed) {
-                    Ok(v) if v <= 100.0 => v,
-                    Ok(_) => {
+                let loss_val = match parse_loss_alert_pct_detail(&loss_raw) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let msg = match err {
+                            LossAlertParseError::OutOfRange => st.lang.invalid_percent_msg(),
+                            LossAlertParseError::InvalidNumber => st.lang.invalid_number_msg(),
+                        };
                         switch_settings_tab(hwnd, st, 1);
                         show_themed_message(
                             hwnd,
                             st.lang.settings_title(),
-                            st.lang.invalid_percent_msg(),
-                            MsgKind::Warn,
-                            st.dark,
-                            st.lang,
-                        );
-                        unsafe {
-                            SetFocus(GetDlgItem(hwnd, ID_SET_LOSS_ALERT));
-                        }
-                        return 0;
-                    }
-                    Err(()) => {
-                        switch_settings_tab(hwnd, st, 1);
-                        show_themed_message(
-                            hwnd,
-                            st.lang.settings_title(),
-                            st.lang.invalid_number_msg(),
+                            msg,
                             MsgKind::Warn,
                             st.dark,
                             st.lang,
@@ -1779,6 +1779,26 @@ mod tests {
             layout_240.author_h_l < ideal_240
         );
 
+        // 288 DPI (300%) @ 1440p/4K 工作區 (1340px) 與臨界工作區 (1160px)：須壓縮至工作區內；
+        // 極端超矮工作區 (984px) 下亦須安全夾至最小底線且按鈕不重疊、不超出客戶區
+        let ideal_288 = measure_about_author_height_l(Lang::Ja, 288);
+        for wa_h in [1340, 1160] {
+            let layout_288 = compute_about_tab_layout(288, wa_h, ideal_288);
+            assert!(
+                layout_288.outer_h <= wa_h - sc(288, 16),
+                "288 DPI @ wa_h={wa_h} 應壓縮至工作區安全高度內: outer_h={} > {}",
+                layout_288.outer_h,
+                wa_h - sc(288, 16)
+            );
+            assert!(layout_288.btn_y_l + ABOUT_BTN_H < layout_288.client_h_l);
+        }
+        let clamped_288 = compute_about_tab_layout(288, 984, ideal_288);
+        assert_eq!(clamped_288.author_h_l, ABOUT_MIN_AUTHOR_H);
+        assert_eq!(clamped_288.faq_h_l, ABOUT_MIN_FAQ_H);
+        assert!(clamped_288.faq_y_l + clamped_288.faq_h_l < clamped_288.bot_div_y_l);
+        assert!(clamped_288.bot_div_y_l < clamped_288.btn_y_l);
+        assert!(clamped_288.btn_y_l + ABOUT_BTN_H < clamped_288.client_h_l);
+
         // 168 DPI (175%) @ 768p 矮工作區 720px：須觸發動態壓縮並保留完整按鈕空間
         let ideal_168 = measure_about_author_height_l(Lang::En, 168);
         let layout_168 = compute_about_tab_layout(168, 720, ideal_168);
@@ -1801,6 +1821,46 @@ mod tests {
             ABOUT_AUTHOR_EDIT_STYLE & WS_TABSTOP,
             0,
             "ID_SET_ABOUT_AUTHOR 必須啟用 WS_TABSTOP"
+        );
+    }
+
+    #[test]
+    fn test_parse_loss_alert_pct() {
+        // 合法邊界與格式（0..=100、小數、千分位、尾隨 % 與前後空白）
+        assert_eq!(parse_loss_alert_pct("0"), Ok(0.0));
+        assert_eq!(parse_loss_alert_pct("0%"), Ok(0.0));
+        assert_eq!(parse_loss_alert_pct(" 10 "), Ok(10.0));
+        assert_eq!(parse_loss_alert_pct("12.5%"), Ok(12.5));
+        assert_eq!(parse_loss_alert_pct(" 15.25 % "), Ok(15.25));
+        assert_eq!(parse_loss_alert_pct("100"), Ok(100.0));
+        assert_eq!(parse_loss_alert_pct("100%"), Ok(100.0));
+        assert_eq!(parse_loss_alert_pct("100.00%"), Ok(100.0));
+        assert_eq!(parse_loss_alert_pct(".5%"), Ok(0.5));
+
+        // 拒絕空白、負數、>100、非數字、重複 %
+        assert!(parse_loss_alert_pct("").is_err());
+        assert!(parse_loss_alert_pct("   ").is_err());
+        assert!(parse_loss_alert_pct("%").is_err());
+        assert!(parse_loss_alert_pct("-1").is_err());
+        assert!(parse_loss_alert_pct("-0.1%").is_err());
+        assert!(parse_loss_alert_pct("100.01").is_err());
+        assert!(parse_loss_alert_pct("101%").is_err());
+        assert!(parse_loss_alert_pct("abc").is_err());
+        assert!(parse_loss_alert_pct("10%%").is_err());
+        assert!(parse_loss_alert_pct("1e2").is_err());
+
+        // 區分超界與無效數字錯誤類型
+        assert_eq!(
+            parse_loss_alert_pct_detail("150%"),
+            Err(LossAlertParseError::OutOfRange)
+        );
+        assert_eq!(
+            parse_loss_alert_pct_detail("-5%"),
+            Err(LossAlertParseError::InvalidNumber)
+        );
+        assert_eq!(
+            parse_loss_alert_pct_detail(""),
+            Err(LossAlertParseError::InvalidNumber)
         );
     }
 }

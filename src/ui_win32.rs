@@ -9,10 +9,10 @@ use crate::config::{
     market_indices,
 };
 use crate::detail_window::{
-    DetailPosSaveSyncReq, WM_APP_DETAIL_POS_SAVE_SYNC, WM_APP_DETAIL_POS_SAVED,
-    close_all_detail_windows, notify_detail_windows_config_changed,
+    DetailPosSaveSyncReq, WM_APP_DETAIL_POS_SAVE_SYNC, close_all_detail_windows,
+    focus_active_edit_or_detail_modal_for_key, notify_detail_windows_config_changed,
     notify_detail_windows_periods_changed, open_index_detail_window, open_stock_detail_window,
-    take_pending_pos_saves,
+    try_acquire_pos_edit, update_detail_windows_config_snapshot,
 };
 use crate::dialogs::{
     open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog_with_save,
@@ -176,9 +176,11 @@ fn compute_market_total_pnl(
     Some((profit, pct))
 }
 
-/// 將已儲存的視窗座標套用虛擬螢幕邊界保護（容許 Windows DWM 隱形邊框負座標）
-fn resolve_window_pos(saved: &WindowRect) -> (i32, i32) {
-    let (vx, vy, vw, vh) = virtual_screen_bounds();
+/// 將已儲存的視窗座標套用指定虛擬螢幕邊界保護（容許 Windows DWM 隱形邊框負座標）
+fn resolve_window_pos_in_bounds(
+    saved: &WindowRect,
+    (vx, vy, vw, vh): (i32, i32, i32, i32),
+) -> (i32, i32) {
     let px = saved.x.round() as i32;
     let py = saved.y.round() as i32;
     let in_bounds = px >= vx - 60 && px <= vx + vw - 80 && py >= vy - 40 && py <= vy + vh - 60;
@@ -189,6 +191,11 @@ fn resolve_window_pos(saved: &WindowRect) -> (i32, i32) {
         let max_y = (vy + vh - 120).max(vy);
         (px.clamp(vx, max_x), py.clamp(vy, max_y))
     }
+}
+
+/// 將已儲存的視窗座標套用虛擬螢幕邊界保護（容許 Windows DWM 隱形邊框負座標）
+fn resolve_window_pos(saved: &WindowRect) -> (i32, i32) {
+    resolve_window_pos_in_bounds(saved, virtual_screen_bounds())
 }
 
 // 右鍵選單指令 ID
@@ -259,6 +266,59 @@ fn remap_visible_slot_index(idx: usize, old_visible: &[usize], new_visible: &[us
         .position(|&v| v == idx)
         .and_then(|slot| new_visible.get(slot).copied())
         .unwrap_or(idx)
+}
+
+/// 依新舊可見索引槽位映射更新命中區切片中所有股票相關目標（卡片、拖曳把手、查價、編輯持股）
+fn remap_hit_rects_indices(hits: &mut [HitRect], old_visible: &[usize], new_visible: &[usize]) {
+    for hit in hits {
+        hit.target = match hit.target {
+            HitTarget::StockCard(i) => {
+                HitTarget::StockCard(remap_visible_slot_index(i, old_visible, new_visible))
+            }
+            HitTarget::DragHandle(i) => {
+                HitTarget::DragHandle(remap_visible_slot_index(i, old_visible, new_visible))
+            }
+            HitTarget::OpenQuote(i) => {
+                HitTarget::OpenQuote(remap_visible_slot_index(i, old_visible, new_visible))
+            }
+            HitTarget::EditPos(i) => {
+                HitTarget::EditPos(remap_visible_slot_index(i, old_visible, new_visible))
+            }
+            other => other,
+        };
+    }
+}
+
+/// 判斷目前是否應防止系統與螢幕進入休眠（僅標準模式、已聚焦且未最小化時啟用）
+fn should_prevent_sleep(view_mode: ViewMode, is_focused: bool, minimized: bool) -> bool {
+    view_mode == ViewMode::Standard && is_focused && !minimized
+}
+
+/// 套用背景 Worker 狀態更新；於成功更新或休市待機時清除最近錯誤
+fn apply_worker_status_event(
+    worker_status: &mut WorkerStatus,
+    last_error: &mut Option<QuoteError>,
+    status: WorkerStatus,
+) {
+    *worker_status = status;
+    if matches!(status, WorkerStatus::Updated | WorkerStatus::IdleClosed) {
+        *last_error = None;
+    }
+}
+
+/// 套用背景 Worker 錯誤事件；若處於初始化或更新中則轉為 `Updated` 並記錄錯誤
+fn apply_worker_error_event(
+    worker_status: &mut WorkerStatus,
+    last_error: &mut Option<QuoteError>,
+    err: QuoteError,
+) {
+    *last_error = Some(err);
+    if matches!(
+        *worker_status,
+        WorkerStatus::Updating | WorkerStatus::Initializing
+    ) {
+        *worker_status = WorkerStatus::Updated;
+    }
 }
 
 // 匯率卡片右鍵選單指令 ID
@@ -483,6 +543,7 @@ impl AppState {
         if let Some(w) = &self.worker {
             let _ = w.tx.send(WorkerCommand::UpdateConfig(self.config.clone()));
         }
+        update_detail_windows_config_snapshot(&self.config);
     }
 
     /// 交易式寫入設定檔：成功則同步給背景 Worker 與詳情子視窗，失敗則立即回滾為 `prev_cfg` 並回傳錯誤訊息
@@ -569,7 +630,7 @@ impl AppState {
     /// 僅在「標準模式且視窗為聚焦（未最小化）狀態」下防止電腦與螢幕進入休眠
     fn sync_keep_awake(&mut self) {
         let should_prevent =
-            self.config.view_mode == ViewMode::Standard && self.is_focused && !self.last_minimized;
+            should_prevent_sleep(self.config.view_mode, self.is_focused, self.last_minimized);
         if should_prevent != self.preventing_sleep {
             self.preventing_sleep = should_prevent;
             set_prevent_sleep(should_prevent);
@@ -680,19 +741,10 @@ impl AppState {
                     notify_detail_windows_periods_changed(snap);
                 }
                 WorkerEvent::Status(s) => {
-                    self.worker_status = s;
-                    if matches!(s, WorkerStatus::Updated | WorkerStatus::IdleClosed) {
-                        self.last_error = None;
-                    }
+                    apply_worker_status_event(&mut self.worker_status, &mut self.last_error, s);
                 }
                 WorkerEvent::Error(e) => {
-                    self.last_error = Some(e);
-                    if matches!(
-                        self.worker_status,
-                        WorkerStatus::Updating | WorkerStatus::Initializing
-                    ) {
-                        self.worker_status = WorkerStatus::Updated;
-                    }
+                    apply_worker_error_event(&mut self.worker_status, &mut self.last_error, e);
                 }
             }
         }
@@ -734,23 +786,7 @@ impl AppState {
 
     /// 拖曳重排自選股後，依新舊可見索引槽位映射更新 `self.hits` 中的卡片與子按鈕索引
     fn remap_stock_hit_indices(&mut self, old_visible: &[usize], new_visible: &[usize]) {
-        for hit in &mut self.hits {
-            hit.target = match hit.target {
-                HitTarget::StockCard(i) => {
-                    HitTarget::StockCard(remap_visible_slot_index(i, old_visible, new_visible))
-                }
-                HitTarget::DragHandle(i) => {
-                    HitTarget::DragHandle(remap_visible_slot_index(i, old_visible, new_visible))
-                }
-                HitTarget::OpenQuote(i) => {
-                    HitTarget::OpenQuote(remap_visible_slot_index(i, old_visible, new_visible))
-                }
-                HitTarget::EditPos(i) => {
-                    HitTarget::EditPos(remap_visible_slot_index(i, old_visible, new_visible))
-                }
-                other => other,
-            };
-        }
+        remap_hit_rects_indices(&mut self.hits, old_visible, new_visible);
     }
 
     /// 調整 scroll_y 使鍵盤焦點卡（nth）完整落入可視範圍
@@ -912,6 +948,9 @@ fn open_edit_position(cell: &RefCell<AppState>, idx: usize) {
         return;
     };
     let target_key = item.key();
+    let Ok(_edit_guard) = try_acquire_pos_edit(&target_key, hwnd) else {
+        return;
+    };
     open_edit_position_dialog_with_save(hwnd, &item, cur_price, &cfg, |shares, cost| {
         let mut st = cell.borrow_mut();
         let prev_cfg = st.config.clone();
@@ -927,7 +966,8 @@ fn open_edit_position(cell: &RefCell<AppState>, idx: usize) {
             st.repaint();
             res
         } else {
-            Ok(())
+            let lang = st.lang();
+            Err((lang, crate::i18n::SaveError::TargetNotFound.describe(lang)))
         }
     });
 }
@@ -990,6 +1030,9 @@ fn show_context_menu(cell: &RefCell<AppState>, idx: usize) {
     }
 
     if cmd == CMD_CTX_DELETE {
+        if focus_active_edit_or_detail_modal_for_key(&target_key) {
+            return;
+        }
         let info_opt = {
             let st = cell.borrow();
             st.config
@@ -1195,6 +1238,9 @@ fn confirm_delete_fx(hwnd: HWND, dark: bool, lang: Lang, pair_key: &str) -> bool
 
 /// 以 key 交易式刪除自選股（與右鍵選單 CMD_CTX_DELETE 相同：失敗回滾並彈窗）
 fn delete_watch_item(cell: &RefCell<AppState>, key: &str) {
+    if focus_active_edit_or_detail_modal_for_key(key) {
+        return;
+    }
     let (hwnd, dark) = {
         let st = cell.borrow();
         (st.hwnd, st.config.dark_mode)

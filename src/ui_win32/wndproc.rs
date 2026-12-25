@@ -81,37 +81,6 @@ pub(super) unsafe extern "system" fn main_wndproc(
             }
             0
         }
-        WM_APP_DETAIL_POS_SAVED => {
-            let saves = take_pending_pos_saves();
-            if !saves.is_empty() {
-                let dark = cell.borrow().config.dark_mode;
-                let save_err = {
-                    let mut st = cell.borrow_mut();
-                    let prev_cfg = st.config.clone();
-                    let mut changed = false;
-                    for (key, shares, avg_cost) in saves {
-                        if let Some(target) =
-                            st.config.watchlist.iter_mut().find(|i| i.key() == key)
-                        {
-                            target.shares = shares;
-                            target.avg_cost = avg_cost;
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        let res = st.try_save_and_sync_or_rollback(prev_cfg);
-                        st.repaint();
-                        res.err()
-                    } else {
-                        None
-                    }
-                };
-                if let Some((lang, err)) = save_err {
-                    show_save_failed_alert(hwnd, dark, lang, &err);
-                }
-            }
-            0
-        }
         WM_APP_DETAIL_POS_SAVE_SYNC => {
             if lparam != 0 {
                 let req = unsafe { &mut *(lparam as *mut DetailPosSaveSyncReq) };
@@ -122,6 +91,9 @@ pub(super) unsafe extern "system" fn main_wndproc(
                     st.config.watchlist[idx].avg_cost = req.avg_cost;
                     req.result = st.try_save_and_sync_or_rollback(prev_cfg);
                     st.repaint();
+                } else {
+                    let lang = st.lang();
+                    req.result = Err((lang, crate::i18n::SaveError::TargetNotFound.describe(lang)));
                 }
             }
             0
@@ -203,11 +175,15 @@ pub(super) unsafe extern "system" fn main_wndproc(
                                 })
                             })
                         };
-                        if let Some((hwnd2, dark, lang, key, sym, name, has_pos)) = info_opt
-                            && confirm_delete_stock(hwnd2, dark, lang, &sym, &name, has_pos)
-                            && unsafe { IsWindow(hwnd2) } != 0
-                        {
-                            delete_watch_item(cell, &key);
+                        if let Some((hwnd2, dark, lang, key, sym, name, has_pos)) = info_opt {
+                            if focus_active_edit_or_detail_modal_for_key(&key) {
+                                return 0;
+                            }
+                            if confirm_delete_stock(hwnd2, dark, lang, &sym, &name, has_pos)
+                                && unsafe { IsWindow(hwnd2) } != 0
+                            {
+                                delete_watch_item(cell, &key);
+                            }
                         }
                     }
                     0

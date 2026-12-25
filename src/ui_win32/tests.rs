@@ -200,3 +200,202 @@ fn strip_main_window_intraday_points_frees_capacity() {
     assert!(q.intraday_points.is_empty());
     assert_eq!(q.intraday_points.capacity(), 0);
 }
+
+#[test]
+fn resolve_window_pos_in_bounds_preserves_dwm_negative_and_clamps_offscreen() {
+    let rect = |x: f32, y: f32| WindowRect {
+        x,
+        y,
+        width: 480.0,
+        height: 560.0,
+    };
+
+    // 單螢幕 (0, 0, 1920, 1080)：DWM 隱形邊框負座標完整保留不被夾成 0
+    let single = (0, 0, 1920, 1080);
+    assert_eq!(
+        resolve_window_pos_in_bounds(&rect(-7.0, 0.0), single),
+        (-7, 0)
+    );
+    assert_eq!(
+        resolve_window_pos_in_bounds(&rect(-14.0, -8.0), single),
+        (-14, -8)
+    );
+
+    // 雙螢幕負座標 (-1920, 0, 3840, 1080)：左側副螢幕 DWM 邊框座標完整保留
+    let dual = (-1920, 0, 3840, 1080);
+    assert_eq!(
+        resolve_window_pos_in_bounds(&rect(-1927.0, 100.0), dual),
+        (-1927, 100)
+    );
+
+    // 完全離屏座標安全夾回可視範圍
+    let (cx, cy) = resolve_window_pos_in_bounds(&rect(-5000.0, 9999.0), single);
+    assert_eq!((cx, cy), (0, 1080 - 120));
+    let (dx, dy) = resolve_window_pos_in_bounds(&rect(-5000.0, 9999.0), dual);
+    assert_eq!((dx, dy), (-1920, 1080 - 120));
+}
+
+#[test]
+fn remap_hit_rects_indices_swaps_all_stock_targets_only() {
+    let dummy_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 40,
+    };
+    let mut hits = vec![
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::StockCard(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::DragHandle(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::OpenQuote(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::EditPos(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::StockCard(2),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::DragHandle(2),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::OpenQuote(2),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::EditPos(2),
+        },
+        // 無關股票索引與非股票按鈕應保持不變
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::StockCard(5),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::Refresh,
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::TogglePin,
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxDragHandle(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxCard(2),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::MarketIndex(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::ErrorDetail,
+        },
+    ];
+
+    remap_hit_rects_indices(&mut hits, &[0, 2], &[2, 0]);
+
+    let targets: Vec<HitTarget> = hits.into_iter().map(|h| h.target).collect();
+    assert_eq!(
+        targets,
+        vec![
+            HitTarget::StockCard(2),
+            HitTarget::DragHandle(2),
+            HitTarget::OpenQuote(2),
+            HitTarget::EditPos(2),
+            HitTarget::StockCard(0),
+            HitTarget::DragHandle(0),
+            HitTarget::OpenQuote(0),
+            HitTarget::EditPos(0),
+            HitTarget::StockCard(5),
+            HitTarget::Refresh,
+            HitTarget::TogglePin,
+            HitTarget::FxDragHandle(0),
+            HitTarget::FxCard(2),
+            HitTarget::MarketIndex(0),
+            HitTarget::ErrorDetail,
+        ]
+    );
+}
+
+#[test]
+fn should_prevent_sleep_truth_table() {
+    assert!(should_prevent_sleep(ViewMode::Standard, true, false));
+    assert!(!should_prevent_sleep(ViewMode::Standard, false, false));
+    assert!(!should_prevent_sleep(ViewMode::Standard, true, true));
+    assert!(!should_prevent_sleep(ViewMode::Standard, false, true));
+    assert!(!should_prevent_sleep(ViewMode::FloatingWidget, true, false));
+    assert!(!should_prevent_sleep(
+        ViewMode::FloatingWidget,
+        false,
+        false
+    ));
+    assert!(!should_prevent_sleep(ViewMode::FloatingWidget, true, true));
+    assert!(!should_prevent_sleep(ViewMode::FloatingWidget, false, true));
+}
+
+#[test]
+fn worker_status_and_error_transitions() {
+    use crate::i18n::QuoteErrorKind;
+
+    // 1. Updating + Error -> Updated 且記錄 last_error
+    let mut status = WorkerStatus::Updating;
+    let mut last_error = None;
+    apply_worker_error_event(
+        &mut status,
+        &mut last_error,
+        QuoteError::new(QuoteErrorKind::NetworkTimeout),
+    );
+    assert_eq!(status, WorkerStatus::Updated);
+    assert_eq!(
+        last_error.as_ref().map(|e| e.kind),
+        Some(QuoteErrorKind::NetworkTimeout)
+    );
+
+    // 2. Initializing + Error -> Updated 且記錄 last_error
+    status = WorkerStatus::Initializing;
+    last_error = None;
+    apply_worker_error_event(
+        &mut status,
+        &mut last_error,
+        QuoteError::new(QuoteErrorKind::TwConnectionFailed),
+    );
+    assert_eq!(status, WorkerStatus::Updated);
+    assert_eq!(
+        last_error.as_ref().map(|e| e.kind),
+        Some(QuoteErrorKind::TwConnectionFailed)
+    );
+
+    // 3. Status(Updated) -> 清除 last_error
+    apply_worker_status_event(&mut status, &mut last_error, WorkerStatus::Updated);
+    assert_eq!(status, WorkerStatus::Updated);
+    assert!(last_error.is_none());
+
+    // 4. Status(Updating) 不會清除既有錯誤，Status(IdleClosed) 才清除 last_error
+    apply_worker_error_event(
+        &mut status,
+        &mut last_error,
+        QuoteError::new(QuoteErrorKind::NetworkConnect),
+    );
+    apply_worker_status_event(&mut status, &mut last_error, WorkerStatus::Updating);
+    assert_eq!(status, WorkerStatus::Updating);
+    assert!(last_error.is_some());
+
+    apply_worker_status_event(&mut status, &mut last_error, WorkerStatus::IdleClosed);
+    assert_eq!(status, WorkerStatus::IdleClosed);
+    assert!(last_error.is_none());
+}

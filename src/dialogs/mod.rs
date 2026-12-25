@@ -888,9 +888,7 @@ pub use msgbox::{
     MsgKind, MsgResult, open_error_detail_dialog, open_update_prompt_dialog, show_themed_message,
 };
 pub use settings::open_settings_dialog;
-use validation::{
-    is_valid_stock_symbol_format, parse_optional_nonneg_decimal, validate_decimal_field,
-};
+use validation::{is_valid_stock_symbol_format, parse_optional_nonneg_decimal};
 
 fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
     unsafe {

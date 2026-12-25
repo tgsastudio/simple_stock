@@ -43,32 +43,52 @@ pub(super) fn parse_optional_nonneg_decimal(raw: &str) -> Result<f64, ()> {
     }
 }
 
-/// 驗證對話框內數值輸入欄位；格式錯誤時跳出主題警示框並將游標聚焦回該欄位
-pub(super) fn validate_decimal_field(
-    hwnd: HWND,
-    ctrl_id: i32,
-    lang: Lang,
-    dark: bool,
-    title: &str,
-) -> Option<f64> {
-    let raw = get_ctrl_text(hwnd, ctrl_id);
-    match parse_optional_nonneg_decimal(&raw) {
-        Ok(v) => Some(v),
-        Err(()) => {
-            show_themed_message(
-                hwnd,
-                title,
-                lang.invalid_number_msg(),
-                MsgKind::Warn,
-                dark,
-                lang,
-            );
-            unsafe {
-                SetFocus(GetDlgItem(hwnd, ctrl_id));
-            }
-            None
-        }
+/// 持股輸入（數量／成本）成對驗證錯誤類型
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PositionPairError {
+    InvalidShares,
+    InvalidCost,
+    PartialPosition { zero_shares: bool },
+}
+
+/// 依序解析並驗證持股數量與平均成本（須同為 0 或同時大於 0）
+pub(super) fn parse_and_validate_position_pair(
+    shares_raw: &str,
+    cost_raw: &str,
+) -> Result<(f64, f64), PositionPairError> {
+    let shares =
+        parse_optional_nonneg_decimal(shares_raw).map_err(|()| PositionPairError::InvalidShares)?;
+    let cost =
+        parse_optional_nonneg_decimal(cost_raw).map_err(|()| PositionPairError::InvalidCost)?;
+    if (shares > 0.0) != (cost > 0.0) {
+        return Err(PositionPairError::PartialPosition {
+            zero_shares: shares == 0.0,
+        });
     }
+    Ok((shares, cost))
+}
+
+/// 判斷「新增自選股」對話框的持股欄位是否含有未儲存的輸入（任一欄非空且非 0，或格式無效）
+pub(super) fn has_unsaved_add_position_input(shares_raw: &str, cost_raw: &str) -> bool {
+    [shares_raw, cost_raw].iter().any(|raw| {
+        if raw.trim().is_empty() {
+            return false;
+        }
+        match parse_optional_nonneg_decimal(raw) {
+            Ok(v) => v != 0.0,
+            Err(()) => true,
+        }
+    })
+}
+
+/// 判斷「編輯持股」對話框目前輸入是否與初始值不同（trim 後比對）
+pub(super) fn is_position_edit_dirty(
+    shares_cur: &str,
+    cost_cur: &str,
+    shares_init: &str,
+    cost_init: &str,
+) -> bool {
+    shares_cur.trim() != shares_init.trim() || cost_cur.trim() != cost_init.trim()
 }
 
 #[cfg(test)]
@@ -115,5 +135,101 @@ mod tests {
         assert!(!is_valid_stock_symbol_format("...", Market::Tw));
         assert!(!is_valid_stock_symbol_format("-", Market::Us));
         assert!(!is_valid_stock_symbol_format("^", Market::Us));
+    }
+
+    #[test]
+    fn test_parse_and_validate_position_pair() {
+        // 正常值：同為 0 或同時大於 0（含千分位逗號與空白修整）
+        assert_eq!(parse_and_validate_position_pair("0", "0"), Ok((0.0, 0.0)));
+        assert_eq!(
+            parse_and_validate_position_pair("0.00", "0"),
+            Ok((0.0, 0.0))
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("100", "50.5"),
+            Ok((100.0, 50.5))
+        );
+        assert_eq!(
+            parse_and_validate_position_pair(" 1,000 ", " 1,234.56 "),
+            Ok((1000.0, 1234.56))
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("25.5", ".5"),
+            Ok((25.5, 0.5))
+        );
+
+        // 單邊為 0
+        assert_eq!(
+            parse_and_validate_position_pair("100", "0"),
+            Err(PositionPairError::PartialPosition { zero_shares: false })
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("0", "500"),
+            Err(PositionPairError::PartialPosition { zero_shares: true })
+        );
+
+        // 空白、負數、非數字
+        assert_eq!(
+            parse_and_validate_position_pair("", "500"),
+            Err(PositionPairError::InvalidShares)
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("   ", "0"),
+            Err(PositionPairError::InvalidShares)
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("100", ""),
+            Err(PositionPairError::InvalidCost)
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("-1", "500"),
+            Err(PositionPairError::InvalidShares)
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("100", "-5"),
+            Err(PositionPairError::InvalidCost)
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("abc", "500"),
+            Err(PositionPairError::InvalidShares)
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("100", "xyz"),
+            Err(PositionPairError::InvalidCost)
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("abc", "xyz"),
+            Err(PositionPairError::InvalidShares)
+        );
+    }
+
+    #[test]
+    fn test_has_unsaved_add_position_input() {
+        assert!(!has_unsaved_add_position_input("", ""));
+        assert!(!has_unsaved_add_position_input("   ", "  "));
+        assert!(!has_unsaved_add_position_input("0", "0"));
+        assert!(!has_unsaved_add_position_input("0.0", "0.00"));
+        assert!(!has_unsaved_add_position_input("0", ""));
+        assert!(!has_unsaved_add_position_input("", "0"));
+
+        assert!(has_unsaved_add_position_input("100", "0"));
+        assert!(has_unsaved_add_position_input("0", "500"));
+        assert!(has_unsaved_add_position_input("1,000", "0"));
+        assert!(has_unsaved_add_position_input("10", "20.5"));
+        assert!(has_unsaved_add_position_input("-1", "0"));
+        assert!(has_unsaved_add_position_input("0", "abc"));
+        assert!(has_unsaved_add_position_input("abc", ""));
+    }
+
+    #[test]
+    fn test_is_position_edit_dirty() {
+        assert!(!is_position_edit_dirty("100", "50.00", "100", "50.00"));
+        assert!(!is_position_edit_dirty(" 100 ", " 50.00 ", "100", "50.00"));
+        assert!(!is_position_edit_dirty("0", "0", " 0 ", " 0 "));
+
+        assert!(is_position_edit_dirty("101", "50.00", "100", "50.00"));
+        assert!(is_position_edit_dirty("100", "50.5", "100", "50.00"));
+        assert!(is_position_edit_dirty("", "50.00", "100", "50.00"));
+        assert!(is_position_edit_dirty("1,000", "50.00", "1000", "50.00"));
     }
 }

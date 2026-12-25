@@ -46,9 +46,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, RegisterClassW,
     SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_ENABLE, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 mod chart_axis;
@@ -56,15 +56,10 @@ mod paint;
 
 use self::chart_axis::*;
 
-/// 通知主視窗：在詳情視窗內編輯了持股資訊（舊非同步介面，保留供相容使用）
-#[allow(dead_code)]
-pub const WM_APP_DETAIL_POS_SAVED: u32 = WM_APP + 3;
-
 /// 通知主視窗：在詳情視窗內同步交易式儲存持股資訊（lParam 為 `*mut DetailPosSaveSyncReq`）
 pub const WM_APP_DETAIL_POS_SAVE_SYNC: u32 = WM_APP + 21;
 
 /// 詳情視窗同步請求主視窗完成持股交易式寫檔的結構體
-#[allow(dead_code)]
 pub struct DetailPosSaveSyncReq {
     pub key: String,
     pub shares: f64,
@@ -88,9 +83,8 @@ const MAX_OPEN_DETAIL_WINDOWS: usize = 6;
 static REGISTER_DETAIL_CLASS: Once = Once::new();
 /// 已開啟之個股詳情子視窗清單（依開啟／喚醒順序排列，`(stock_key, hwnd_usize)`）
 static OPEN_DETAIL_WINDOWS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
-/// 待主視窗套用之詳情視窗持股更新佇列 `(stock_key, shares, avg_cost)`
-#[allow(dead_code)]
-static PENDING_POS_SAVES: OnceLock<Mutex<Vec<(String, f64, f64)>>> = OnceLock::new();
+/// 跨視窗同檔持股編輯註冊表（`(stock_key, host_hwnd_usize)`），避免主視窗與詳情視窗同時開啟同檔編輯對話框
+static ACTIVE_POS_EDITS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
 /// 所有詳情子視窗共用之 HTTP/TLS 連線池，避免每次 30s 刷新重建 TLS Connector
 static DETAIL_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 /// 主視窗最近一次同步給所有詳情子視窗的設定快照
@@ -100,6 +94,101 @@ static LATEST_MARKET_PERIODS: OnceLock<Mutex<MarketPeriodSnapshot>> = OnceLock::
 
 fn open_windows_registry() -> &'static Mutex<Vec<(String, usize)>> {
     OPEN_DETAIL_WINDOWS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn active_pos_edits_registry() -> &'static Mutex<Vec<(String, usize)>> {
+    ACTIVE_POS_EDITS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 跨視窗同檔「編輯持股」模態鎖 RAII Guard；離開作用域自動釋放
+pub struct ActivePosEditGuard {
+    key: String,
+}
+
+impl Drop for ActivePosEditGuard {
+    fn drop(&mut self) {
+        let mut guard = active_pos_edits_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(k, _)| k != &self.key);
+    }
+}
+
+fn focus_window_or_popup(h: HWND) {
+    unsafe {
+        if IsWindow(h) != 0 {
+            if IsIconic(h) != 0 {
+                ShowWindow(h, SW_RESTORE);
+            }
+            let popup = GetLastActivePopup(h);
+            let fg = if !popup.is_null() && IsWindow(popup) != 0 {
+                popup
+            } else {
+                h
+            };
+            SetForegroundWindow(fg);
+        }
+    }
+}
+
+fn find_active_detail_modal_hwnd(key: &str) -> Option<HWND> {
+    let mut guard = open_windows_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h as HWND) != 0 });
+    guard
+        .iter()
+        .find(|(k, h)| k == key && !is_detail_window_evictable(*h as HWND))
+        .map(|(_, h)| *h as HWND)
+}
+
+/// 若指定股票正有「編輯持股」對話框（或詳情子視窗正開啟任何模態子對話框）開啟中，
+/// 自動還原並喚醒其作用中彈出視窗至最前景並回傳 `true`；否則回傳 `false`。
+pub fn focus_active_edit_or_detail_modal_for_key(key: &str) -> bool {
+    let active_edit_hwnd = {
+        let mut guard = active_pos_edits_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h as HWND) != 0 });
+        guard
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, h)| *h as HWND)
+    };
+    if let Some(h) = active_edit_hwnd {
+        focus_window_or_popup(h);
+        return true;
+    }
+    if let Some(h) = find_active_detail_modal_hwnd(key) {
+        focus_window_or_popup(h);
+        return true;
+    }
+    false
+}
+
+/// 嘗試取得指定股票的跨視窗「編輯持股」模態鎖；
+/// 若同檔已有編輯對話框或詳情子視窗正開啟模態對話框，自動喚醒該視窗／彈窗並回傳 `Err(())`。
+pub fn try_acquire_pos_edit(key: &str, host_hwnd: HWND) -> Result<ActivePosEditGuard, ()> {
+    if focus_active_edit_or_detail_modal_for_key(key) {
+        return Err(());
+    }
+    let mut guard = active_pos_edits_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h as HWND) != 0 });
+    if let Some(h) = guard
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, h)| *h as HWND)
+    {
+        drop(guard);
+        focus_window_or_popup(h);
+        return Err(());
+    }
+    guard.push((key.to_string(), host_hwnd as usize));
+    Ok(ActivePosEditGuard {
+        key: key.to_string(),
+    })
 }
 
 fn latest_synced_config() -> &'static Mutex<Option<AppConfig>> {
@@ -138,36 +227,17 @@ pub fn notify_detail_windows_periods_changed(snapshot: MarketPeriodSnapshot) {
     }
 }
 
-#[allow(dead_code)]
-fn pending_pos_saves_queue() -> &'static Mutex<Vec<(String, f64, f64)>> {
-    PENDING_POS_SAVES.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-#[allow(dead_code)]
-fn enqueue_pos_save(key: String, shares: f64, avg_cost: f64) {
-    let mut guard = pending_pos_saves_queue()
+/// 僅更新最新同步設定快照（供主視窗一般存檔與單窗喚醒使用，不廣播打擾其他子視窗）
+pub fn update_detail_windows_config_snapshot(cfg: &AppConfig) {
+    let mut guard = latest_synced_config()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    guard.push((key, shares, avg_cost));
-}
-
-/// 取出並清空所有來自詳情子視窗的待套用持股更新（舊非同步介面，保留供相容使用）
-#[allow(dead_code)]
-pub fn take_pending_pos_saves() -> Vec<(String, f64, f64)> {
-    let mut guard = pending_pos_saves_queue()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    std::mem::take(&mut *guard)
+    *guard = Some(cfg.clone());
 }
 
 /// 通知所有已開啟之個股詳情子視窗：主視窗設定或自選股清單已變更
 pub fn notify_detail_windows_config_changed(cfg: &AppConfig) {
-    {
-        let mut guard = latest_synced_config()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = Some(cfg.clone());
-    }
+    update_detail_windows_config_snapshot(cfg);
     let hwnds: Vec<usize> = {
         let mut guard = open_windows_registry()
             .lock()
@@ -406,6 +476,7 @@ struct DetailState {
     hover_point_idx: Option<usize>,
     tracking_mouse: bool,
     minimized: bool,
+    pending_close_on_enable: bool,
 }
 
 impl DetailState {
@@ -1229,6 +1300,9 @@ fn trigger_edit_position(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>) {
         )
     };
     let key = item.key();
+    let Ok(_edit_guard) = try_acquire_pos_edit(&key, hwnd) else {
+        return;
+    };
     let lang = resolve_lang(config.language);
     let saved =
         open_edit_position_dialog_with_save(hwnd, &item, cur_p, &config, |shares, avg_cost| {
@@ -1455,7 +1529,11 @@ unsafe extern "system" fn detail_wndproc(
                 };
                 match sync_action {
                     None => {
-                        unsafe { DestroyWindow(hwnd) };
+                        if is_detail_window_evictable(hwnd) {
+                            unsafe { DestroyWindow(hwnd) };
+                        } else {
+                            state_rc.borrow_mut().pending_close_on_enable = true;
+                        }
                         return 0;
                     }
                     Some((dark_changed, new_dark, ext_changed)) => {
@@ -1465,13 +1543,28 @@ unsafe extern "system" fn detail_wndproc(
                         sync_window_title(&state_rc);
                         {
                             let mut st = state_rc.borrow_mut();
-                            st.reset_timer();
+                            st.pending_close_on_enable = false;
                             if ext_changed {
                                 st.start_fetch_with_force(true);
                             }
                             st.repaint();
                         }
                     }
+                }
+            }
+            0
+        }
+        WM_ENABLE => {
+            // 注意：run_modal_loop 先呼叫 EnableWindow(parent, 1) 後才 DestroyWindow(dlg)，
+            // 故 WM_ENABLE 當下 GetLastActivePopup(hwnd) 仍指向即將銷毀的 dlg；
+            // 改以 PostMessageW 排程下一輪 WM_APP_DETAIL_SYNC，待模態視窗完全銷毀後再複核並安全關閉。
+            if wparam != 0
+                && state_rc
+                    .try_borrow()
+                    .is_ok_and(|st| st.pending_close_on_enable)
+            {
+                unsafe {
+                    PostMessageW(hwnd, WM_APP_DETAIL_SYNC, 0, 0);
                 }
             }
             0
@@ -1659,6 +1752,40 @@ fn is_detail_window_evictable(h: HWND) -> bool {
     unsafe { IsWindow(h) != 0 && IsWindowEnabled(h) != 0 && GetLastActivePopup(h) == h }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DetailSlotPlan {
+    WakeExisting(usize),
+    OpenNew { evict: Option<usize> },
+    BlockedFocus(usize),
+}
+
+fn plan_detail_window_slot(
+    entries: &mut Vec<(String, usize)>,
+    stock_key: &str,
+    max_open: usize,
+    is_evictable: impl Fn(usize) -> bool,
+) -> DetailSlotPlan {
+    if let Some(pos) = entries.iter().position(|(k, _)| k == stock_key) {
+        let entry = entries.remove(pos);
+        let h = entry.1;
+        entries.push(entry);
+        return DetailSlotPlan::WakeExisting(h);
+    }
+    if entries.len() >= max_open {
+        // 僅淘汰沒有進行中模態子對話框的最早視窗；若全數都在編輯中，禁止強關未儲存對話框
+        if let Some(evict_pos) = entries.iter().position(|(_, h)| is_evictable(*h)) {
+            let oldest = entries.remove(evict_pos);
+            return DetailSlotPlan::OpenNew {
+                evict: Some(oldest.1),
+            };
+        }
+        if let Some(&(_, last_h)) = entries.last() {
+            return DetailSlotPlan::BlockedFocus(last_h);
+        }
+    }
+    DetailSlotPlan::OpenNew { evict: None }
+}
+
 /// 開啟（或喚醒既有）個股詳情與當日走勢圖子視窗，支援多檔同時開啟（上限 6 窗、同檔自動喚醒）
 pub fn open_stock_detail_window(
     owner: HWND,
@@ -1714,54 +1841,29 @@ fn open_detail_window_inner(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h as HWND) != 0 });
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &stock_key) {
-            let entry = guard.remove(pos);
-            existing_hwnd = Some(entry.1 as HWND);
-            guard.push(entry);
-            open_count = guard.len();
-        } else {
-            if guard.len() >= MAX_OPEN_DETAIL_WINDOWS {
-                // 僅淘汰沒有進行中模態子對話框的最早視窗；若全數都在編輯中，禁止強關未儲存對話框
-                if let Some(evict_pos) = guard
-                    .iter()
-                    .position(|(_, h)| is_detail_window_evictable(*h as HWND))
-                {
-                    let oldest = guard.remove(evict_pos);
-                    evict_hwnd = Some(oldest.1 as HWND);
-                } else {
-                    blocked_focus_hwnd = guard.last().map(|(_, h)| *h as HWND);
-                }
-            }
-            open_count = guard.len();
+        match plan_detail_window_slot(&mut guard, &stock_key, MAX_OPEN_DETAIL_WINDOWS, |h| {
+            is_detail_window_evictable(h as HWND)
+        }) {
+            DetailSlotPlan::WakeExisting(h) => existing_hwnd = Some(h as HWND),
+            DetailSlotPlan::OpenNew { evict } => evict_hwnd = evict.map(|h| h as HWND),
+            DetailSlotPlan::BlockedFocus(h) => blocked_focus_hwnd = Some(h as HWND),
         }
+        open_count = guard.len();
     }
 
     if let Some(h) = existing_hwnd {
-        notify_detail_windows_config_changed(&config);
+        update_detail_windows_config_snapshot(&config);
         unsafe {
-            if IsIconic(h) != 0 {
-                ShowWindow(h, SW_RESTORE);
+            if IsWindow(h) != 0 {
+                PostMessageW(h, WM_APP_DETAIL_SYNC, 0, 0);
             }
-            SetForegroundWindow(h);
         }
+        focus_window_or_popup(h);
         return;
     }
 
     if let Some(last_h) = blocked_focus_hwnd {
-        unsafe {
-            if IsWindow(last_h) != 0 {
-                if IsIconic(last_h) != 0 {
-                    ShowWindow(last_h, SW_RESTORE);
-                }
-                let popup = GetLastActivePopup(last_h);
-                let fg = if !popup.is_null() && IsWindow(popup) != 0 {
-                    popup
-                } else {
-                    last_h
-                };
-                SetForegroundWindow(fg);
-            }
-        }
+        focus_window_or_popup(last_h);
         return;
     }
 
@@ -1913,6 +2015,7 @@ fn open_detail_window_inner(
             hover_point_idx: None,
             tracking_mouse: false,
             minimized: false,
+            pending_close_on_enable: false,
         };
         detail_state.last_market_open = detail_state.is_market_open_for_timer();
         let state_rc = Rc::new(RefCell::new(detail_state));

@@ -1,3 +1,6 @@
+use super::validation::{
+    PositionPairError, is_position_edit_dirty, parse_and_validate_position_pair,
+};
 use super::*;
 
 // ============================================================================
@@ -30,8 +33,12 @@ struct EditPosState<'a> {
 impl EditPosState<'_> {
     /// 目前輸入是否與初始值不同（trim 後比對）→ 有未儲存的變更
     fn is_dirty(&self, hwnd: HWND) -> bool {
-        get_ctrl_text(hwnd, ID_EP_SHARES).trim() != self.shares_init.trim()
-            || get_ctrl_text(hwnd, ID_EP_COST).trim() != self.cost_init.trim()
+        is_position_edit_dirty(
+            &get_ctrl_text(hwnd, ID_EP_SHARES),
+            &get_ctrl_text(hwnd, ID_EP_COST),
+            &self.shares_init,
+            &self.cost_init,
+        )
     }
 }
 
@@ -74,43 +81,42 @@ unsafe extern "system" fn edit_pos_wndproc(
             if (id == ID_EP_SHARES || id == ID_EP_COST) && code == EN_CHANGE {
                 update_edit_pos_preview(hwnd, st);
             } else if id == ID_EP_SAVE || id == IDOK {
-                let Some(shares) = validate_decimal_field(
-                    hwnd,
-                    ID_EP_SHARES,
-                    st.lang,
-                    st.dark,
-                    st.lang.edit_pos_title(),
-                ) else {
-                    return 0;
-                };
-                let Some(cost) = validate_decimal_field(
-                    hwnd,
-                    ID_EP_COST,
-                    st.lang,
-                    st.dark,
-                    st.lang.edit_pos_title(),
-                ) else {
-                    return 0;
-                };
-                if (shares > 0.0) != (cost > 0.0) {
-                    show_themed_message(
-                        hwnd,
-                        st.lang.edit_pos_title(),
-                        st.lang.invalid_partial_position_msg(),
-                        MsgKind::Warn,
-                        st.dark,
-                        st.lang,
-                    );
-                    let focus_id = if shares == 0.0 {
-                        ID_EP_SHARES
-                    } else {
-                        ID_EP_COST
-                    };
-                    unsafe {
-                        SetFocus(GetDlgItem(hwnd, focus_id));
+                let shares_raw = get_ctrl_text(hwnd, ID_EP_SHARES);
+                let cost_raw = get_ctrl_text(hwnd, ID_EP_COST);
+                let (shares, cost) = match parse_and_validate_position_pair(&shares_raw, &cost_raw)
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let (msg, focus_id) = match err {
+                            PositionPairError::InvalidShares => {
+                                (st.lang.invalid_number_msg(), ID_EP_SHARES)
+                            }
+                            PositionPairError::InvalidCost => {
+                                (st.lang.invalid_number_msg(), ID_EP_COST)
+                            }
+                            PositionPairError::PartialPosition { zero_shares } => (
+                                st.lang.invalid_partial_position_msg(),
+                                if zero_shares {
+                                    ID_EP_SHARES
+                                } else {
+                                    ID_EP_COST
+                                },
+                            ),
+                        };
+                        show_themed_message(
+                            hwnd,
+                            st.lang.edit_pos_title(),
+                            msg,
+                            MsgKind::Warn,
+                            st.dark,
+                            st.lang,
+                        );
+                        unsafe {
+                            SetFocus(GetDlgItem(hwnd, focus_id));
+                        }
+                        return 0;
                     }
-                    return 0;
-                }
+                };
                 let save_res = {
                     let mut cb = st.save_fn.borrow_mut();
                     cb(shares, cost)

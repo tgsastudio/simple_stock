@@ -322,6 +322,20 @@ mod tests {
     }
 
     #[test]
+    fn test_dpapi_valid_header_with_corrupted_payload() {
+        let mut short_corrupted = MAGIC_HEADER.to_vec();
+        short_corrupted.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert!(decrypt_bytes(&short_corrupted).is_err());
+
+        // 竄改合法 DPAPI 密文最後一個位元組，亦須安全回傳 Err
+        let mut tampered = encrypt_bytes(b"secret").expect("DPAPI encrypt failed");
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 0xFF;
+        }
+        assert!(decrypt_bytes(&tampered).is_err());
+    }
+
+    #[test]
     fn test_write_and_read_encrypted_roundtrip() {
         let dir =
             std::env::temp_dir().join(format!("stock_tw_storage_test_{}", std::process::id()));

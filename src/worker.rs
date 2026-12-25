@@ -329,7 +329,6 @@ impl WorkerState {
         self.config.show_market_indices && !self.us_indices_initial_done
     }
 
-    #[cfg(test)]
     fn current_init_done(&self) -> bool {
         match self.config.market_filter {
             MarketFilter::TwOnly => self.tw_initial_done && !self.tw_needs_indices(),
@@ -960,11 +959,7 @@ impl QuoteWorker {
                     }
                 }
 
-                let current_init_done = match state.config.market_filter {
-                    MarketFilter::TwOnly => state.tw_initial_done,
-                    MarketFilter::UsOnly => state.us_initial_done,
-                    MarketFilter::FxOnly => state.fx_initial_done,
-                };
+                let current_init_done = state.current_init_done();
                 let should_block = (state.minimized && state.config.pause_when_minimized)
                     || (interval_secs.is_none() && current_init_done);
 
@@ -1613,5 +1608,57 @@ mod tests {
             false,
             Some(Instant::now())
         ));
+    }
+
+    #[test]
+    fn current_init_done_requires_indices_when_enabled() {
+        // TwOnly: 開啟大盤時須同時完成個股與大盤首次抓取
+        let mut tw_cfg = AppConfig {
+            market_filter: MarketFilter::TwOnly,
+            show_market_indices: true,
+            ..Default::default()
+        };
+        let mut tw_st = WorkerState::new(tw_cfg.clone());
+        tw_st.tw_initial_done = true;
+        tw_st.tw_indices_initial_done = false;
+        assert!(!tw_st.current_init_done());
+
+        tw_st.tw_indices_initial_done = true;
+        assert!(tw_st.current_init_done());
+
+        tw_st.tw_indices_initial_done = false;
+        tw_cfg.show_market_indices = false;
+        assert!(tw_st.apply_command(WorkerCommand::UpdateConfig(tw_cfg)));
+        assert!(tw_st.current_init_done());
+
+        // UsOnly: 開啟大盤時須同時完成個股與大盤首次抓取
+        let mut us_cfg = AppConfig {
+            market_filter: MarketFilter::UsOnly,
+            show_market_indices: true,
+            ..Default::default()
+        };
+        let mut us_st = WorkerState::new(us_cfg.clone());
+        us_st.us_initial_done = true;
+        us_st.us_indices_initial_done = false;
+        assert!(!us_st.current_init_done());
+
+        us_st.us_indices_initial_done = true;
+        assert!(us_st.current_init_done());
+
+        us_st.us_indices_initial_done = false;
+        us_cfg.show_market_indices = false;
+        assert!(us_st.apply_command(WorkerCommand::UpdateConfig(us_cfg)));
+        assert!(us_st.current_init_done());
+
+        // FxOnly: 不受大盤開關影響，僅看 fx_initial_done
+        let fx_cfg = AppConfig {
+            market_filter: MarketFilter::FxOnly,
+            show_market_indices: true,
+            ..Default::default()
+        };
+        let mut fx_st = WorkerState::new(fx_cfg);
+        assert!(!fx_st.current_init_done());
+        fx_st.fx_initial_done = true;
+        assert!(fx_st.current_init_done());
     }
 }
