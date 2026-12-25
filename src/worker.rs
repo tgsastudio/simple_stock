@@ -5,8 +5,8 @@
 use crate::config::{AppConfig, FxPair, Market, MarketFilter, StockItem};
 use crate::i18n::QuoteError;
 use crate::market_hours::{
-    TradingPeriod, UsPhase, current_market_status, is_fx_market_open,
-    resolve_tw_open_with_freshness, resolve_us_phase_with_freshness,
+    MarketPeriodSnapshot, MarketPhase, TradingPeriod, UsPhase, current_market_status,
+    is_fx_market_open, is_period_trusted, resolve_market_phase,
 };
 use crate::quote::{
     FxQuoteData, QuoteData, build_agent, fetch_fx_quotes_with_cancel, fetch_market_trading_period,
@@ -44,10 +44,7 @@ pub enum WorkerEvent {
     QuotesUpdated(HashMap<String, QuoteData>),
     IndicesUpdated(HashMap<String, QuoteData>),
     FxUpdated(HashMap<String, FxQuoteData>),
-    MarketPeriods {
-        tw: Option<TradingPeriod>,
-        us: Option<TradingPeriod>,
-    },
+    MarketPeriods(MarketPeriodSnapshot),
     Status(WorkerStatus),
     Error(QuoteError),
 }
@@ -91,6 +88,20 @@ fn effective_interval(base_secs: u64, consecutive_errors: u32) -> Duration {
         .saturating_mul(backoff)
         .min(MAX_BACKOFF_SECS.max(base_secs));
     Duration::from_secs(secs)
+}
+
+fn should_probe_inactive_market(
+    is_active_tab: bool,
+    calendar_says_open: bool,
+    has_period: bool,
+    paused_minimized: bool,
+    last_probe: Option<Instant>,
+) -> bool {
+    !is_active_tab
+        && !paused_minimized
+        && calendar_says_open
+        && !has_period
+        && is_elapsed(last_probe, Duration::from_secs(60))
 }
 
 struct WorkerState {
@@ -181,15 +192,19 @@ impl WorkerState {
                     match self.config.market_filter {
                         MarketFilter::TwOnly
                             if !self.tw_initial_done
+                                || self.tw_needs_indices()
                                 || is_elapsed(self.last_tw_fetch, Duration::from_secs(10)) =>
                         {
+                            self.tw_initial_done = false;
                             self.last_tw_fetch = None;
                             self.tw_consecutive_errors = 0;
                         }
                         MarketFilter::UsOnly
                             if !self.us_initial_done
+                                || self.us_needs_indices()
                                 || is_elapsed(self.last_us_fetch, Duration::from_secs(10)) =>
                         {
+                            self.us_initial_done = false;
                             self.last_us_fetch = None;
                             self.us_consecutive_errors = 0;
                         }
@@ -314,6 +329,7 @@ impl WorkerState {
         self.config.show_market_indices && !self.us_indices_initial_done
     }
 
+    #[cfg(test)]
     fn current_init_done(&self) -> bool {
         match self.config.market_filter {
             MarketFilter::TwOnly => self.tw_initial_done && !self.tw_needs_indices(),
@@ -331,6 +347,19 @@ impl WorkerState {
 
     fn use_extended_us_stocks(&self, us_phase_now: UsPhase) -> bool {
         self.config.include_us_extended && us_phase_now == UsPhase::Extended
+    }
+
+    fn periods_snapshot(&self) -> MarketPeriodSnapshot {
+        MarketPeriodSnapshot {
+            tw: self.tw_period,
+            tw_fetched_utc: self.last_tw_probe_utc,
+            us: self.us_period,
+            us_fetched_utc: self.last_us_probe_utc,
+        }
+    }
+
+    fn emit_market_periods(&self, evt_tx: &Sender<WorkerEvent>) {
+        let _ = evt_tx.send(WorkerEvent::MarketPeriods(self.periods_snapshot()));
     }
 
     fn should_poll(&self, init_done: bool, last_t: Option<Instant>, errs: u32) -> bool {
@@ -385,8 +414,7 @@ fn pick_us_trading_period(
     now_ts: i64,
 ) -> Option<TradingPeriod> {
     if let Some(tp) = current
-        && (!tp.is_stale(now_ts)
-            || current_probe_utc.is_some_and(|t| now_ts.saturating_sub(t) <= 1800))
+        && is_period_trusted(tp, current_probe_utc, now_ts)
     {
         return Some(tp);
     }
@@ -458,12 +486,62 @@ impl QuoteWorker {
 
                 let status = current_market_status(state.config.include_us_extended);
                 let interval_secs = state.config.refresh_mode.interval_secs();
+                let paused_minimized = state.minimized && state.config.pause_when_minimized;
+
+                // 非當前分頁若行事曆顯示開盤且尚未取得真實 TradingPeriod，補做一次輕量探針，
+                // 避免國定假日（如啟動於美股／匯率分頁）時，台股／美股分頁旁仍誤亮綠燈
+                if should_probe_inactive_market(
+                    state.config.market_filter == MarketFilter::TwOnly,
+                    status.tw_open,
+                    state.tw_period.is_some(),
+                    paused_minimized,
+                    state.last_tw_probe,
+                ) {
+                    state.last_tw_probe = Some(Instant::now());
+                    let probed = fetch_market_trading_period(&agent, "^TWII");
+                    if shutdown_worker.load(Ordering::Acquire)
+                        || !state.drain_pending(&cmd_rx, &shutdown_worker)
+                    {
+                        break;
+                    }
+                    if let Some(tp) = probed {
+                        state.last_tw_probe_utc = Some(Utc::now().timestamp());
+                        if state.tw_period != Some(tp) {
+                            state.tw_period = Some(tp);
+                            state.emit_market_periods(&evt_tx);
+                            wake_ui();
+                        }
+                    }
+                }
+                if should_probe_inactive_market(
+                    state.config.market_filter == MarketFilter::UsOnly,
+                    status.us_open,
+                    state.us_period.is_some(),
+                    paused_minimized,
+                    state.last_us_probe,
+                ) {
+                    state.last_us_probe = Some(Instant::now());
+                    let probed = fetch_market_trading_period(&agent, "^GSPC");
+                    if shutdown_worker.load(Ordering::Acquire)
+                        || !state.drain_pending(&cmd_rx, &shutdown_worker)
+                    {
+                        break;
+                    }
+                    if let Some(tp) = probed {
+                        state.last_us_probe_utc = Some(Utc::now().timestamp());
+                        if state.us_period != Some(tp) {
+                            state.us_period = Some(tp);
+                            state.emit_market_periods(&evt_tx);
+                            wake_ui();
+                        }
+                    }
+                }
 
                 match state.config.market_filter {
                     MarketFilter::TwOnly => {
                         let tw_needs_indices = state.tw_needs_indices();
                         if state.should_poll(
-                            state.tw_initial_done && !tw_needs_indices,
+                            state.tw_initial_done,
                             state.last_tw_fetch,
                             state.tw_consecutive_errors,
                         ) {
@@ -500,19 +578,19 @@ impl QuoteWorker {
                                     || state.config_gen != fetch_gen
                                 {
                                     if periods_dirty {
-                                        let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                            tw: state.tw_period,
-                                            us: state.us_period,
-                                        });
+                                        state.emit_market_periods(&evt_tx);
                                     }
                                     continue;
                                 }
                             }
-                            let tw_open_now = resolve_tw_open_with_freshness(
+                            let tw_open_now = resolve_market_phase(
+                                Market::Tw,
                                 state.tw_period,
                                 state.last_tw_probe_utc,
+                                false,
                                 now_utc,
-                            );
+                            )
+                            .is_open();
                             let force_tw = !state.tw_initial_done
                                 || tw_needs_indices
                                 || !state.config.smart_market_hours;
@@ -524,10 +602,7 @@ impl QuoteWorker {
                             let want_tw_indices = state.config.show_market_indices;
 
                             if periods_dirty {
-                                let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                    tw: state.tw_period,
-                                    us: state.us_period,
-                                });
+                                state.emit_market_periods(&evt_tx);
                             }
 
                             if !has_tw && !want_tw_indices {
@@ -562,10 +637,11 @@ impl QuoteWorker {
                                 {
                                     continue;
                                 }
-                                if want_tw_indices {
+                                let got_tw_indices = !idx_map.is_empty();
+                                if want_tw_indices && got_tw_indices {
                                     state.tw_indices_initial_done = true;
                                 }
-                                if !idx_map.is_empty() {
+                                if got_tw_indices {
                                     if let Some(tp) =
                                         idx_map.get("^TWII").and_then(|q| q.trading_period)
                                     {
@@ -573,10 +649,7 @@ impl QuoteWorker {
                                         state.last_tw_probe_utc = Some(Utc::now().timestamp());
                                         if state.tw_period != Some(tp) {
                                             state.tw_period = Some(tp);
-                                            let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                                tw: state.tw_period,
-                                                us: state.us_period,
-                                            });
+                                            state.emit_market_periods(&evt_tx);
                                         }
                                     }
                                     let _ = evt_tx.send(WorkerEvent::IndicesUpdated(idx_map));
@@ -599,6 +672,9 @@ impl QuoteWorker {
                                             let _ = evt_tx.send(WorkerEvent::Error(e));
                                         }
                                     }
+                                } else if want_tw_indices && !got_tw_indices {
+                                    state.tw_consecutive_errors =
+                                        state.tw_consecutive_errors.saturating_add(1);
                                 } else {
                                     state.tw_consecutive_errors = 0;
                                     state.last_emitted_status = Some(WorkerStatus::Updated);
@@ -613,7 +689,7 @@ impl QuoteWorker {
                     MarketFilter::UsOnly => {
                         let us_needs_indices = state.us_needs_indices();
                         if state.should_poll(
-                            state.us_initial_done && !us_needs_indices,
+                            state.us_initial_done,
                             state.last_us_fetch,
                             state.us_consecutive_errors,
                         ) {
@@ -653,20 +729,22 @@ impl QuoteWorker {
                                     || state.config_gen != fetch_gen
                                 {
                                     if periods_dirty {
-                                        let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                            tw: state.tw_period,
-                                            us: state.us_period,
-                                        });
+                                        state.emit_market_periods(&evt_tx);
                                     }
                                     continue;
                                 }
                             }
-                            let us_phase_now = resolve_us_phase_with_freshness(
+                            let us_phase_now = match resolve_market_phase(
+                                Market::Us,
                                 state.us_period,
                                 state.last_us_probe_utc,
-                                now_utc,
                                 state.config.include_us_extended,
-                            );
+                                now_utc,
+                            ) {
+                                MarketPhase::Open => UsPhase::Regular,
+                                MarketPhase::Extended => UsPhase::Extended,
+                                MarketPhase::Closed => UsPhase::Closed,
+                            };
                             let us_active_now = us_phase_now != UsPhase::Closed;
                             let force_us = !state.us_initial_done
                                 || us_needs_indices
@@ -680,10 +758,7 @@ impl QuoteWorker {
 
                             if (!has_us && !want_us_indices) || (!force_us && !us_active_now) {
                                 if periods_dirty {
-                                    let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                        tw: state.tw_period,
-                                        us: state.us_period,
-                                    });
+                                    state.emit_market_periods(&evt_tx);
                                 }
                                 if !has_us && !want_us_indices {
                                     state.emit_updated_if_changed(&evt_tx, &wake_ui);
@@ -699,10 +774,7 @@ impl QuoteWorker {
 
                                 if !has_us && !should_fetch_us_indices {
                                     if periods_dirty {
-                                        let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                            tw: state.tw_period,
-                                            us: state.us_period,
-                                        });
+                                        state.emit_market_periods(&evt_tx);
                                     }
                                     state.us_consecutive_errors = 0;
                                     state.emit_updated_if_changed(&evt_tx, &wake_ui);
@@ -743,19 +815,17 @@ impl QuoteWorker {
                                         || state.config_gen != fetch_gen
                                     {
                                         if periods_dirty {
-                                            let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                                tw: state.tw_period,
-                                                us: state.us_period,
-                                            });
+                                            state.emit_market_periods(&evt_tx);
                                         }
                                         continue;
                                     }
 
-                                    if should_fetch_us_indices {
+                                    let got_us_indices = !idx_map.is_empty();
+                                    if should_fetch_us_indices && got_us_indices {
                                         state.us_indices_initial_done = true;
                                         state.last_us_indices_fetch = Some(Instant::now());
                                     }
-                                    if !idx_map.is_empty() {
+                                    if got_us_indices {
                                         if let Some(tp) =
                                             idx_map.get("^GSPC").and_then(|q| q.trading_period)
                                         {
@@ -767,10 +837,7 @@ impl QuoteWorker {
                                             }
                                         }
                                         if periods_dirty {
-                                            let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                                tw: state.tw_period,
-                                                us: state.us_period,
-                                            });
+                                            state.emit_market_periods(&evt_tx);
                                             periods_dirty = false;
                                         }
                                         let _ = evt_tx.send(WorkerEvent::IndicesUpdated(idx_map));
@@ -789,10 +856,7 @@ impl QuoteWorker {
                                             periods_dirty = true;
                                         }
                                         if periods_dirty {
-                                            let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                                tw: state.tw_period,
-                                                us: state.us_period,
-                                            });
+                                            state.emit_market_periods(&evt_tx);
                                         }
                                         if map.is_empty() {
                                             if let Some(e) = err {
@@ -814,12 +878,15 @@ impl QuoteWorker {
                                             let _ = evt_tx
                                                 .send(WorkerEvent::Status(WorkerStatus::Updated));
                                         }
+                                    } else if should_fetch_us_indices && !got_us_indices {
+                                        if periods_dirty {
+                                            state.emit_market_periods(&evt_tx);
+                                        }
+                                        state.us_consecutive_errors =
+                                            state.us_consecutive_errors.saturating_add(1);
                                     } else {
                                         if periods_dirty {
-                                            let _ = evt_tx.send(WorkerEvent::MarketPeriods {
-                                                tw: state.tw_period,
-                                                us: state.us_period,
-                                            });
+                                            state.emit_market_periods(&evt_tx);
                                         }
                                         state.us_consecutive_errors = 0;
                                         state.last_emitted_status = Some(WorkerStatus::Updated);
@@ -893,7 +960,11 @@ impl QuoteWorker {
                     }
                 }
 
-                let current_init_done = state.current_init_done();
+                let current_init_done = match state.config.market_filter {
+                    MarketFilter::TwOnly => state.tw_initial_done,
+                    MarketFilter::UsOnly => state.us_initial_done,
+                    MarketFilter::FxOnly => state.fx_initial_done,
+                };
                 let should_block = (state.minimized && state.config.pause_when_minimized)
                     || (interval_secs.is_none() && current_init_done);
 
@@ -1150,7 +1221,7 @@ mod tests {
         assert!(matches!(
             first_evt,
             WorkerEvent::Status(_)
-                | WorkerEvent::MarketPeriods { .. }
+                | WorkerEvent::MarketPeriods(_)
                 | WorkerEvent::QuotesUpdated(_)
                 | WorkerEvent::IndicesUpdated(_)
                 | WorkerEvent::FxUpdated(_)
@@ -1510,5 +1581,37 @@ mod tests {
             assert!(st.tw_needs_indices());
             assert!(!st.current_init_done());
         }
+    }
+
+    #[test]
+    fn inactive_market_holiday_probe_triggers_once_when_calendar_open() {
+        // 啟動於美股／匯率分頁、台股行事曆顯示開盤但尚無 TradingPeriod：應觸發單次探針
+        assert!(should_probe_inactive_market(
+            false, true, false, false, None
+        ));
+        // 已是當前分頁：交由當前分頁既有邏輯探測，不重複打
+        assert!(!should_probe_inactive_market(
+            true, true, false, false, None
+        ));
+        // 已取得 TradingPeriod：不再背景探測
+        assert!(!should_probe_inactive_market(
+            false, true, true, false, None
+        ));
+        // 行事曆本就休市（例如夜間／週末）：不浪費請求
+        assert!(!should_probe_inactive_market(
+            false, false, false, false, None
+        ));
+        // 視窗最小化暫停：0 請求
+        assert!(!should_probe_inactive_market(
+            false, true, false, true, None
+        ));
+        // 剛探測失敗未滿 60 秒：節流不重複打
+        assert!(!should_probe_inactive_market(
+            false,
+            true,
+            false,
+            false,
+            Some(Instant::now())
+        ));
     }
 }

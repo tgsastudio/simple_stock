@@ -772,7 +772,7 @@ impl Lang {
     }
 
     pub fn market_closed_badge(self) -> &'static str {
-        l10n!(self, "已休市", "已休市", "Closed", "休場")
+        l10n!(self, "休市中", "休市中", "Closed", "休場")
     }
 
     pub fn market_extended_badge(self) -> &'static str {

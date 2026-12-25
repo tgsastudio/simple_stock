@@ -207,8 +207,12 @@ fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState<'_>) {
             let pct = (pnl / basis) * 100.0;
             if market_val.is_finite() && pnl.is_finite() && pct.is_finite() {
                 let sign = if pnl > 0.0 { "+" } else { "" };
+                let pct_str = crate::win32_util::format_percent(
+                    pct,
+                    crate::win32_util::norm_zero_pct(pct) > 0.0,
+                );
                 let pnl_part = format!(
-                    "{}: {sign}{} ({sign}{pct:.2}%)",
+                    "{}: {sign}{} ({pct_str})",
                     st.lang.label_pnl(),
                     format_number(pnl, dec)
                 );
@@ -226,7 +230,7 @@ fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState<'_>) {
                         let pnl_line = if measure_text_width_gdi(hdc, &pnl_part, st.font) > avail_w
                         {
                             format!(
-                                "{}: {sign}{} ({sign}{pct:.2}%)",
+                                "{}: {sign}{} ({pct_str})",
                                 st.lang.label_pnl(),
                                 crate::win32_util::format_compact_amount(pnl, st.lang)
                             )

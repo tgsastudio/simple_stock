@@ -985,14 +985,9 @@ fn parse_yahoo_quote_from_body(
         0.0
     };
 
-    let display_name = if !item.name.is_empty() && item.name != item.symbol {
-        item.name.clone()
-    } else {
-        pick_non_empty_str(meta, "shortName")
-            .or_else(|| pick_non_empty_str(meta, "longName"))
-            .unwrap_or(&item.symbol)
-            .to_string()
-    };
+    let raw_quote_name =
+        pick_non_empty_str(meta, "shortName").or_else(|| pick_non_empty_str(meta, "longName"));
+    let display_name = item.resolve_quote_display_name(raw_quote_name);
 
     let high = parse_f64_opt(meta.get("regularMarketDayHigh")).filter(|&v| v > 0.0);
     let low = parse_f64_opt(meta.get("regularMarketDayLow")).filter(|&v| v > 0.0);
@@ -1192,16 +1187,8 @@ fn parse_cnyes_intraday_from_body(
         0.0
     };
 
-    let display_name = if !item.name.is_empty() && item.name != item.symbol {
-        item.name.clone()
-    } else {
-        quote
-            .get("200009")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&item.symbol)
-            .to_string()
-    };
+    let display_name =
+        item.resolve_quote_display_name(quote.get("200009").and_then(|v| v.as_str()));
 
     let high = parse_f64_opt(quote.get("12")).filter(|&v| v > 0.0);
     let low = parse_f64_opt(quote.get("13")).filter(|&v| v > 0.0);
@@ -1224,12 +1211,9 @@ fn parse_cnyes_intraday_from_body(
             if start <= 0 || raw_end <= start {
                 return None;
             }
-            // 台股 Cnyes 結束時間含 5 分鐘盤後定價緩衝（13:35），對齊 13:30（4.5 小時）；美股保留原始收盤時間
-            let reg_end = if item.market == Market::Tw {
-                raw_end.min(start + 4 * 3600 + 30 * 60)
-            } else {
-                raw_end
-            };
+            // Cnyes 結束時間含收盤後緩衝（台股 13:35、美股 16:20）且未反映美股半日市，統一依市場正規時長對齊
+            let reg_end =
+                raw_end.min(start + crate::market_hours::regular_session_secs(item.market, start));
             Some(TradingPeriod {
                 pre_start: start,
                 pre_end: start,
@@ -1325,13 +1309,24 @@ pub fn fetch_intraday_chart(
     include_us_extended: bool,
 ) -> Result<IntradayChartData, QuoteError> {
     if let Some(spec) = crate::config::find_market_index(&item.symbol) {
-        if let Some(cnyes_sym) = spec.cnyes_symbol
-            && let Ok(cnyes_chart) =
-                fetch_cnyes_intraday_chart_by_symbol(agent, cnyes_sym, spec.id, item)
-        {
-            return Ok(cnyes_chart);
+        let mut cnyes_err_detail: Option<String> = None;
+        if let Some(cnyes_sym) = spec.cnyes_symbol {
+            match fetch_cnyes_intraday_chart_by_symbol(agent, cnyes_sym, spec.id, item) {
+                Ok(cnyes_chart) => return Ok(cnyes_chart),
+                Err(e) => {
+                    cnyes_err_detail =
+                        Some(e.detail.clone().unwrap_or_else(|| format!("{:?}", e.kind)));
+                }
+            }
         }
-        let (quote, _body) = fetch_yahoo_raw_and_quote(agent, spec.yahoo_symbol, item, false)?;
+        let (quote, _body) = fetch_yahoo_raw_and_quote(agent, spec.yahoo_symbol, item, false)
+            .map_err(|mut e| {
+                if let Some(cd) = cnyes_err_detail {
+                    let yd = e.detail.clone().unwrap_or_else(|| format!("{:?}", e.kind));
+                    e = e.with_detail(format!("Cnyes: {cd}\nYahoo: {yd}"));
+                }
+                e
+            })?;
         return Ok(intraday_chart_from_quote(quote));
     }
 
@@ -1464,27 +1459,10 @@ pub fn fetch_us_quotes_with_cancel(
     (map, last_err)
 }
 
+#[cfg(test)]
 fn parse_cnyes_us_indices_response(body: &Value, map: &mut HashMap<String, QuoteData>) {
-    let Some(arr) = body.get("data").and_then(|v| v.as_array()) else {
-        return;
-    };
-    let updated_at = now_hms();
-    for entry in arr {
-        let Some(raw_sym) = entry.get("0").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(spec) = US_MARKET_INDICES.iter().find(|s| {
-            s.cnyes_symbol
-                .is_some_and(|cs| cs.eq_ignore_ascii_case(raw_sym))
-        }) else {
-            continue;
-        };
-        if let Some(q) =
-            parse_cnyes_quote_entry(entry, spec.id.to_string(), spec.id, Market::Us, &updated_at)
-        {
-            map.insert(spec.id.to_string(), q);
-        }
-    }
+    let mut stock_ignored = HashMap::new();
+    let _ = parse_cnyes_us_response(body, &HashMap::new(), true, &mut stock_ignored, map);
 }
 
 fn parse_cnyes_us_response(
@@ -1534,13 +1512,14 @@ fn parse_cnyes_us_response(
                 } else {
                     matched_item.symbol.as_str()
                 };
-                if let Some(q) = parse_cnyes_quote_entry(
+                if let Some(mut q) = parse_cnyes_quote_entry(
                     entry,
                     matched_item.symbol.to_uppercase(),
                     fallback,
                     Market::Us,
                     &updated_at,
                 ) {
+                    q.display_name = matched_item.resolve_quote_display_name(Some(&q.display_name));
                     stock_result.insert(matched_item.key(), q);
                 }
             }
@@ -1738,50 +1717,7 @@ pub fn fetch_us_indices_with_cancel(
     agent: &ureq::Agent,
     cancel: &AtomicBool,
 ) -> HashMap<String, QuoteData> {
-    let mut map = HashMap::new();
-    if cancel.load(Ordering::Acquire) {
-        return map;
-    }
-
-    // 1. Primary: Cnyes single batch request for all US indices
-    let cnyes_syms: Vec<&str> = US_MARKET_INDICES
-        .iter()
-        .filter_map(|s| s.cnyes_symbol)
-        .collect();
-    if !cnyes_syms.is_empty() {
-        let ts = Utc::now().timestamp_millis();
-        let url = format!(
-            "https://ws.api.cnyes.com/ws/api/v1/quote/quotes/{}?_={ts}",
-            cnyes_syms.join(",")
-        );
-        if let Ok(resp) = agent.get(&url).set("Cache-Control", "no-cache").call()
-            && let Ok(body) = read_json_limited(resp, MAX_JSON_RESPONSE_BYTES)
-        {
-            parse_cnyes_us_indices_response(&body, &mut map);
-        }
-    }
-
-    // 2. Fallback: Yahoo Finance v8 chart for any missing US indices
-    for spec in US_MARKET_INDICES {
-        if cancel.load(Ordering::Acquire) {
-            break;
-        }
-        if map.contains_key(spec.id) {
-            continue;
-        }
-        let dummy_item = spec.to_stock_item(spec.id);
-        match fetch_yahoo_single(agent, spec.yahoo_symbol, &dummy_item, false) {
-            Ok(q) => {
-                map.insert(spec.id.to_string(), q);
-            }
-            Err(e) => {
-                if should_short_circuit_batch(&e) {
-                    break;
-                }
-            }
-        }
-    }
-    map
+    fetch_us_batch_with_indices_and_cancel(agent, &[], false, true, cancel).1
 }
 
 /// 驗證單一股票代碼是否真實存在且可取得有效報價，成功時回傳顯示名稱
@@ -2785,6 +2721,7 @@ mod tests {
         assert_eq!(indices_result.len(), 1);
         let q_nvda = stock_result.get(&nvda.key()).expect("NVDA missing");
         assert_eq!(q_nvda.source, "Cnyes");
+        assert_eq!(q_nvda.display_name, "NVIDIA");
         assert!((q_nvda.price - 142.81).abs() < 1e-9);
         assert_eq!(q_nvda.volume, Some(45_640_052));
 

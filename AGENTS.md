@@ -21,6 +21,10 @@
     - 所有使用者輸入欄位皆須依欄位語意做嚴格格式檢查（不只數值欄位——包含股票代碼格式、持股數量／成本非負小數、百分比 `0..=100` 範圍等），格式錯誤時須明確提示並阻止送出，**嚴禁靜默 fallback 為 `0`、截斷或預設值**。
     - 主動變更清單或設定的存檔（新增／刪除／編輯持股／設定儲存／匯率變更）須採交易式寫入（`try_save()`），寫檔失敗時必須立即回滾為原本狀態並明確跳出警告，不得在畫面呈現未寫入的項目或套用未保存的設定。
   - **UX 工程規範（必須遵守）**：所有功能開發、表單與對話框互動、錯誤處理與驗收皆須嚴格遵守 [UX_REQUIREMENTS.md](UX_REQUIREMENTS.md)（輸入驗證、操作回饋、失敗保留輸入與視窗、邊界條件與 UX 驗收標準）。
+  - **單一真相來源與禁止重複邏輯（DRY / Single Source of Truth）**：
+    - 凡屬同一業務判定、資料解析、輸入驗證、數值／百分比格式化、調色盤色碼或 GDI 基礎繪製邏輯，**一律須收斂為唯一共用函式／結構**，禁止在主視窗、子視窗、對話框或背景 Worker 各自複製一份或寫簡化版。
+    - 新增或強化共用函式取代舊規則時，**必須同步遷移所有呼叫端並將舊函式下架（刪除或限縮至 `#[cfg(test)]`）**，防止後續開發誤用舊入口造成跨層行為不一致。
+    - 新增共用規則時，須同步補上**跨層一致性單元測試**（確保同一輸入／狀態在不同視窗與背景執行緒得到相同結果）。
   - **最小權限原則**：`assets/app.manifest` 須維持 `requestedExecutionLevel level="asInvoker" uiAccess="false"`，`installer/simple_stock.iss` 須維持 `PrivilegesRequired=lowest`（不啟用 `PrivilegesRequiredOverridesAllowed=dialog`），確保執行檔與安裝程式皆不觸發 UAC 系統管理員提權。
 
 ---
@@ -125,6 +129,13 @@ cargo clippy --offline --all-targets
 > - `cargo fmt --check` 有差異時，執行 `cargo fmt` 修正後再交付；不得帶著格式差異 commit。
 > - `cargo clippy` 須 0 警告、0 錯誤。
 
+### E. 依賴安全性稽核（Release 前必跑）
+> 檢查 `Cargo.lock` 內所有相依套件是否出現已知安全漏洞（RustSec Advisory）。
+```powershell
+cargo audit
+```
+> - Release 前必須通過（**0 vulnerabilities**）；若出現 `unmaintained` 等 warning，須記錄於評估中並在必要時規劃替代套件遷移。
+
 ---
 
 ## 5. 封裝與發布流程（Release）
@@ -139,7 +150,8 @@ cargo clippy --offline --all-targets
    - `assets/app.manifest`（`version`）
    - `installer/simple_stock.iss`（`AppVersion`、`VersionInfoVersion`、`OutputBaseFilename`）
    - `README.md`（如有功能異動與 `SHA256` 範例檔名，務必一併更新）
-2. **本機建置與安裝檔驗證**：
+2. **本機建置、安全稽核與安裝檔驗證**：
+   - 執行 `cargo audit` 確認依賴套件 **0 vulnerabilities**
    - 執行 `cargo build --release --offline`
    - 執行 `& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" /Q "installer\simple_stock.iss"` 確認 `dist\StockTW-Setup-x64-vX.Y.Z.exe` 編譯成功
    - **安裝包保留規則（必做）**：每次於 `dist\` 產出或下載安裝包後，自動刪除較舊的檔案，`.exe` 與 `.msix` **各自僅保留最新的 4 個檔案**（`StockTW-Setup-x64-v*.exe` 留最新 4 檔，`StockTW-*.msix` 留最新 4 檔）：

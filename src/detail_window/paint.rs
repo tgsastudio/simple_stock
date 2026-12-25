@@ -58,50 +58,10 @@ impl DetailState {
             } else {
                 rgb(236, 240, 247)
             },
-            up_col: if self.is_red_up() {
-                if dark {
-                    rgb(239, 68, 68)
-                } else {
-                    rgb(220, 38, 38)
-                }
-            } else if dark {
-                rgb(34, 197, 94)
-            } else {
-                rgb(22, 163, 74)
-            },
-            down_col: if self.is_red_up() {
-                if dark {
-                    rgb(34, 197, 94)
-                } else {
-                    rgb(22, 163, 74)
-                }
-            } else if dark {
-                rgb(239, 68, 68)
-            } else {
-                rgb(220, 38, 38)
-            },
-            up_fill: if self.is_red_up() {
-                if dark {
-                    rgb(58, 26, 32)
-                } else {
-                    rgb(254, 226, 226)
-                }
-            } else if dark {
-                rgb(22, 54, 38)
-            } else {
-                rgb(220, 252, 231)
-            },
-            down_fill: if self.is_red_up() {
-                if dark {
-                    rgb(22, 54, 38)
-                } else {
-                    rgb(220, 252, 231)
-                }
-            } else if dark {
-                rgb(58, 26, 32)
-            } else {
-                rgb(254, 226, 226)
-            },
+            up_col: crate::win32_util::price_colors(dark, self.is_red_up()).fg,
+            down_col: crate::win32_util::price_colors(dark, !self.is_red_up()).fg,
+            up_fill: crate::win32_util::price_colors(dark, self.is_red_up()).fill,
+            down_fill: crate::win32_util::price_colors(dark, !self.is_red_up()).fill,
             amber_col: if dark {
                 rgb(245, 158, 11)
             } else {
@@ -336,11 +296,18 @@ impl DetailState {
         lx += mkt_w + sc(8);
 
         let disp_name = self.preferred_display_name();
-        let title_str = if disp_name.is_empty() || disp_name.eq_ignore_ascii_case(&self.item.symbol)
-        {
-            self.item.symbol.to_uppercase()
+        let shown_sym = if self.is_index {
+            crate::config::display_symbol(&self.item.symbol)
         } else {
-            format!("{} {}", self.item.symbol.to_uppercase(), disp_name)
+            self.item.symbol.to_uppercase()
+        };
+        let title_str = if disp_name.is_empty()
+            || disp_name.eq_ignore_ascii_case(&self.item.symbol)
+            || disp_name.eq_ignore_ascii_case(&shown_sym)
+        {
+            shown_sym
+        } else {
+            format!("{shown_sym} {disp_name}")
         };
 
         let title_max_r = (rx - sc(10)).max(lx + sc(80));

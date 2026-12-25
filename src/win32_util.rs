@@ -299,8 +299,19 @@ fn autostart_command() -> Option<String> {
 }
 
 /// 目前執行環境是否支援以登錄檔設定開機自動啟動（MSIX 封裝版不支援）
+pub fn should_force_store_from_env(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// 統一偵測是否執行於 Microsoft Store (MSIX) 容器或透過 `STOCK_TW_FORCE_STORE=1` 模擬 Store 版
+pub fn is_microsoft_store_or_forced() -> bool {
+    should_force_store_from_env(std::env::var_os("STOCK_TW_FORCE_STORE").as_deref())
+        || autostart_reg::is_packaged()
+}
+
+/// 判斷目前環境是否支援寫入 Windows 開機自動啟動（MSIX／Store 版不支援）
 pub fn is_autostart_supported() -> bool {
-    !autostart_reg::is_packaged()
+    !is_microsoft_store_or_forced()
 }
 
 /// 查詢是否已啟用 Windows 開機自動啟動（讀取 HKCU\...\Run 中的 "Stock TW" 機碼）
@@ -431,6 +442,73 @@ pub fn load_app_icon() -> isize {
             0,
             0x0000_8040,
         ) as isize
+    }
+}
+
+/// 統一漲跌顏色組合（前景文字色與膠囊／標籤淡底色）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriceColors {
+    pub fg: u32,
+    pub fill: u32,
+}
+
+/// 依深／淺色主題與是否使用紅色，回傳全專案統一的漲跌前景色與淡底色
+pub fn price_colors(dark: bool, use_red: bool) -> PriceColors {
+    match (dark, use_red) {
+        (true, true) => PriceColors {
+            fg: rgb(248, 92, 92),
+            fill: rgb(58, 26, 32),
+        },
+        (true, false) => PriceColors {
+            fg: rgb(52, 211, 130),
+            fill: rgb(22, 54, 38),
+        },
+        (false, true) => PriceColors {
+            fg: rgb(205, 38, 38),
+            fill: rgb(254, 226, 226),
+        },
+        (false, false) => PriceColors {
+            fg: rgb(16, 128, 68),
+            fill: rgb(220, 252, 231),
+        },
+    }
+}
+
+/// 依深／淺色主題與市場紅漲綠跌規則回傳漲跌／平盤前景色
+pub fn price_fg_color(dark: bool, red_up: bool, change: f64) -> u32 {
+    if !change.is_finite() || change.abs() < 1e-6 {
+        return if dark {
+            rgb(190, 195, 205)
+        } else {
+            rgb(80, 85, 95)
+        };
+    }
+    let is_up = change > 0.0;
+    let use_red = (is_up && red_up) || (!is_up && !red_up);
+    price_colors(dark, use_red).fg
+}
+
+/// 將極接近零的百分比正規化為 `0.0`，避免四捨五入出現 `-0.00%`
+pub fn norm_zero_pct(pct: f64) -> f64 {
+    if !pct.is_finite() || pct.abs() < 0.005 {
+        0.0
+    } else {
+        pct
+    }
+}
+
+/// 全專案統一百分比格式化（自動處理 `NaN`/`Inf` 與 `-0.00%`）
+/// - `show_plus = true`：非負值前加 `+`（例：`"+1.23%"`、`"+0.00%"`、`"-1.23%"`）
+/// - `show_plus = false`：僅負值保留 `-`（例：`"1.23%"`、`"0.00%"`、`"-1.23%"`）
+pub fn format_percent(val: f64, show_plus: bool) -> String {
+    if !val.is_finite() {
+        return "--".to_string();
+    }
+    let norm = norm_zero_pct(val);
+    if show_plus && norm >= 0.0 {
+        format!("+{norm:.2}%")
+    } else {
+        format!("{norm:.2}%")
     }
 }
 
@@ -784,5 +862,26 @@ mod tests {
         assert_eq!(format_compact_amount(12_345_678.0, Lang::En), "12.35M");
         assert_eq!(format_compact_amount(-629_561_600.0, Lang::En), "-629.56M");
         assert_eq!(format_compact_amount(1_500_000_000.0, Lang::En), "1.50B");
+    }
+
+    #[test]
+    fn test_format_percent_and_price_colors_consistency() {
+        assert_eq!(format_percent(-0.004, false), "0.00%");
+        assert_eq!(format_percent(-0.004, true), "+0.00%");
+        assert_eq!(format_percent(0.004, false), "0.00%");
+        assert_eq!(format_percent(1.234, false), "1.23%");
+        assert_eq!(format_percent(1.234, true), "+1.23%");
+        assert_eq!(format_percent(-1.234, false), "-1.23%");
+        assert_eq!(format_percent(f64::NAN, false), "--");
+        assert_eq!(format_percent(f64::INFINITY, true), "--");
+        assert_eq!(price_fg_color(true, true, 1.0), price_colors(true, true).fg);
+        assert_eq!(
+            price_fg_color(true, false, 1.0),
+            price_colors(true, false).fg
+        );
+        assert_eq!(
+            price_fg_color(false, true, -1.0),
+            price_colors(false, false).fg
+        );
     }
 }

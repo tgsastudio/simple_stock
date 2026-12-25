@@ -26,21 +26,6 @@ pub(super) fn format_ts_hm_for_market(market: Market, ts: i64) -> String {
     utc.with_timezone(&offset).format("%H:%M").to_string()
 }
 
-pub(super) fn active_trading_period(
-    chart: Option<&IntradayChartData>,
-    initial_quote: Option<&QuoteData>,
-    now_ts: i64,
-) -> Option<TradingPeriod> {
-    chart
-        .and_then(|c| c.trading_period)
-        .filter(|tp| !tp.is_stale(now_ts))
-        .or_else(|| {
-            initial_quote
-                .and_then(|q| q.trading_period)
-                .filter(|tp| !tp.is_stale(now_ts))
-        })
-}
-
 pub(super) fn resolve_market_open_at(
     market: Market,
     chart: Option<&IntradayChartData>,
@@ -48,15 +33,17 @@ pub(super) fn resolve_market_open_at(
     include_us_extended: bool,
     now_utc: DateTime<Utc>,
 ) -> bool {
-    let now_ts = now_utc.timestamp();
-    let period = active_trading_period(chart, initial_quote, now_ts);
-    let fallback = current_market_status_at(now_utc, include_us_extended);
-    match market {
-        Market::Tw => period.map_or(fallback.tw_open, |tp| tp.is_tw_open(now_ts)),
-        Market::Us => period.map_or(fallback.us_open, |tp| {
-            tp.is_us_open(now_ts, include_us_extended)
-        }),
-    }
+    let fallback_period = chart
+        .and_then(|c| c.trading_period)
+        .or_else(|| initial_quote.and_then(|q| q.trading_period));
+    resolve_market_phase_with_fallback(
+        market,
+        latest_market_periods(),
+        fallback_period,
+        include_us_extended,
+        now_utc,
+    )
+    .is_open()
 }
 
 pub(super) fn resolve_closed_trading_day_tag(
@@ -181,10 +168,11 @@ pub(super) fn resolve_chart_time_axis(
             local_day_hm_ts(ref_ts, offset, 4, 0),
             local_day_hm_ts(ref_ts, offset, 20, 0),
         ),
-        Market::Us => (
-            local_day_hm_ts(ref_ts, offset, 9, 30),
-            local_day_hm_ts(ref_ts, offset, 16, 0),
-        ),
+        Market::Us => {
+            let start = local_day_hm_ts(ref_ts, offset, 9, 30);
+            let end = start + crate::market_hours::regular_session_secs(Market::Us, start);
+            (start, end)
+        }
     };
 
     let points_overlap = |s: i64, e: i64| -> bool {

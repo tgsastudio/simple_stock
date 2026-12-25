@@ -66,20 +66,32 @@ impl StockItem {
         Some((profit, pct))
     }
 
-    /// 判斷即時報價名稱是否應回寫更新存檔內的股票名稱（例如補齊空白／代號，或將台股舊存檔英文名升級為中文名）
+    /// 判斷即時報價名稱是否應回寫更新存檔內的股票名稱：
+    /// - 台股：補齊空白／代號，或將舊存檔英文名升級為中文原名
+    /// - 美股：僅採用英文原名（ASCII），補齊空白／代號或將誤存中文譯名還原為英文名
     pub fn should_sync_quote_name(&self, quote_name: &str) -> bool {
         let q = quote_name.trim();
         if q.is_empty() || q.eq_ignore_ascii_case(&self.symbol) {
             return false;
         }
         let cur = self.name.trim();
-        if cur.is_empty() || cur.eq_ignore_ascii_case(&self.symbol) {
-            return true;
+        match self.market {
+            Market::Tw => {
+                if cur.is_empty() || cur.eq_ignore_ascii_case(&self.symbol) {
+                    return true;
+                }
+                cur.is_ascii() && !q.is_ascii()
+            }
+            Market::Us => {
+                if !q.is_ascii() {
+                    return false;
+                }
+                cur.is_empty() || cur.eq_ignore_ascii_case(&self.symbol) || !cur.is_ascii()
+            }
         }
-        self.market == Market::Tw && cur.is_ascii() && !q.is_ascii()
     }
 
-    /// 依市場與資料來源優先順序決定顯示名稱（台股優先含中文名稱，其次報價／存檔／走勢圖名稱）
+    /// 依市場統一規則決定顯示名稱（台股優先中文原名、美股優先英文原名，不隨介面語系混淆）
     pub fn resolve_display_name<'a>(
         &'a self,
         quote_name: Option<&'a str>,
@@ -91,10 +103,19 @@ impl StockItem {
         };
         let candidates = [quote_name, Some(self.name.as_str()), chart_name];
 
-        if self.market == Market::Tw {
-            for cand in candidates.into_iter().flatten() {
-                if valid(cand) && !cand.is_ascii() {
-                    return cand.trim();
+        match self.market {
+            Market::Tw => {
+                for cand in candidates.into_iter().flatten() {
+                    if valid(cand) && !cand.is_ascii() {
+                        return cand.trim();
+                    }
+                }
+            }
+            Market::Us => {
+                for cand in candidates.into_iter().flatten() {
+                    if valid(cand) && cand.is_ascii() {
+                        return cand.trim();
+                    }
                 }
             }
         }
@@ -104,6 +125,19 @@ impl StockItem {
             }
         }
         self.name.as_str()
+    }
+
+    /// 供所有報價／分時 parser 統一決定顯示名稱（清理控制字元並套用台股中文／美股英文原名規則）
+    pub fn resolve_quote_display_name(&self, raw_quote_name: Option<&str>) -> String {
+        let cleaned_quote = raw_quote_name
+            .map(|s| s.trim_matches(|c: char| c.is_control() || c.is_whitespace()))
+            .filter(|s| !s.is_empty());
+        let resolved = self.resolve_display_name(cleaned_quote, None).trim();
+        if resolved.is_empty() {
+            self.symbol.to_uppercase()
+        } else {
+            resolved.to_string()
+        }
     }
 }
 
@@ -301,6 +335,11 @@ pub fn market_indices(market: Market) -> &'static [MarketIndexSpec] {
         Market::Tw => TW_MARKET_INDICES,
         Market::Us => US_MARKET_INDICES,
     }
+}
+
+pub fn display_symbol(symbol: &str) -> String {
+    let trimmed = symbol.trim();
+    trimmed.strip_prefix('^').unwrap_or(trimmed).to_uppercase()
 }
 
 pub fn find_market_index(id: &str) -> Option<&'static MarketIndexSpec> {
@@ -928,7 +967,7 @@ mod tests {
         };
         assert_eq!(empty_tw.resolve_display_name(None, None), "2454");
 
-        // 5. 美股情境：依報價 -> 存檔 -> chart 順序取有效英文名，不誤判中文
+        // 5. 美股統一規則：優先英文原名（ASCII），不讓 Cnyes 中文譯名覆蓋或顯示
         let us_item = StockItem {
             symbol: "NVDA".into(),
             name: "NVDA".into(),
@@ -937,13 +976,38 @@ mod tests {
             avg_cost: 0.0,
         };
         assert!(us_item.should_sync_quote_name("NVIDIA Corporation"));
+        assert!(!us_item.should_sync_quote_name("輝達"));
         assert_eq!(
             us_item.resolve_display_name(Some("NVIDIA"), Some("NVIDIA Corporation")),
             "NVIDIA"
         );
         assert_eq!(
-            us_item.resolve_display_name(None, Some("NVIDIA Corporation")),
+            us_item.resolve_display_name(Some("輝達"), Some("NVIDIA Corporation")),
             "NVIDIA Corporation"
+        );
+        let us_legacy_zh = StockItem {
+            symbol: "AAPL".into(),
+            name: "蘋果".into(),
+            market: Market::Us,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        assert!(us_legacy_zh.should_sync_quote_name("Apple Inc."));
+        assert_eq!(
+            us_legacy_zh.resolve_display_name(Some("蘋果"), Some("Apple Inc.")),
+            "Apple Inc."
+        );
+        let us_saved_en = StockItem {
+            symbol: "NVDA".into(),
+            name: "NVIDIA Corp.".into(),
+            market: Market::Us,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        assert!(!us_saved_en.should_sync_quote_name("輝達"));
+        assert_eq!(
+            us_saved_en.resolve_display_name(Some("輝達"), None),
+            "NVIDIA Corp."
         );
     }
 

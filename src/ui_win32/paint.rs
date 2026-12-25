@@ -135,9 +135,13 @@ impl AppState {
             let mut y = self.sc(8);
 
             let now_utc = Utc::now();
-            let tw_is_open = resolve_tw_open(self.tw_period, now_utc);
+            let tw_is_open = self
+                .market_periods
+                .phase_for(Market::Tw, false, now_utc)
+                .is_open();
             let us_phase =
-                resolve_us_phase(self.us_period, now_utc, self.config.include_us_extended);
+                self.market_periods
+                    .phase_for(Market::Us, self.config.include_us_extended, now_utc);
 
             // 1. 頂部工具列
             y = self.paint_toolbar(&ctx, y, tw_is_open, us_phase, &mut hits);
@@ -175,7 +179,7 @@ impl AppState {
         ctx: &PaintCtx,
         y: i32,
         tw_is_open: bool,
-        us_phase: UsPhase,
+        us_phase: MarketPhase,
         hits: &mut Vec<HitRect>,
     ) -> i32 {
         unsafe {
@@ -455,9 +459,9 @@ impl AppState {
 
                 dx += self.sc(32);
                 let us_c = match us_phase {
-                    UsPhase::Regular => rgb(52, 211, 130),
-                    UsPhase::Extended => ext_dot_col,
-                    UsPhase::Closed => rgb(115, 122, 135),
+                    MarketPhase::Open => rgb(52, 211, 130),
+                    MarketPhase::Extended => ext_dot_col,
+                    MarketPhase::Closed => rgb(115, 122, 135),
                 };
                 draw_dot(mem_dc, dx, dot_y, dot_r, us_c);
                 let ur = RECT {
@@ -493,7 +497,7 @@ impl AppState {
         ctx: &PaintCtx,
         y: i32,
         tw_is_open: bool,
-        us_phase: UsPhase,
+        us_phase: MarketPhase,
         hits: &mut Vec<HitRect>,
     ) -> i32 {
         unsafe {
@@ -530,8 +534,8 @@ impl AppState {
             ] {
                 let dot_col = match f {
                     MarketFilter::TwOnly if tw_is_open => Some(open_dot_col),
-                    MarketFilter::UsOnly if us_phase == UsPhase::Regular => Some(open_dot_col),
-                    MarketFilter::UsOnly if us_phase == UsPhase::Extended => Some(ext_dot_col),
+                    MarketFilter::UsOnly if us_phase == MarketPhase::Open => Some(open_dot_col),
+                    MarketFilter::UsOnly if us_phase == MarketPhase::Extended => Some(ext_dot_col),
                     _ => None,
                 };
                 let is_open = dot_col.is_some();
@@ -736,47 +740,69 @@ impl AppState {
             let pad = ctx.pad;
             let lang = ctx.lang;
             let hover_target = ctx.hover_target;
-            let card_col = ctx.card_col;
-            let card_hover = ctx.card_hover;
-            let card_border = ctx.card_border;
-            let divider_col = ctx.divider_col;
             let text_primary = ctx.text_primary;
             let text_muted = ctx.text_muted;
-            let accent_blue = ctx.accent_blue;
+
+            // 方案 B「內嵌單一儀表板底盤」專用深／淺色票（與下方獨立自選股卡片明確區隔）
+            let (well_bg, well_hover, well_border, well_line) = if ctx.dark {
+                (
+                    rgb(13, 17, 24),
+                    rgb(22, 28, 39),
+                    rgb(38, 48, 64),
+                    rgb(32, 40, 54),
+                )
+            } else {
+                (
+                    rgb(235, 240, 248),
+                    rgb(226, 233, 244),
+                    rgb(210, 218, 232),
+                    rgb(216, 223, 235),
+                )
+            };
 
             if !ctx.is_compact {
-                let cell_h = self.sc(38);
-                let gap_x = self.sc(6);
-                let gap_y = self.sc(5);
-                let total_w = (width - pad * 2).max(1);
-                let cell_w = (total_w - gap_x) / 2;
+                let rows = specs.len().div_ceil(2) as i32;
+                let row_h = self.sc(38);
+                let well_h = rows * row_h + self.sc(4);
+                let well_r = RECT {
+                    left: pad,
+                    top: y,
+                    right: width - pad,
+                    bottom: y + well_h,
+                };
+                draw_round_box(mem_dc, &well_r, well_bg, well_border, self.sc(7));
+
+                let content_w = (well_r.right - well_r.left).max(1);
+                let mid_x = well_r.left + content_w / 2;
 
                 for (i, spec) in specs.iter().enumerate() {
                     let row = (i / 2) as i32;
                     let col = (i % 2) as i32;
-                    let cx = if col == 0 { pad } else { pad + cell_w + gap_x };
-                    let cr_right = if col == 0 { pad + cell_w } else { width - pad };
-                    let cy = y + row * (cell_h + gap_y);
+                    let cell_l = if col == 0 { well_r.left } else { mid_x };
+                    let cell_r_edge = if col == 0 { mid_x } else { well_r.right };
+                    let cell_t = well_r.top + self.sc(2) + row * row_h;
+                    let cell_b = cell_t + row_h;
                     let cell_r = RECT {
-                        left: cx,
-                        top: cy,
-                        right: cr_right,
-                        bottom: cy + cell_h,
+                        left: cell_l,
+                        top: cell_t,
+                        right: cell_r_edge,
+                        bottom: cell_b,
                     };
-                    let is_hov = hover_target == Some(HitTarget::MarketIndex(i));
-                    draw_round_box(
-                        mem_dc,
-                        &cell_r,
-                        if is_hov { card_hover } else { card_col },
-                        if is_hov { accent_blue } else { card_border },
-                        self.sc(6),
-                    );
+                    if hover_target == Some(HitTarget::MarketIndex(i)) {
+                        let hov_r = RECT {
+                            left: cell_l + self.sc(2),
+                            top: cell_t + self.sc(1),
+                            right: cell_r_edge - self.sc(2),
+                            bottom: cell_b - self.sc(1),
+                        };
+                        draw_round_box(mem_dc, &hov_r, well_hover, well_hover, self.sc(5));
+                    }
                     hits.push(HitRect {
                         rect: cell_r,
                         target: HitTarget::MarketIndex(i),
                     });
 
-                    let inner_pad = self.sc(8);
+                    let inner_pad = self.sc(9);
                     let inner_l = cell_r.left + inner_pad;
                     let inner_r = (cell_r.right - inner_pad).max(inner_l);
                     let row1_top = cell_r.top + self.sc(1);
@@ -788,12 +814,7 @@ impl AppState {
                     let (price_str, val_col) = if let Some(q) = q_opt
                         && q.price.is_finite()
                     {
-                        let col = if q.change.abs() < 1e-6 {
-                            text_muted
-                        } else {
-                            self.price_color(market, q.change)
-                        };
-                        (format_number(q.price, 2), col)
+                        (format_number(q.price, 2), text_primary)
                     } else {
                         ("--".to_string(), text_muted)
                     };
@@ -828,7 +849,7 @@ impl AppState {
                         lang.index_name_full(spec.id),
                         &name_r,
                         self.fonts.small,
-                        text_primary,
+                        text_muted,
                         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
                     );
 
@@ -889,11 +910,25 @@ impl AppState {
                     }
                 }
 
-                let rows = specs.len().div_ceil(2) as i32;
-                return y + rows * cell_h + (rows - 1).max(0) * gap_y + self.sc(6);
+                // 底盤內部十字細分隔線
+                let line_pen = CreatePen(PS_SOLID, 1, well_line);
+                let old_p = SelectObject(mem_dc, line_pen as _);
+                if specs.len() >= 2 {
+                    MoveToEx(mem_dc, mid_x, well_r.top + self.sc(8), ptr::null_mut());
+                    LineTo(mem_dc, mid_x, well_r.bottom - self.sc(8));
+                }
+                for row in 1..rows {
+                    let sep_y = well_r.top + self.sc(2) + row * row_h;
+                    MoveToEx(mem_dc, well_r.left + self.sc(8), sep_y, ptr::null_mut());
+                    LineTo(mem_dc, well_r.right - self.sc(8), sep_y);
+                }
+                SelectObject(mem_dc, old_p);
+                DeleteObject(line_pen as _);
+
+                return y + well_h + self.sc(6);
             }
 
-            // 浮動模式：精簡圓角框（台股 1 排 2 檔，美股直接 2 排 4 檔，無向右切換鈕）
+            // 浮動模式：同採方案 B 微凹底盤（台股 1 排 2 檔，美股直接 2 排 4 檔）
             let rows = specs.len().div_ceil(2) as i32;
             let row_h = if rows > 1 { self.sc(22) } else { self.sc(24) };
             let bar_h = rows * row_h;
@@ -903,7 +938,7 @@ impl AppState {
                 right: width - pad,
                 bottom: y + bar_h,
             };
-            draw_round_box(mem_dc, &bar_r, card_col, card_border, self.sc(6));
+            draw_round_box(mem_dc, &bar_r, well_bg, well_border, self.sc(6));
 
             let content_w = (bar_r.right - bar_r.left).max(1);
             let mid_x = bar_r.left + content_w / 2;
@@ -938,7 +973,7 @@ impl AppState {
                             right: slot_r - 1,
                             bottom: row_bot - 1,
                         };
-                        draw_round_box(mem_dc, &hov_r, card_hover, card_hover, self.sc(5));
+                        draw_round_box(mem_dc, &hov_r, well_hover, well_hover, self.sc(5));
                     }
                     hits.push(HitRect {
                         rect: hit_r,
@@ -1005,14 +1040,14 @@ impl AppState {
                         short_name,
                         &name_r,
                         self.fonts.xs,
-                        text_primary,
+                        text_muted,
                         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
                     );
                 }
 
                 // 該排有 2 檔時繪製垂直中線
                 if visible_count == 2 {
-                    let div_pen = CreatePen(PS_SOLID, 1, divider_col);
+                    let div_pen = CreatePen(PS_SOLID, 1, well_line);
                     let old_p = SelectObject(mem_dc, div_pen as _);
                     MoveToEx(mem_dc, mid_x, row_top + self.sc(4), ptr::null_mut());
                     LineTo(mem_dc, mid_x, row_bot - self.sc(4));
@@ -1023,7 +1058,7 @@ impl AppState {
 
             // 多排時於排與排之間繪製水平分隔線
             if rows > 1 {
-                let div_pen = CreatePen(PS_SOLID, 1, divider_col);
+                let div_pen = CreatePen(PS_SOLID, 1, well_line);
                 let old_p = SelectObject(mem_dc, div_pen as _);
                 for row in 1..rows {
                     let sep_y = bar_r.top + row * row_h;
@@ -1484,8 +1519,8 @@ impl AppState {
             let row2_bot = row1_top + row1_h + self.sc(18);
             let name_right = if let Some(q) = quote {
                 let pcol = self.price_color(Market::Tw, q.change);
-                let sign = if q.change_percent > 0.0 { "+" } else { "" };
                 let chg_pct = norm_zero_pct(q.change_percent);
+                let sign = if chg_pct > 0.0 { "+" } else { "" };
                 let chg_str = if is_compact {
                     format!("{sign}{chg_pct:.2}%")
                 } else {
@@ -1859,8 +1894,8 @@ impl AppState {
                 );
 
                 let c_sign = if q.change > 0.0 { "+" } else { "" };
-                let pct_sign = if q.change_percent > 0.0 { "+" } else { "" };
                 let chg_pct = norm_zero_pct(q.change_percent);
+                let pct_sign = if chg_pct > 0.0 { "+" } else { "" };
                 let chg_str = format!(
                     "{c_sign}{} ({pct_sign}{chg_pct:.2}%)",
                     format_number(q.change, 2),
@@ -2058,11 +2093,8 @@ impl AppState {
                 right_pad
             };
 
-            // 第二列左：股票名稱
-            let name_str = quote
-                .map(|q| q.display_name.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&item.name);
+            // 第二列左：股票名稱（台股優先中文原名、美股優先英文原名）
+            let name_str = item.resolve_display_name(quote.map(|q| q.display_name.as_str()), None);
             let name_r = RECT {
                 left: lx,
                 top: row2_top,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::market_hours::TradingPeriod;
 use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC};
 
 #[test]
@@ -656,7 +657,7 @@ fn detail_labels_and_buttons_fit_across_dpi_and_langs() {
                     "dpi={dpi} lang={lang:?}: footer source left width too narrow (esc_w={esc_w})"
                 );
 
-                // 2. 市場狀態徽章（開市中 / 已休市 / 盤前/盤後）
+                // 2. 市場狀態徽章（開市中 / 休市中 / 盤前/盤後）
                 for badge in [
                     lang.market_open_badge(),
                     lang.market_closed_badge(),

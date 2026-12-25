@@ -23,29 +23,13 @@ const GITHUB_REPO_URL_PREFIX: &str = "https://github.com/tgsastudio/simple_stock
 const GITHUB_RELEASE_DOWNLOAD_URL_PREFIX: &str =
     "https://github.com/tgsastudio/simple_stock/releases/download/";
 
-fn should_force_store_from_env(val: Option<&std::ffi::OsStr>) -> bool {
-    val.is_some_and(|v| v == "1")
-}
+#[cfg(test)]
+use crate::win32_util::should_force_store_from_env;
 
 /// 偵測目前是否執行於 Microsoft Store (MSIX) 套件容器中。
-/// 透過 Windows 原生 `GetCurrentPackageFullName` 判斷，零額外依賴；
-/// 亦支援透過環境變數 `STOCK_TW_FORCE_STORE=1` 模擬 Store 版以利本機測試。
+/// 委派 `win32_util::is_microsoft_store_or_forced()` 確保與開機自動啟動判斷完全一致。
 pub fn is_microsoft_store_package() -> bool {
-    if should_force_store_from_env(std::env::var_os("STOCK_TW_FORCE_STORE").as_deref()) {
-        return true;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentPackageFullName(
-            package_full_name_length: *mut u32,
-            package_full_name: *mut u16,
-        ) -> i32;
-    }
-    const ERROR_SUCCESS: i32 = 0;
-    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
-    let mut len: u32 = 0;
-    let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
-    rc == ERROR_SUCCESS || rc == ERROR_INSUFFICIENT_BUFFER
+    crate::win32_util::is_microsoft_store_or_forced()
 }
 
 /// 喚起 Microsoft Store 檢查更新；若系統未安裝或無法啟動 Store App，自動改以瀏覽器開啟網頁版商店頁面

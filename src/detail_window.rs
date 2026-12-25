@@ -8,7 +8,7 @@ use crate::dialogs::open_edit_position_dialog_with_save;
 use crate::gdi_util::BackBuffer;
 use crate::i18n::{Lang, QuoteError, resolve_lang};
 use crate::market_hours::{
-    TradingPeriod, UsPhase, current_market_status, current_market_status_at, us_eastern_offset,
+    MarketPeriodSnapshot, MarketPhase, resolve_market_phase_with_fallback, us_eastern_offset,
 };
 use crate::quote::{
     IntradayChartData, QuoteData, build_agent, fetch_intraday_chart, sanitize_symbol,
@@ -95,6 +95,8 @@ static PENDING_POS_SAVES: OnceLock<Mutex<Vec<(String, f64, f64)>>> = OnceLock::n
 static DETAIL_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 /// 主視窗最近一次同步給所有詳情子視窗的設定快照
 static LATEST_SYNCED_CONFIG: OnceLock<Mutex<Option<AppConfig>>> = OnceLock::new();
+/// 主視窗最近一次同步的雙市場權威交易時段快照（含探測時間戳）
+static LATEST_MARKET_PERIODS: OnceLock<Mutex<MarketPeriodSnapshot>> = OnceLock::new();
 
 fn open_windows_registry() -> &'static Mutex<Vec<(String, usize)>> {
     OPEN_DETAIL_WINDOWS.get_or_init(|| Mutex::new(Vec::new()))
@@ -102,6 +104,38 @@ fn open_windows_registry() -> &'static Mutex<Vec<(String, usize)>> {
 
 fn latest_synced_config() -> &'static Mutex<Option<AppConfig>> {
     LATEST_SYNCED_CONFIG.get_or_init(|| Mutex::new(None))
+}
+
+fn latest_market_periods() -> MarketPeriodSnapshot {
+    *LATEST_MARKET_PERIODS
+        .get_or_init(|| Mutex::new(MarketPeriodSnapshot::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 同步雙市場權威交易時段快照給所有已開啟之詳情子視窗
+pub fn notify_detail_windows_periods_changed(snapshot: MarketPeriodSnapshot) {
+    {
+        let mut guard = LATEST_MARKET_PERIODS
+            .get_or_init(|| Mutex::new(MarketPeriodSnapshot::default()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = snapshot;
+    }
+    let hwnds: Vec<usize> = {
+        let mut guard = open_windows_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h as HWND) != 0 });
+        guard.iter().map(|(_, h)| *h).collect()
+    };
+    for h in hwnds {
+        unsafe {
+            if IsWindow(h as HWND) != 0 {
+                InvalidateRect(h as HWND, ptr::null(), 0);
+            }
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -401,34 +435,23 @@ impl DetailState {
     fn market_status_badge(&self) -> (&'static str, u32, u32) {
         let lang = self.lang();
         let dark = self.config.dark_mode;
-        let now_ts = Utc::now().timestamp();
+        let now_utc = Utc::now();
         let include_ext = self.config.include_us_extended && !self.is_index;
-        let period =
-            active_trading_period(self.chart.as_ref(), self.initial_quote.as_ref(), now_ts);
-        let fallback = current_market_status(include_ext);
+        let fallback_period = self
+            .chart
+            .as_ref()
+            .and_then(|c| c.trading_period)
+            .or_else(|| self.initial_quote.as_ref().and_then(|q| q.trading_period));
+        let phase = resolve_market_phase_with_fallback(
+            self.item.market,
+            latest_market_periods(),
+            fallback_period,
+            include_ext,
+            now_utc,
+        );
 
-        let is_open_or_ext = match self.item.market {
-            Market::Tw => {
-                let open = period.map_or(fallback.tw_open, |tp| tp.is_tw_open(now_ts));
-                if open { 1 } else { 0 }
-            }
-            Market::Us => {
-                let fallback_phase = if fallback.us_open {
-                    UsPhase::Regular
-                } else {
-                    UsPhase::Closed
-                };
-                let phase = period.map_or(fallback_phase, |tp| tp.us_phase(now_ts, include_ext));
-                match phase {
-                    UsPhase::Regular => 1,
-                    UsPhase::Extended => 2,
-                    UsPhase::Closed => 0,
-                }
-            }
-        };
-
-        match is_open_or_ext {
-            1 => (
+        match phase {
+            MarketPhase::Open => (
                 lang.market_open_badge(),
                 if dark {
                     rgb(18, 56, 38)
@@ -441,7 +464,7 @@ impl DetailState {
                     rgb(22, 163, 74)
                 },
             ),
-            2 => (
+            MarketPhase::Extended => (
                 lang.market_extended_badge(),
                 if dark {
                     rgb(66, 52, 16)
@@ -720,15 +743,7 @@ fn format_kv_tooltip(label: &str, full_val: &str) -> String {
 }
 
 fn format_pct_value(val: f64, show_plus: bool) -> String {
-    if !val.is_finite() {
-        return "--".to_string();
-    }
-    let norm = if val.abs() < 0.005 { 0.0 } else { val };
-    if show_plus && norm >= 0.0 {
-        format!("+{norm:.2}%")
-    } else {
-        format!("{norm:.2}%")
-    }
+    crate::win32_util::format_percent(val, show_plus)
 }
 
 fn draw_wrapped_centered_text(dc: HDC, text: &str, rc: &RECT, color: u32, font: HFONT) {
@@ -823,9 +838,10 @@ struct DetailVerticalLayout {
 }
 
 fn format_index_window_title(display_name: &str, symbol: &str) -> String {
-    let sym = symbol.trim().to_uppercase();
+    let sym = crate::config::display_symbol(symbol);
     let name = display_name.trim();
-    if name.is_empty() || name.eq_ignore_ascii_case(&sym) {
+    let raw_sym = symbol.trim().to_uppercase();
+    if name.is_empty() || name.eq_ignore_ascii_case(&raw_sym) || name.eq_ignore_ascii_case(&sym) {
         sym
     } else {
         format!("{name} ({sym})")
@@ -1935,14 +1951,15 @@ mod index_tests {
     fn index_window_title_formats_name_and_symbol() {
         assert_eq!(
             format_index_window_title("加權指數", "^twii"),
-            "加權指數 (^TWII)"
+            "加權指數 (TWII)"
         );
         assert_eq!(
             format_index_window_title("S&P 500", "^GSPC"),
-            "S&P 500 (^GSPC)"
+            "S&P 500 (GSPC)"
         );
-        assert_eq!(format_index_window_title("", "^SOX"), "^SOX");
-        assert_eq!(format_index_window_title("^DJI", "^dji"), "^DJI");
+        assert_eq!(format_index_window_title("", "^SOX"), "SOX");
+        assert_eq!(format_index_window_title("^DJI", "^dji"), "DJI");
+        assert_eq!(format_index_window_title("DJI", "^dji"), "DJI");
     }
 
     #[test]

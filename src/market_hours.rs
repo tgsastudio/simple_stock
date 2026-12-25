@@ -1,7 +1,54 @@
 //! 台股與美股開盤時段偵測模組
 //! 用於智慧省電：非開盤時段自動停止背景輪詢，減少網路喚醒與電力消耗。
 
+use crate::config::Market;
 use chrono::{Datelike, FixedOffset, Timelike, Utc, Weekday};
+
+/// 全專案統一之市場交易階段（台股與美股共用單一型別）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketPhase {
+    Open,
+    Extended,
+    Closed,
+}
+
+impl MarketPhase {
+    pub fn is_open(self) -> bool {
+        !matches!(self, MarketPhase::Closed)
+    }
+}
+
+/// 雙市場權威交易時段快取快照（含最近一次向 Yahoo 探測的時間戳，供主視窗／Worker／詳情視窗共用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MarketPeriodSnapshot {
+    pub tw: Option<TradingPeriod>,
+    pub tw_fetched_utc: Option<i64>,
+    pub us: Option<TradingPeriod>,
+    pub us_fetched_utc: Option<i64>,
+}
+
+impl MarketPeriodSnapshot {
+    /// 依快照與探測時間戳取得指定市場目前的統一交易階段
+    pub fn phase_for(
+        self,
+        market: Market,
+        include_us_extended: bool,
+        now_utc: chrono::DateTime<Utc>,
+    ) -> MarketPhase {
+        match market {
+            Market::Tw => {
+                resolve_market_phase(market, self.tw, self.tw_fetched_utc, false, now_utc)
+            }
+            Market::Us => resolve_market_phase(
+                market,
+                self.us,
+                self.us_fetched_utc,
+                include_us_extended,
+                now_utc,
+            ),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsPhase {
@@ -123,6 +170,44 @@ pub fn current_market_status_at(
     MarketStatus { tw_open, us_open }
 }
 
+/// 判斷指定美東日期是否為美股標準半日市（提前於 13:00 ET 收盤）
+/// - 平安夜（12/24，若為平日）
+/// - 獨立日前一日（7/3，若為週一～週四）
+/// - 感恩節隔日（黑色星期五：11 月第 4 個週五，落在 11/23～11/29）
+pub fn is_us_early_close_date(date: chrono::NaiveDate) -> bool {
+    let wd = date.weekday();
+    if matches!(wd, Weekday::Sat | Weekday::Sun) {
+        return false;
+    }
+    let m = date.month();
+    let d = date.day();
+    (m == 12 && d == 24)
+        || (m == 7 && d == 3 && !matches!(wd, Weekday::Fri))
+        || (m == 11 && wd == Weekday::Fri && (23..=29).contains(&d))
+}
+
+/// 回傳指定市場正規交易時段長度（秒），統一供 Cnyes session 緩衝裁切與分時圖軸線使用
+pub fn regular_session_secs(market: Market, reg_start_ts: i64) -> i64 {
+    match market {
+        // 台股 09:00–13:30（4.5 小時）
+        Market::Tw => 4 * 3600 + 30 * 60,
+        // 美股半日市 09:30–13:00（3.5 小時）；一般交易日 09:30–16:00（6.5 小時）
+        Market::Us => {
+            let early_close = chrono::DateTime::from_timestamp(reg_start_ts, 0)
+                .map(|utc| {
+                    let offset = us_eastern_offset(utc);
+                    is_us_early_close_date(utc.with_timezone(&offset).date_naive())
+                })
+                .unwrap_or(false);
+            if early_close {
+                3 * 3600 + 30 * 60
+            } else {
+                6 * 3600 + 30 * 60
+            }
+        }
+    }
+}
+
 /// 依美東日曆時段計算美股交易階段（供無 Yahoo period 或 period 已過期時退回使用）
 pub fn calendar_us_phase_at(now_utc: chrono::DateTime<Utc>, include_us_extended: bool) -> UsPhase {
     let us_offset = us_eastern_offset(now_utc);
@@ -131,7 +216,12 @@ pub fn calendar_us_phase_at(now_utc: chrono::DateTime<Utc>, include_us_extended:
         return UsPhase::Closed;
     }
     let us_mins = us_now.hour() * 60 + us_now.minute();
-    if (9 * 60 + 30..=16 * 60 + 5).contains(&us_mins) {
+    let reg_end_mins = if is_us_early_close_date(us_now.date_naive()) {
+        13 * 60 + 5
+    } else {
+        16 * 60 + 5
+    };
+    if (9 * 60 + 30..=reg_end_mins).contains(&us_mins) {
         UsPhase::Regular
     } else if include_us_extended && (4 * 60..=20 * 60).contains(&us_mins) {
         UsPhase::Extended
@@ -140,7 +230,7 @@ pub fn calendar_us_phase_at(now_utc: chrono::DateTime<Utc>, include_us_extended:
     }
 }
 
-fn is_period_trusted(tp: TradingPeriod, fetched_at_ts: Option<i64>, now_ts: i64) -> bool {
+pub fn is_period_trusted(tp: TradingPeriod, fetched_at_ts: Option<i64>, now_ts: i64) -> bool {
     if tp.reg_start <= 0 || tp.reg_end < tp.reg_start {
         return false;
     }
@@ -153,6 +243,7 @@ fn is_period_trusted(tp: TradingPeriod, fetched_at_ts: Option<i64>, now_ts: i64)
 }
 
 /// 解析台股目前是否開盤：優先使用未過期的 Yahoo `TradingPeriod`，否則退回日曆判斷
+#[cfg(test)]
 pub fn resolve_tw_open(period: Option<TradingPeriod>, now_utc: chrono::DateTime<Utc>) -> bool {
     let now_ts = now_utc.timestamp();
     match period {
@@ -177,6 +268,7 @@ pub fn resolve_tw_open_with_freshness(
 }
 
 /// 解析美股目前交易階段：優先使用未過期的 Yahoo `TradingPeriod`，否則退回日曆判斷
+#[cfg(test)]
 pub fn resolve_us_phase(
     period: Option<TradingPeriod>,
     now_utc: chrono::DateTime<Utc>,
@@ -205,6 +297,63 @@ pub fn resolve_us_phase_with_freshness(
         }
         _ => calendar_us_phase_at(now_utc, include_us_extended),
     }
+}
+
+/// 全專案唯一開市／休市判定入口（Single Source of Truth）：
+/// - 台股：回傳 `Open` 或 `Closed`
+/// - 美股：回傳 `Open`（正規盤）、`Extended`（盤前／盤後）或 `Closed`
+///
+/// 優先信任 12 小時內剛向 Yahoo 探測的有效 `TradingPeriod`（正確辨識週一／連假國定假日）；
+/// 若無有效快取則自動退回本地行事曆規則（含美股夏令時間與延伸時段）。
+pub fn resolve_market_phase(
+    market: Market,
+    period: Option<TradingPeriod>,
+    fetched_at_ts: Option<i64>,
+    include_us_extended: bool,
+    now_utc: chrono::DateTime<Utc>,
+) -> MarketPhase {
+    match market {
+        Market::Tw => {
+            if resolve_tw_open_with_freshness(period, fetched_at_ts, now_utc) {
+                MarketPhase::Open
+            } else {
+                MarketPhase::Closed
+            }
+        }
+        Market::Us => match resolve_us_phase_with_freshness(
+            period,
+            fetched_at_ts,
+            now_utc,
+            include_us_extended,
+        ) {
+            UsPhase::Regular => MarketPhase::Open,
+            UsPhase::Extended => MarketPhase::Extended,
+            UsPhase::Closed => MarketPhase::Closed,
+        },
+    }
+}
+
+/// 統一開市／休市判定（含備援時段）：
+/// 優先採用主視窗共用的權威快照（帶 `fetched_at_ts` 支援連假判斷）；
+/// 若快照尚無可信時段，再退回詳情視窗個別抓回的 `fallback_period`，最後退回日曆規則。
+pub fn resolve_market_phase_with_fallback(
+    market: Market,
+    snapshot: MarketPeriodSnapshot,
+    fallback_period: Option<TradingPeriod>,
+    include_us_extended: bool,
+    now_utc: chrono::DateTime<Utc>,
+) -> MarketPhase {
+    let now_ts = now_utc.timestamp();
+    let (snap_period, snap_fetched) = match market {
+        Market::Tw => (snapshot.tw, snapshot.tw_fetched_utc),
+        Market::Us => (snapshot.us, snapshot.us_fetched_utc),
+    };
+    if let Some(tp) = snap_period
+        && is_period_trusted(tp, snap_fetched, now_ts)
+    {
+        return resolve_market_phase(market, Some(tp), snap_fetched, include_us_extended, now_utc);
+    }
+    resolve_market_phase(market, fallback_period, None, include_us_extended, now_utc)
 }
 
 pub fn current_market_status(include_us_extended: bool) -> MarketStatus {
@@ -421,5 +570,85 @@ mod tests {
             ),
             UsPhase::Regular
         );
+    }
+
+    #[test]
+    fn unified_market_phase_consistent_for_holidays_and_us_extended() {
+        // 1. 週一國定假日（2026-04-06 02:00 UTC = 10:00 UTC+8），剛探測到上週五收盤的 period
+        let fri_tw_tp = TradingPeriod {
+            reg_start: utc(2026, 4, 3, 1, 0).timestamp(),
+            reg_end: utc(2026, 4, 3, 5, 30).timestamp(),
+            ..TradingPeriod::default()
+        };
+        let mon_holiday_tw = utc(2026, 4, 6, 2, 0);
+        let snap = MarketPeriodSnapshot {
+            tw: Some(fri_tw_tp),
+            tw_fetched_utc: Some(mon_holiday_tw.timestamp() - 120),
+            ..Default::default()
+        };
+        assert_eq!(
+            snap.phase_for(Market::Tw, false, mon_holiday_tw),
+            MarketPhase::Closed
+        );
+        assert_eq!(
+            resolve_market_phase_with_fallback(Market::Tw, snap, None, false, mon_holiday_tw),
+            MarketPhase::Closed
+        );
+        assert!(!snap.phase_for(Market::Tw, false, mon_holiday_tw).is_open());
+
+        // 2. 美股延伸時段（2026-04-08 12:00 UTC = 08:00 EDT），無 period 快照時仍正確回傳 Extended
+        let us_ext = utc(2026, 4, 8, 12, 0);
+        let empty = MarketPeriodSnapshot::default();
+        assert_eq!(
+            empty.phase_for(Market::Us, true, us_ext),
+            MarketPhase::Extended
+        );
+        assert_eq!(
+            resolve_market_phase_with_fallback(Market::Us, empty, None, true, us_ext),
+            MarketPhase::Extended
+        );
+        assert_eq!(
+            empty.phase_for(Market::Us, false, us_ext),
+            MarketPhase::Closed
+        );
+        assert!(empty.phase_for(Market::Us, true, us_ext).is_open());
+
+        // 3. 美股正規盤（2026-04-08 14:00 UTC = 10:00 EDT）
+        let us_reg = utc(2026, 4, 8, 14, 0);
+        assert_eq!(empty.phase_for(Market::Us, true, us_reg), MarketPhase::Open);
+    }
+
+    #[test]
+    fn regular_session_secs_handles_tw_us_and_early_close_days() {
+        let d = |y, m, day| chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        // 平安夜（2026-12-24 週四）：半日市
+        assert!(is_us_early_close_date(d(2026, 12, 24)));
+        // 一般交易日（2026-12-23 週三）
+        assert!(!is_us_early_close_date(d(2026, 12, 23)));
+        // 黑色星期五（2026-11-27 週五）
+        assert!(is_us_early_close_date(d(2026, 11, 27)));
+        // 獨立日前一日：2025-07-03（週四）為半日市；2026-07-03（週五）為休市補假非半日市
+        assert!(is_us_early_close_date(d(2025, 7, 3)));
+        assert!(!is_us_early_close_date(d(2026, 7, 3)));
+
+        let xmas_eve_open = utc(2026, 12, 24, 14, 30).timestamp(); // 09:30 EST
+        assert_eq!(
+            regular_session_secs(Market::Us, xmas_eve_open),
+            3 * 3600 + 30 * 60
+        );
+        let normal_us_open = utc(2026, 12, 23, 14, 30).timestamp();
+        assert_eq!(
+            regular_session_secs(Market::Us, normal_us_open),
+            6 * 3600 + 30 * 60
+        );
+        let tw_open = utc(2026, 12, 24, 1, 0).timestamp(); // 09:00 CST
+        assert_eq!(
+            regular_session_secs(Market::Tw, tw_open),
+            4 * 3600 + 30 * 60
+        );
+
+        // 2026-12-24 13:30 EST (18:30 UTC) 在日曆判斷上應為休市（已過 13:05 緩衝）
+        let xmas_eve_after = utc(2026, 12, 24, 18, 30);
+        assert_eq!(calendar_us_phase_at(xmas_eve_after, false), UsPhase::Closed);
     }
 }

@@ -10,8 +10,9 @@ use crate::config::{
 };
 use crate::detail_window::{
     DetailPosSaveSyncReq, WM_APP_DETAIL_POS_SAVE_SYNC, WM_APP_DETAIL_POS_SAVED,
-    close_all_detail_windows, notify_detail_windows_config_changed, open_index_detail_window,
-    open_stock_detail_window, take_pending_pos_saves,
+    close_all_detail_windows, notify_detail_windows_config_changed,
+    notify_detail_windows_periods_changed, open_index_detail_window, open_stock_detail_window,
+    take_pending_pos_saves,
 };
 use crate::dialogs::{
     open_add_fx_dialog, open_add_stock_dialog, open_edit_position_dialog_with_save,
@@ -20,7 +21,7 @@ use crate::dialogs::{
 };
 use crate::gdi_util::{BackBuffer, scale_px};
 use crate::i18n::{Lang, QuoteError, UpdateError, resolve_lang};
-use crate::market_hours::{TradingPeriod, UsPhase, resolve_tw_open, resolve_us_phase};
+use crate::market_hours::{MarketPeriodSnapshot, MarketPhase};
 use crate::quote::{FxQuoteData, QuoteData, format_fx_change, format_fx_rate};
 use crate::updater::{
     UpdateCheckResult, check_for_updates, is_microsoft_store_package, should_auto_check_update,
@@ -197,7 +198,7 @@ const CMD_CTX_DELETE: u32 = 1005;
 // ── 鍵盤無障礙純邏輯 helper（抽離以便單元測試，避免在 WNDPROC 內難以驗證）──
 
 fn norm_zero_pct(pct: f64) -> f64 {
-    if pct.abs() < 0.005 { 0.0 } else { pct }
+    crate::win32_util::norm_zero_pct(pct)
 }
 
 /// 計算 ↑/↓ 後的鍵盤焦點索引（以 visible_indices() 的 nth 表示）。
@@ -377,8 +378,7 @@ struct AppState {
     worker_status: WorkerStatus,
     last_error: Option<QuoteError>,
     last_updated_hms: Option<String>,
-    tw_period: Option<TradingPeriod>,
-    us_period: Option<TradingPeriod>,
+    market_periods: MarketPeriodSnapshot,
     update_rx: Option<Receiver<Result<UpdateCheckResult, UpdateError>>>,
     pending_auto_update: Option<(String, String)>,
     fonts: FontSet,
@@ -661,9 +661,9 @@ impl AppState {
                     self.indices.extend(map);
                     dirty = true;
                 }
-                WorkerEvent::MarketPeriods { tw, us } => {
-                    self.tw_period = tw;
-                    self.us_period = us;
+                WorkerEvent::MarketPeriods(snap) => {
+                    self.market_periods = snap;
+                    notify_detail_windows_periods_changed(snap);
                 }
                 WorkerEvent::Status(s) => {
                     self.worker_status = s;
@@ -702,27 +702,11 @@ impl AppState {
     }
 
     fn price_color(&self, market: Market, change: f64) -> u32 {
-        if change.abs() < 1e-6 {
-            return if self.config.dark_mode {
-                rgb(190, 195, 205)
-            } else {
-                rgb(80, 85, 95)
-            };
-        }
-        let red_up = self.config.color_scheme.is_red_up(market);
-        let is_up = change > 0.0;
-        let use_red = (is_up && red_up) || (!is_up && !red_up);
-        if use_red {
-            if self.config.dark_mode {
-                rgb(248, 92, 92)
-            } else {
-                rgb(205, 38, 38)
-            }
-        } else if self.config.dark_mode {
-            rgb(52, 211, 130)
-        } else {
-            rgb(16, 128, 68)
-        }
+        crate::win32_util::price_fg_color(
+            self.config.dark_mode,
+            self.config.color_scheme.is_red_up(market),
+            change,
+        )
     }
 
     fn hit_test(&self, x: i32, y: i32) -> Option<HitTarget> {
@@ -1288,8 +1272,7 @@ pub fn run_win32_app() {
             worker_status: WorkerStatus::Initializing,
             last_error: None,
             last_updated_hms: None,
-            tw_period: None,
-            us_period: None,
+            market_periods: MarketPeriodSnapshot::default(),
             update_rx: None,
             pending_auto_update: None,
             fonts,
