@@ -35,7 +35,7 @@ use crate::win32_util::{
 use crate::worker::{QuoteWorker, WM_APP_WORKER_EVENT, WorkerCommand, WorkerEvent, WorkerStatus};
 use chrono::{Local, Utc};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
@@ -503,6 +503,16 @@ impl AppState {
         }
     }
 
+    fn prune_stale_caches(&mut self) {
+        let valid_stocks: HashSet<String> = self.config.watchlist.iter().map(|i| i.key()).collect();
+        self.quotes.retain(|k, _| valid_stocks.contains(k));
+        self.quotes.shrink_to_fit();
+
+        let valid_fx: HashSet<String> = self.config.fx_watchlist.iter().map(|p| p.key()).collect();
+        self.fx_quotes.retain(|k, _| valid_fx.contains(k));
+        self.fx_quotes.shrink_to_fit();
+    }
+
     fn repaint(&self) {
         unsafe {
             InvalidateRect(self.hwnd, ptr::null(), 0);
@@ -634,14 +644,16 @@ impl AppState {
                         self.last_updated_hms = Some(Local::now().format("%H:%M:%S").to_string());
                     }
                     let mut name_updated = false;
-                    for (k, q) in map {
+                    for (k, mut q) in map {
                         if let Some(item) = self.config.watchlist.iter_mut().find(|i| i.key() == k)
-                            && item.should_sync_quote_name(&q.display_name)
                         {
-                            item.name = q.display_name.trim().to_string();
-                            name_updated = true;
+                            if item.should_sync_quote_name(&q.display_name) {
+                                item.name = q.display_name.trim().to_string();
+                                name_updated = true;
+                            }
+                            strip_main_window_intraday_points(&mut q);
+                            self.quotes.insert(k, q);
                         }
-                        self.quotes.insert(k, q);
                     }
                     if name_updated {
                         self.config.save();
@@ -653,7 +665,9 @@ impl AppState {
                         self.last_updated_hms = Some(Local::now().format("%H:%M:%S").to_string());
                     }
                     for (k, q) in quotes {
-                        self.fx_quotes.insert(k, q);
+                        if self.config.fx_watchlist.iter().any(|p| p.key() == k) {
+                            self.fx_quotes.insert(k, q);
+                        }
                     }
                     self.last_error = None;
                 }
@@ -1082,6 +1096,7 @@ fn show_fx_context_menu(cell: &RefCell<AppState>, idx: usize) {
             st.config.fx_watchlist.remove(cur_idx);
             let res = st.try_save_and_sync_or_rollback(prev_cfg);
             if res.is_ok() {
+                st.prune_stale_caches();
                 st.hover_card = None;
                 st.hover_target = None;
                 st.hits.clear();
@@ -1141,6 +1156,13 @@ fn trigger_force_refresh(cell: &RefCell<AppState>) {
 }
 
 /// 刪除自選股前跳出主題確認框（含標的代碼／名稱與持股提醒）；回傳 `true` 表示確認刪除
+fn strip_main_window_intraday_points(q: &mut QuoteData) {
+    if !q.intraday_points.is_empty() || q.intraday_points.capacity() > 0 {
+        q.intraday_points.clear();
+        q.intraday_points.shrink_to_fit();
+    }
+}
+
 fn confirm_delete_stock(
     hwnd: HWND,
     dark: bool,
@@ -1186,6 +1208,7 @@ fn delete_watch_item(cell: &RefCell<AppState>, key: &str) {
         st.config.watchlist.remove(cur_idx);
         let res = st.try_save_and_sync_or_rollback(prev_cfg);
         if res.is_ok() {
+            st.prune_stale_caches();
             st.hover_card = None;
             st.hover_target = None;
             st.kbd_focus = None;

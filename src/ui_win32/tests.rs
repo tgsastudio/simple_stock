@@ -186,3 +186,17 @@ fn remap_visible_slot_index_preserves_slots() {
     // 未出現於 old_visible 的索引維持原值
     assert_eq!(remap_visible_slot_index(9, &old_visible, &new_visible), 9);
 }
+
+#[test]
+fn strip_main_window_intraday_points_frees_capacity() {
+    let mut q = mk_quote("NVDA", Market::Us, 150.0);
+    q.intraday_points.push(crate::quote::IntradayPoint {
+        ts: 1_700_000_000,
+        price: 150.0,
+        volume: 100,
+    });
+    assert!(!q.intraday_points.is_empty());
+    strip_main_window_intraday_points(&mut q);
+    assert!(q.intraday_points.is_empty());
+    assert_eq!(q.intraday_points.capacity(), 0);
+}
