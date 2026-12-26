@@ -674,6 +674,302 @@ fn restore_check_update_focus(hwnd: HWND) {
     }
 }
 
+fn handle_settings_erase_bkgnd(hwnd: HWND, hdc: HDC, st: &SettingsState<'_>) {
+    let active_tab = st.active_tab.get();
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        FillRect(hdc, &rc, st.theme.bg_brush);
+        let div_col = if st.dark {
+            rgb(46, 54, 72)
+        } else {
+            rgb(216, 222, 232)
+        };
+        let div_brush = CreateSolidBrush(div_col);
+        let div_h = sc(st.dpi, 1).max(1);
+        let top_div = RECT {
+            left: sc(st.dpi, 16),
+            top: sc(st.dpi, 42),
+            right: rc.right - sc(st.dpi, 16),
+            bottom: sc(st.dpi, 42) + div_h,
+        };
+        FillRect(hdc, &top_div, div_brush);
+        if active_tab == 3 {
+            let mid_div = RECT {
+                left: sc(st.dpi, 18),
+                top: sc(st.dpi, ABOUT_MID_DIV_Y),
+                right: rc.right - sc(st.dpi, 18),
+                bottom: sc(st.dpi, ABOUT_MID_DIV_Y) + div_h,
+            };
+            FillRect(hdc, &mid_div, div_brush);
+        }
+        let bot_y = st.bot_div_y.get();
+        let bot_div = RECT {
+            left: sc(st.dpi, 16),
+            top: bot_y,
+            right: rc.right - sc(st.dpi, 16),
+            bottom: bot_y + div_h,
+        };
+        FillRect(hdc, &bot_div, div_brush);
+        DeleteObject(div_brush as _);
+    }
+}
+
+fn handle_settings_ctlcolor_static(
+    st: &SettingsState<'_>,
+    hdc: HDC,
+    ctrl_hwnd: HWND,
+) -> Option<LRESULT> {
+    let ctrl_id = unsafe { GetDlgCtrlID(ctrl_hwnd) };
+    if ctrl_id == ID_SET_ABOUT_AUTHOR || ctrl_id == ID_SET_ABOUT_FAQ {
+        unsafe {
+            SetTextColor(hdc, st.theme.text_col);
+            SetBkColor(hdc, st.theme.edit_bg);
+            SetBkMode(hdc, OPAQUE as i32);
+        }
+        return Some(st.theme.edit_brush as LRESULT);
+    }
+    if ctrl_id == ID_SET_ABOUT_AUTHOR_LBL || ctrl_id == ID_SET_ABOUT_FAQ_LBL {
+        let lbl_col = if st.dark {
+            rgb(245, 175, 55)
+        } else {
+            rgb(22, 92, 192)
+        };
+        unsafe {
+            SetTextColor(hdc, lbl_col);
+            SetBkColor(hdc, st.theme.bg_col);
+            SetBkMode(hdc, TRANSPARENT as i32);
+        }
+        return Some(st.theme.bg_brush as LRESULT);
+    }
+    if ctrl_id == ID_SET_UPD_STATUS && st.is_store {
+        let note_col = if st.dark {
+            rgb(56, 189, 248)
+        } else {
+            rgb(22, 92, 192)
+        };
+        unsafe {
+            SetTextColor(hdc, note_col);
+            SetBkColor(hdc, st.theme.bg_col);
+            SetBkMode(hdc, TRANSPARENT as i32);
+        }
+        return Some(st.theme.bg_brush as LRESULT);
+    }
+    None
+}
+
+fn handle_settings_async_update(hwnd: HWND, st: &SettingsState<'_>) {
+    let mut upd_disconnected = false;
+    let recv_res = {
+        let mut rx_opt = st.update_rx.borrow_mut();
+        if let Some(rx) = rx_opt.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    *rx_opt = None;
+                    Some(res)
+                }
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    *rx_opt = None;
+                    upd_disconnected = true;
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    if upd_disconnected {
+        set_ctrl_enabled(hwnd, ID_SET_CHECK_UPD, true);
+        set_ctrl_text(
+            hwnd,
+            ID_SET_UPD_STATUS,
+            &st.lang
+                .update_failed(&UpdateError::Network.summary(st.lang)),
+        );
+        restore_check_update_focus(hwnd);
+    }
+    if let Some(res) = recv_res {
+        set_ctrl_enabled(hwnd, ID_SET_CHECK_UPD, true);
+        match res {
+            Ok(info) if info.has_update => {
+                st.cfg.borrow_mut().last_update_check = chrono::Utc::now().timestamp();
+                *st.download_url.borrow_mut() = Some(info.download_url);
+                set_ctrl_text(
+                    hwnd,
+                    ID_SET_UPD_STATUS,
+                    &st.lang.update_available(&info.latest_version),
+                );
+                set_ctrl_enabled(hwnd, ID_SET_DOWNLOAD, true);
+            }
+            Ok(info) => {
+                st.cfg.borrow_mut().last_update_check = chrono::Utc::now().timestamp();
+                set_ctrl_text(
+                    hwnd,
+                    ID_SET_UPD_STATUS,
+                    &st.lang.update_up_to_date(&info.latest_version),
+                );
+            }
+            Err(ue) => {
+                set_ctrl_text(
+                    hwnd,
+                    ID_SET_UPD_STATUS,
+                    &st.lang.update_failed(&ue.summary(st.lang)),
+                );
+            }
+        }
+        restore_check_update_focus(hwnd);
+    }
+}
+
+fn handle_settings_check_update(hwnd: HWND, st: &SettingsState<'_>) {
+    if st.is_store {
+        if !open_store_update_page() {
+            set_ctrl_text(
+                hwnd,
+                ID_SET_UPD_STATUS,
+                &st.lang.update_failed(st.lang.store_unavailable()),
+            );
+        }
+    } else if st.update_rx.borrow().is_none() {
+        set_ctrl_text(hwnd, ID_SET_UPD_STATUS, st.lang.update_checking());
+        *st.download_url.borrow_mut() = None;
+        set_ctrl_enabled(hwnd, ID_SET_CHECK_UPD, false);
+        set_ctrl_enabled(hwnd, ID_SET_DOWNLOAD, false);
+        let (tx, rx) = mpsc::channel();
+        *st.update_rx.borrow_mut() = Some(rx);
+        let hwnd_num = hwnd as usize;
+        let alive = st.alive.clone();
+        thread::spawn(move || {
+            let res = check_for_updates(env!("CARGO_PKG_VERSION"));
+            if alive.load(Ordering::Acquire) {
+                let _ = tx.send(res);
+                unsafe {
+                    PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 0, 0);
+                }
+            }
+        });
+    }
+}
+
+fn handle_settings_save(hwnd: HWND, st: &SettingsState<'_>) {
+    let modes = RefreshMode::all();
+    let r_idx =
+        unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_REFRESH), CB_GETCURSEL, 0, 0) } as usize;
+    let smart_market_hours = is_checked(hwnd, ID_SET_SMART_HRS);
+    let pause_when_minimized = is_checked(hwnd, ID_SET_PAUSE_MIN);
+    let include_us_extended = is_checked(hwnd, ID_SET_US_EXT);
+
+    let l_idx = unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_LANG), CB_GETCURSEL, 0, 0) };
+    let language = match l_idx {
+        1 => LanguageSetting::ZhTw,
+        2 => LanguageSetting::ZhCn,
+        3 => LanguageSetting::En,
+        4 => LanguageSetting::Ja,
+        _ => LanguageSetting::Auto,
+    };
+
+    let c_idx = unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_COLOR), CB_GETCURSEL, 0, 0) };
+    let color_scheme = match c_idx {
+        1 => ColorScheme::UsGreenUp,
+        2 => ColorScheme::AutoByMarket,
+        _ => ColorScheme::TwRedUp,
+    };
+
+    let o_idx =
+        unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_OPACITY), CB_GETCURSEL, 0, 0) } as usize;
+
+    let dark_mode = is_checked(hwnd, ID_SET_DARK);
+    let always_on_top = is_checked(hwnd, ID_SET_TOP);
+    let loss_raw = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT);
+    let loss_val = match parse_loss_alert_pct_detail(&loss_raw) {
+        Ok(v) => v,
+        Err(err) => {
+            let msg = match err {
+                LossAlertParseError::OutOfRange => st.lang.invalid_percent_msg(),
+                LossAlertParseError::InvalidNumber => st.lang.invalid_number_msg(),
+            };
+            switch_settings_tab(hwnd, st, 1);
+            show_themed_message(
+                hwnd,
+                st.lang.settings_title(),
+                msg,
+                MsgKind::Warn,
+                st.dark,
+                st.lang,
+            );
+            unsafe {
+                SetFocus(GetDlgItem(hwnd, ID_SET_LOSS_ALERT));
+            }
+            return;
+        }
+    };
+
+    let mut new_cfg = st.cfg.borrow().clone();
+    if r_idx < modes.len() {
+        new_cfg.refresh_mode = modes[r_idx];
+    }
+    new_cfg.smart_market_hours = smart_market_hours;
+    new_cfg.pause_when_minimized = pause_when_minimized;
+    new_cfg.include_us_extended = include_us_extended;
+    new_cfg.language = language;
+    new_cfg.color_scheme = color_scheme;
+    if o_idx < OPACITY_STEPS.len() {
+        new_cfg.opacity = OPACITY_STEPS[o_idx];
+    }
+    new_cfg.dark_mode = dark_mode;
+    new_cfg.always_on_top = always_on_top;
+    new_cfg.loss_alert_pct = loss_val;
+
+    // 啟用時一律重寫（修正失效路徑）；停用時僅在原本已啟用才移除。
+    // 先處理登錄檔再寫入設定檔，避免登錄檔失敗時設定檔與 st.saved 已提前提交。
+    let mut autostart_changed = false;
+    if st.autostart_supported {
+        let new_autostart = is_checked(hwnd, ID_SET_AUTOSTART);
+        if new_autostart || st.initial_autostart != new_autostart {
+            if !set_windows_autostart(new_autostart) {
+                show_themed_message(
+                    hwnd,
+                    st.lang.settings_title(),
+                    st.lang.autostart_failed(),
+                    MsgKind::Warn,
+                    st.dark,
+                    st.lang,
+                );
+                return;
+            }
+            autostart_changed = new_autostart != st.initial_autostart;
+        }
+    }
+
+    let save_res = {
+        let mut cb = st.save_fn.borrow_mut();
+        cb(&new_cfg)
+    };
+    if let Err((lang, err)) = save_res {
+        if autostart_changed {
+            let _ = set_windows_autostart(st.initial_autostart);
+        }
+        show_save_failed_alert(hwnd, st.dark, lang, &err);
+        return;
+    }
+    *st.cfg.borrow_mut() = new_cfg;
+    st.saved.set(true);
+
+    st.done.store(true, Ordering::Release);
+}
+
+fn try_cancel_settings_dialog(hwnd: HWND, st: &SettingsState<'_>) {
+    // 關閉前若有未儲存的變更，先確認是否捨棄
+    if !st.saved.get()
+        && settings_is_dirty(hwnd, st)
+        && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.unsaved_changes_title())
+    {
+        return;
+    }
+    st.done.store(true, Ordering::Release);
+}
+
 unsafe extern "system" fn settings_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -687,85 +983,17 @@ unsafe extern "system" fn settings_wndproc(
     let st = unsafe { &*ptr };
 
     if msg == WM_ERASEBKGND {
-        let hdc = wparam as HDC;
-        let active_tab = st.active_tab.get();
-        unsafe {
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rc);
-            FillRect(hdc, &rc, st.theme.bg_brush);
-            let div_col = if st.dark {
-                rgb(46, 54, 72)
-            } else {
-                rgb(216, 222, 232)
-            };
-            let div_brush = CreateSolidBrush(div_col);
-            let div_h = sc(st.dpi, 1).max(1);
-            let top_div = RECT {
-                left: sc(st.dpi, 16),
-                top: sc(st.dpi, 42),
-                right: rc.right - sc(st.dpi, 16),
-                bottom: sc(st.dpi, 42) + div_h,
-            };
-            FillRect(hdc, &top_div, div_brush);
-            if active_tab == 3 {
-                let mid_div = RECT {
-                    left: sc(st.dpi, 18),
-                    top: sc(st.dpi, ABOUT_MID_DIV_Y),
-                    right: rc.right - sc(st.dpi, 18),
-                    bottom: sc(st.dpi, ABOUT_MID_DIV_Y) + div_h,
-                };
-                FillRect(hdc, &mid_div, div_brush);
-            }
-            let bot_y = st.bot_div_y.get();
-            let bot_div = RECT {
-                left: sc(st.dpi, 16),
-                top: bot_y,
-                right: rc.right - sc(st.dpi, 16),
-                bottom: bot_y + div_h,
-            };
-            FillRect(hdc, &bot_div, div_brush);
-            DeleteObject(div_brush as _);
-        }
+        handle_settings_erase_bkgnd(hwnd, wparam as HDC, st);
         return 1;
     }
 
-    if msg == WM_CTLCOLORSTATIC && lparam != 0 {
-        let ctrl_id = unsafe { GetDlgCtrlID(lparam as HWND) };
-        let hdc = wparam as HDC;
-        if ctrl_id == ID_SET_ABOUT_AUTHOR || ctrl_id == ID_SET_ABOUT_FAQ {
-            unsafe {
-                SetTextColor(hdc, st.theme.text_col);
-                SetBkColor(hdc, st.theme.edit_bg);
-                SetBkMode(hdc, OPAQUE as i32);
-            }
-            return st.theme.edit_brush as LRESULT;
-        }
-        if ctrl_id == ID_SET_ABOUT_AUTHOR_LBL || ctrl_id == ID_SET_ABOUT_FAQ_LBL {
-            let lbl_col = if st.dark {
-                rgb(245, 175, 55)
-            } else {
-                rgb(22, 92, 192)
-            };
-            unsafe {
-                SetTextColor(hdc, lbl_col);
-                SetBkColor(hdc, st.theme.bg_col);
-                SetBkMode(hdc, TRANSPARENT as i32);
-            }
-            return st.theme.bg_brush as LRESULT;
-        }
-        if ctrl_id == ID_SET_UPD_STATUS && st.is_store {
-            let note_col = if st.dark {
-                rgb(56, 189, 248)
-            } else {
-                rgb(22, 92, 192)
-            };
-            unsafe {
-                SetTextColor(hdc, note_col);
-                SetBkColor(hdc, st.theme.bg_col);
-                SetBkMode(hdc, TRANSPARENT as i32);
-            }
-            return st.theme.bg_brush as LRESULT;
-        }
+    let ctl_static_res = if msg == WM_CTLCOLORSTATIC && lparam != 0 {
+        handle_settings_ctlcolor_static(st, wparam as HDC, lparam as HWND)
+    } else {
+        None
+    };
+    if let Some(res) = ctl_static_res {
+        return res;
     }
 
     if let Some(res) = st.theme.handle_color_msg(hwnd, msg, wparam) {
@@ -803,67 +1031,7 @@ unsafe extern "system" fn settings_wndproc(
             0
         }
         WM_APP_DLG_ASYNC => {
-            let mut upd_disconnected = false;
-            let recv_res = {
-                let mut rx_opt = st.update_rx.borrow_mut();
-                if let Some(rx) = rx_opt.as_ref() {
-                    match rx.try_recv() {
-                        Ok(res) => {
-                            *rx_opt = None;
-                            Some(res)
-                        }
-                        Err(TryRecvError::Empty) => None,
-                        Err(TryRecvError::Disconnected) => {
-                            *rx_opt = None;
-                            upd_disconnected = true;
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            };
-            if upd_disconnected {
-                set_ctrl_enabled(hwnd, ID_SET_CHECK_UPD, true);
-                set_ctrl_text(
-                    hwnd,
-                    ID_SET_UPD_STATUS,
-                    &st.lang
-                        .update_failed(&UpdateError::Network.summary(st.lang)),
-                );
-                restore_check_update_focus(hwnd);
-            }
-            if let Some(res) = recv_res {
-                set_ctrl_enabled(hwnd, ID_SET_CHECK_UPD, true);
-                match res {
-                    Ok(info) if info.has_update => {
-                        st.cfg.borrow_mut().last_update_check = chrono::Utc::now().timestamp();
-                        *st.download_url.borrow_mut() = Some(info.download_url);
-                        set_ctrl_text(
-                            hwnd,
-                            ID_SET_UPD_STATUS,
-                            &st.lang.update_available(&info.latest_version),
-                        );
-                        set_ctrl_enabled(hwnd, ID_SET_DOWNLOAD, true);
-                    }
-                    Ok(info) => {
-                        st.cfg.borrow_mut().last_update_check = chrono::Utc::now().timestamp();
-                        set_ctrl_text(
-                            hwnd,
-                            ID_SET_UPD_STATUS,
-                            &st.lang.update_up_to_date(&info.latest_version),
-                        );
-                    }
-                    Err(ue) => {
-                        set_ctrl_text(
-                            hwnd,
-                            ID_SET_UPD_STATUS,
-                            &st.lang.update_failed(&ue.summary(st.lang)),
-                        );
-                    }
-                }
-                restore_check_update_focus(hwnd);
-            }
+            handle_settings_async_update(hwnd, st);
             0
         }
         WM_COMMAND => {
@@ -871,33 +1039,7 @@ unsafe extern "system" fn settings_wndproc(
             if (ID_SET_TAB_GENERAL..=ID_SET_TAB_ABOUT).contains(&id) {
                 switch_settings_tab(hwnd, st, (id - ID_SET_TAB_GENERAL) as usize);
             } else if id == ID_SET_CHECK_UPD {
-                if st.is_store {
-                    if !open_store_update_page() {
-                        set_ctrl_text(
-                            hwnd,
-                            ID_SET_UPD_STATUS,
-                            &st.lang.update_failed(st.lang.store_unavailable()),
-                        );
-                    }
-                } else if st.update_rx.borrow().is_none() {
-                    set_ctrl_text(hwnd, ID_SET_UPD_STATUS, st.lang.update_checking());
-                    *st.download_url.borrow_mut() = None;
-                    set_ctrl_enabled(hwnd, ID_SET_CHECK_UPD, false);
-                    set_ctrl_enabled(hwnd, ID_SET_DOWNLOAD, false);
-                    let (tx, rx) = mpsc::channel();
-                    *st.update_rx.borrow_mut() = Some(rx);
-                    let hwnd_num = hwnd as usize;
-                    let alive = st.alive.clone();
-                    thread::spawn(move || {
-                        let res = check_for_updates(env!("CARGO_PKG_VERSION"));
-                        if alive.load(Ordering::Acquire) {
-                            let _ = tx.send(res);
-                            unsafe {
-                                PostMessageW(hwnd_num as HWND, WM_APP_DLG_ASYNC, 0, 0);
-                            }
-                        }
-                    });
-                }
+                handle_settings_check_update(hwnd, st);
             } else if id == ID_SET_DOWNLOAD {
                 let url_opt = st.download_url.borrow().clone();
                 if let Some(url) = url_opt {
@@ -907,140 +1049,14 @@ unsafe extern "system" fn settings_wndproc(
                 // 兩者皆刻意導向 GitHub Wiki
                 open_url_in_browser(GITHUB_WIKI_URL);
             } else if id == ID_SET_SAVE || id == IDOK {
-                let modes = RefreshMode::all();
-                let r_idx =
-                    unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_REFRESH), CB_GETCURSEL, 0, 0) }
-                        as usize;
-                let smart_market_hours = is_checked(hwnd, ID_SET_SMART_HRS);
-                let pause_when_minimized = is_checked(hwnd, ID_SET_PAUSE_MIN);
-                let include_us_extended = is_checked(hwnd, ID_SET_US_EXT);
-
-                let l_idx =
-                    unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_LANG), CB_GETCURSEL, 0, 0) };
-                let language = match l_idx {
-                    1 => LanguageSetting::ZhTw,
-                    2 => LanguageSetting::ZhCn,
-                    3 => LanguageSetting::En,
-                    4 => LanguageSetting::Ja,
-                    _ => LanguageSetting::Auto,
-                };
-
-                let c_idx =
-                    unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_COLOR), CB_GETCURSEL, 0, 0) };
-                let color_scheme = match c_idx {
-                    1 => ColorScheme::UsGreenUp,
-                    2 => ColorScheme::AutoByMarket,
-                    _ => ColorScheme::TwRedUp,
-                };
-
-                let o_idx =
-                    unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_OPACITY), CB_GETCURSEL, 0, 0) }
-                        as usize;
-
-                let dark_mode = is_checked(hwnd, ID_SET_DARK);
-                let always_on_top = is_checked(hwnd, ID_SET_TOP);
-                let loss_raw = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT);
-                let loss_val = match parse_loss_alert_pct_detail(&loss_raw) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let msg = match err {
-                            LossAlertParseError::OutOfRange => st.lang.invalid_percent_msg(),
-                            LossAlertParseError::InvalidNumber => st.lang.invalid_number_msg(),
-                        };
-                        switch_settings_tab(hwnd, st, 1);
-                        show_themed_message(
-                            hwnd,
-                            st.lang.settings_title(),
-                            msg,
-                            MsgKind::Warn,
-                            st.dark,
-                            st.lang,
-                        );
-                        unsafe {
-                            SetFocus(GetDlgItem(hwnd, ID_SET_LOSS_ALERT));
-                        }
-                        return 0;
-                    }
-                };
-
-                let mut new_cfg = st.cfg.borrow().clone();
-                if r_idx < modes.len() {
-                    new_cfg.refresh_mode = modes[r_idx];
-                }
-                new_cfg.smart_market_hours = smart_market_hours;
-                new_cfg.pause_when_minimized = pause_when_minimized;
-                new_cfg.include_us_extended = include_us_extended;
-                new_cfg.language = language;
-                new_cfg.color_scheme = color_scheme;
-                if o_idx < OPACITY_STEPS.len() {
-                    new_cfg.opacity = OPACITY_STEPS[o_idx];
-                }
-                new_cfg.dark_mode = dark_mode;
-                new_cfg.always_on_top = always_on_top;
-                new_cfg.loss_alert_pct = loss_val;
-
-                // 啟用時一律重寫（修正失效路徑）；停用時僅在原本已啟用才移除。
-                // 先處理登錄檔再寫入設定檔，避免登錄檔失敗時設定檔與 st.saved 已提前提交。
-                let mut autostart_changed = false;
-                if st.autostart_supported {
-                    let new_autostart = is_checked(hwnd, ID_SET_AUTOSTART);
-                    if new_autostart || st.initial_autostart != new_autostart {
-                        if !set_windows_autostart(new_autostart) {
-                            show_themed_message(
-                                hwnd,
-                                st.lang.settings_title(),
-                                st.lang.autostart_failed(),
-                                MsgKind::Warn,
-                                st.dark,
-                                st.lang,
-                            );
-                            return 0;
-                        }
-                        autostart_changed = new_autostart != st.initial_autostart;
-                    }
-                }
-
-                let save_res = {
-                    let mut cb = st.save_fn.borrow_mut();
-                    cb(&new_cfg)
-                };
-                if let Err((lang, err)) = save_res {
-                    if autostart_changed {
-                        let _ = set_windows_autostart(st.initial_autostart);
-                    }
-                    show_save_failed_alert(hwnd, st.dark, lang, &err);
-                    return 0;
-                }
-                *st.cfg.borrow_mut() = new_cfg;
-                st.saved.set(true);
-
-                st.done.store(true, Ordering::Release);
+                handle_settings_save(hwnd, st);
             } else if id == ID_SET_CANCEL || id == IDCANCEL {
-                // 關閉前若有未儲存的變更，先確認是否捨棄
-                if !st.saved.get()
-                    && settings_is_dirty(hwnd, st)
-                    && !confirm_discard_changes(
-                        hwnd,
-                        st.lang,
-                        st.dark,
-                        st.lang.unsaved_changes_title(),
-                    )
-                {
-                    return 0;
-                }
-                st.done.store(true, Ordering::Release);
+                try_cancel_settings_dialog(hwnd, st);
             }
             0
         }
         WM_CLOSE => {
-            // 關閉前若有未儲存的變更，先確認是否捨棄
-            if !st.saved.get()
-                && settings_is_dirty(hwnd, st)
-                && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.unsaved_changes_title())
-            {
-                return 0;
-            }
-            st.done.store(true, Ordering::Release);
+            try_cancel_settings_dialog(hwnd, st);
             0
         }
         WM_DESTROY => {
@@ -1053,6 +1069,643 @@ unsafe extern "system" fn settings_wndproc(
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+fn build_settings_tab_general(
+    dlg: HWND,
+    dpi: u32,
+    dark: bool,
+    lang: Lang,
+    cfg: &AppConfig,
+    font: HFONT,
+) -> (Vec<HWND>, HWND, bool, bool) {
+    let mut ctrls = Vec::new();
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_language(),
+        SS_NOPREFIX,
+        18,
+        61,
+        150,
+        22,
+        0,
+        font,
+    ));
+    let cb_lang = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+        178,
+        58,
+        248,
+        200,
+        ID_SET_LANG,
+        font,
+    );
+    ctrls.push(cb_lang);
+    for ls in [
+        LanguageSetting::Auto,
+        LanguageSetting::ZhTw,
+        LanguageSetting::ZhCn,
+        LanguageSetting::En,
+        LanguageSetting::Ja,
+    ] {
+        let w = to_wide(lang.lang_setting_label(ls));
+        unsafe {
+            SendMessageW(cb_lang, CB_ADDSTRING, 0, w.as_ptr() as isize);
+        }
+    }
+    let cur_lang = match cfg.language {
+        LanguageSetting::Auto => 0,
+        LanguageSetting::ZhTw => 1,
+        LanguageSetting::ZhCn => 2,
+        LanguageSetting::En => 3,
+        LanguageSetting::Ja => 4,
+    };
+    unsafe {
+        SendMessageW(cb_lang, CB_SETCURSEL, cur_lang, 0);
+    }
+
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.chk_always_on_top(),
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        18,
+        98,
+        408,
+        24,
+        ID_SET_TOP,
+        font,
+    ));
+    set_checked(dlg, ID_SET_TOP, cfg.always_on_top);
+
+    let autostart_supported = is_autostart_supported();
+    let initial_autostart = autostart_supported && is_windows_autostart_enabled();
+    let (autostart_style, autostart_h) = if autostart_supported {
+        (BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 24)
+    } else {
+        (BS_AUTOCHECKBOX as u32 | BS_MULTILINE | WS_TABSTOP, 42)
+    };
+    let chk_autostart = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        if autostart_supported {
+            lang.chk_autostart()
+        } else {
+            lang.autostart_unsupported()
+        },
+        autostart_style,
+        18,
+        130,
+        408,
+        autostart_h,
+        ID_SET_AUTOSTART,
+        font,
+    );
+    ctrls.push(chk_autostart);
+    set_checked(dlg, ID_SET_AUTOSTART, initial_autostart);
+    if !autostart_supported {
+        unsafe {
+            EnableWindow(chk_autostart, 0);
+        }
+    }
+    (ctrls, cb_lang, autostart_supported, initial_autostart)
+}
+
+fn build_settings_tab_appearance(
+    dlg: HWND,
+    dpi: u32,
+    dark: bool,
+    lang: Lang,
+    cfg: &AppConfig,
+    font: HFONT,
+    small_font: HFONT,
+) -> Vec<HWND> {
+    let mut ctrls = Vec::new();
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_color_scheme(),
+        SS_NOPREFIX,
+        18,
+        61,
+        150,
+        22,
+        0,
+        font,
+    ));
+    let cb_col = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+        178,
+        58,
+        248,
+        120,
+        ID_SET_COLOR,
+        font,
+    );
+    ctrls.push(cb_col);
+    for cs in [
+        ColorScheme::TwRedUp,
+        ColorScheme::UsGreenUp,
+        ColorScheme::AutoByMarket,
+    ] {
+        let w = to_wide(lang.color_scheme_label(cs));
+        unsafe {
+            SendMessageW(cb_col, CB_ADDSTRING, 0, w.as_ptr() as isize);
+        }
+    }
+    let cur_col = match cfg.color_scheme {
+        ColorScheme::TwRedUp => 0,
+        ColorScheme::UsGreenUp => 1,
+        ColorScheme::AutoByMarket => 2,
+    };
+    unsafe {
+        SendMessageW(cb_col, CB_SETCURSEL, cur_col, 0);
+    }
+
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.slider_opacity(),
+        SS_NOPREFIX,
+        18,
+        97,
+        150,
+        22,
+        0,
+        font,
+    ));
+    let cb_op = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+        178,
+        94,
+        248,
+        160,
+        ID_SET_OPACITY,
+        font,
+    );
+    ctrls.push(cb_op);
+    let mut best_op_idx = 0usize;
+    let mut best_diff = f32::MAX;
+    for (i, &val) in OPACITY_STEPS.iter().enumerate() {
+        let label = format!("{}%", (val * 100.0).round() as i32);
+        let w = to_wide(&label);
+        unsafe {
+            SendMessageW(cb_op, CB_ADDSTRING, 0, w.as_ptr() as isize);
+        }
+        let d = (val - cfg.opacity).abs();
+        if d < best_diff {
+            best_diff = d;
+            best_op_idx = i;
+        }
+    }
+    unsafe {
+        SendMessageW(cb_op, CB_SETCURSEL, best_op_idx, 0);
+    }
+
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.label_loss_alert(),
+        SS_NOPREFIX | SS_CENTERIMAGE,
+        18,
+        130,
+        150,
+        24,
+        0,
+        font,
+    ));
+    let loss_init = if (cfg.loss_alert_pct - cfg.loss_alert_pct.round()).abs() < 1e-6 {
+        format!("{}", cfg.loss_alert_pct.round() as i32)
+    } else {
+        format!("{:.2}", cfg.loss_alert_pct)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    };
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "EDIT",
+        &loss_init,
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        178,
+        130,
+        68,
+        24,
+        ID_SET_LOSS_ALERT,
+        font,
+    ));
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.loss_alert_hint(),
+        SS_NOPREFIX | SS_CENTERIMAGE,
+        252,
+        130,
+        110,
+        24,
+        0,
+        small_font,
+    ));
+
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.chk_dark(),
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        18,
+        164,
+        408,
+        24,
+        ID_SET_DARK,
+        font,
+    ));
+    set_checked(dlg, ID_SET_DARK, cfg.dark_mode);
+    ctrls
+}
+
+fn build_settings_tab_refresh(
+    dlg: HWND,
+    dpi: u32,
+    dark: bool,
+    lang: Lang,
+    cfg: &AppConfig,
+    font: HFONT,
+) -> Vec<HWND> {
+    let mut ctrls = Vec::new();
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.sec_refresh(),
+        SS_NOPREFIX,
+        18,
+        61,
+        150,
+        22,
+        0,
+        font,
+    ));
+    let cb_ref = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+        178,
+        58,
+        248,
+        180,
+        ID_SET_REFRESH,
+        font,
+    );
+    ctrls.push(cb_ref);
+    let modes = RefreshMode::all();
+    let mut cur_ref = 1usize;
+    for (i, m) in modes.iter().enumerate() {
+        let w = to_wide(lang.refresh_label(*m));
+        unsafe {
+            SendMessageW(cb_ref, CB_ADDSTRING, 0, w.as_ptr() as isize);
+        }
+        if *m == cfg.refresh_mode {
+            cur_ref = i;
+        }
+    }
+    unsafe {
+        SendMessageW(cb_ref, CB_SETCURSEL, cur_ref, 0);
+    }
+
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.chk_smart_hours(),
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        18,
+        94,
+        408,
+        24,
+        ID_SET_SMART_HRS,
+        font,
+    ));
+    set_checked(dlg, ID_SET_SMART_HRS, cfg.smart_market_hours);
+
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.chk_pause_min(),
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        18,
+        122,
+        408,
+        24,
+        ID_SET_PAUSE_MIN,
+        font,
+    ));
+    set_checked(dlg, ID_SET_PAUSE_MIN, cfg.pause_when_minimized);
+
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.chk_us_ext(),
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        18,
+        150,
+        408,
+        24,
+        ID_SET_US_EXT,
+        font,
+    ));
+    set_checked(dlg, ID_SET_US_EXT, cfg.include_us_extended);
+    ctrls
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_settings_tab_about(
+    dlg: HWND,
+    dpi: u32,
+    dark: bool,
+    lang: Lang,
+    is_store: bool,
+    font: HFONT,
+    font_semi: HFONT,
+    small_font: HFONT,
+) -> Vec<HWND> {
+    let mut ctrls = Vec::new();
+    let ver_str = lang.about_version_label(env!("CARGO_PKG_VERSION"), is_store);
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        &ver_str,
+        SS_NOPREFIX,
+        18,
+        61,
+        188,
+        22,
+        0,
+        font,
+    ));
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.btn_check_update(),
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        210,
+        58,
+        108,
+        26,
+        ID_SET_CHECK_UPD,
+        font,
+    ));
+    if is_store {
+        ctrls.push(create_ctrl(
+            dlg,
+            dpi,
+            dark,
+            "BUTTON",
+            lang.btn_go_website(),
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            322,
+            58,
+            104,
+            26,
+            ID_SET_WEBSITE,
+            font,
+        ));
+    } else {
+        let btn_dl = create_ctrl(
+            dlg,
+            dpi,
+            dark,
+            "BUTTON",
+            lang.btn_download_update(),
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            322,
+            58,
+            104,
+            26,
+            ID_SET_DOWNLOAD,
+            font,
+        );
+        unsafe {
+            EnableWindow(btn_dl, 0);
+        }
+        ctrls.push(btn_dl);
+    }
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        if is_store {
+            lang.store_update_note()
+        } else {
+            ""
+        },
+        SS_NOPREFIX | SS_ENDELLIPSIS,
+        18,
+        90,
+        408,
+        20,
+        ID_SET_UPD_STATUS,
+        small_font,
+    ));
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.dpapi_encrypted_note(),
+        SS_NOPREFIX,
+        18,
+        112,
+        408,
+        34,
+        0,
+        small_font,
+    ));
+    let cfg_path_str = format!(
+        "{}{}",
+        lang.config_file_label(),
+        AppConfig::config_path().display()
+    );
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        &cfg_path_str,
+        SS_PATHELLIPSIS | SS_NOPREFIX,
+        18,
+        148,
+        408,
+        20,
+        0,
+        small_font,
+    ));
+
+    // 作者的話區塊（依語系與 DPI 動態加高至無卷軸，極矮螢幕才由 switch_settings_tab 降級開卷軸）
+    let init_author_h = measure_about_author_height_l(lang, dpi);
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.about_author_title(),
+        SS_NOPREFIX,
+        18,
+        ABOUT_AUTHOR_LBL_Y,
+        ABOUT_AUTHOR_EDIT_W,
+        ABOUT_LBL_H,
+        ID_SET_ABOUT_AUTHOR_LBL,
+        font_semi,
+    ));
+    let author_edit = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "EDIT",
+        lang.about_author_body(),
+        ABOUT_AUTHOR_EDIT_STYLE,
+        18,
+        ABOUT_AUTHOR_EDIT_Y,
+        ABOUT_AUTHOR_EDIT_W,
+        init_author_h,
+        ID_SET_ABOUT_AUTHOR,
+        small_font,
+    );
+    apply_multiline_edit_padding(author_edit, dpi);
+    ctrls.push(author_edit);
+
+    // 常見問題區塊（可垂直捲動）
+    let init_faq_lbl_y = ABOUT_AUTHOR_EDIT_Y + init_author_h + ABOUT_SEC_GAP;
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "STATIC",
+        lang.about_faq_title(),
+        SS_NOPREFIX,
+        18,
+        init_faq_lbl_y,
+        ABOUT_AUTHOR_EDIT_W,
+        ABOUT_LBL_H,
+        ID_SET_ABOUT_FAQ_LBL,
+        font_semi,
+    ));
+    let faq_edit = create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "EDIT",
+        lang.about_faq_body(),
+        ABOUT_FAQ_EDIT_STYLE,
+        18,
+        init_faq_lbl_y + ABOUT_LBL_H + ABOUT_LBL_GAP,
+        ABOUT_AUTHOR_EDIT_W,
+        ABOUT_FAQ_EDIT_H,
+        ID_SET_ABOUT_FAQ,
+        small_font,
+    );
+    apply_multiline_edit_padding(faq_edit, dpi);
+    ctrls.push(faq_edit);
+    ctrls
+}
+
+fn create_settings_footer_buttons(
+    dlg: HWND,
+    dpi: u32,
+    dark: bool,
+    lang: Lang,
+    font: HFONT,
+    small_font: HFONT,
+) {
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.btn_report_issue(),
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        18,
+        218,
+        78,
+        22,
+        ID_SET_REPORT_ISSUE,
+        small_font,
+    );
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.btn_save(),
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        250,
+        216,
+        84,
+        26,
+        ID_SET_SAVE,
+        font,
+    );
+    create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.btn_cancel(),
+        BS_OWNERDRAW as u32 | WS_TABSTOP,
+        342,
+        216,
+        84,
+        26,
+        ID_SET_CANCEL,
+        font,
+    );
 }
 
 /// 開啟「設定」對話框（四個分頁：一般 / 外觀 / 刷新 / 關於；儲存時透過 `save_fn` 交易式寫入）
@@ -1138,593 +1791,17 @@ where
         );
     }
 
-    let mut tab_ctrls: [Vec<HWND>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-
-    // --- Tab 0: 一般（語系、視窗置頂、開機自動啟動）---
-    tab_ctrls[0].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        lang.label_language(),
-        SS_NOPREFIX,
-        18,
-        61,
-        150,
-        22,
-        0,
-        font,
-    ));
-    let cb_lang = create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
-        178,
-        58,
-        248,
-        200,
-        ID_SET_LANG,
-        font,
-    );
-    tab_ctrls[0].push(cb_lang);
-    for ls in [
-        LanguageSetting::Auto,
-        LanguageSetting::ZhTw,
-        LanguageSetting::ZhCn,
-        LanguageSetting::En,
-        LanguageSetting::Ja,
-    ] {
-        let w = to_wide(lang.lang_setting_label(ls));
-        unsafe {
-            SendMessageW(cb_lang, CB_ADDSTRING, 0, w.as_ptr() as isize);
-        }
-    }
-    let cur_lang = match cfg.language {
-        LanguageSetting::Auto => 0,
-        LanguageSetting::ZhTw => 1,
-        LanguageSetting::ZhCn => 2,
-        LanguageSetting::En => 3,
-        LanguageSetting::Ja => 4,
-    };
-    unsafe {
-        SendMessageW(cb_lang, CB_SETCURSEL, cur_lang, 0);
-    }
-
-    tab_ctrls[0].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.chk_always_on_top(),
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        18,
-        98,
-        408,
-        24,
-        ID_SET_TOP,
-        font,
-    ));
-    set_checked(dlg, ID_SET_TOP, cfg.always_on_top);
-
-    let autostart_supported = is_autostart_supported();
-    let initial_autostart = autostart_supported && is_windows_autostart_enabled();
-    let (autostart_style, autostart_h) = if autostart_supported {
-        (BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 24)
-    } else {
-        (BS_AUTOCHECKBOX as u32 | BS_MULTILINE | WS_TABSTOP, 42)
-    };
-    let chk_autostart = create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        if autostart_supported {
-            lang.chk_autostart()
-        } else {
-            lang.autostart_unsupported()
-        },
-        autostart_style,
-        18,
-        130,
-        408,
-        autostart_h,
-        ID_SET_AUTOSTART,
-        font,
-    );
-    tab_ctrls[0].push(chk_autostart);
-    set_checked(dlg, ID_SET_AUTOSTART, initial_autostart);
-    if !autostart_supported {
-        unsafe {
-            EnableWindow(chk_autostart, 0);
-        }
-    }
-
-    // --- Tab 1: 外觀（漲跌配色、浮動透明度、深色主題）---
-    tab_ctrls[1].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        lang.label_color_scheme(),
-        SS_NOPREFIX,
-        18,
-        61,
-        150,
-        22,
-        0,
-        font,
-    ));
-    let cb_col = create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
-        178,
-        58,
-        248,
-        120,
-        ID_SET_COLOR,
-        font,
-    );
-    tab_ctrls[1].push(cb_col);
-    for cs in [
-        ColorScheme::TwRedUp,
-        ColorScheme::UsGreenUp,
-        ColorScheme::AutoByMarket,
-    ] {
-        let w = to_wide(lang.color_scheme_label(cs));
-        unsafe {
-            SendMessageW(cb_col, CB_ADDSTRING, 0, w.as_ptr() as isize);
-        }
-    }
-    let cur_col = match cfg.color_scheme {
-        ColorScheme::TwRedUp => 0,
-        ColorScheme::UsGreenUp => 1,
-        ColorScheme::AutoByMarket => 2,
-    };
-    unsafe {
-        SendMessageW(cb_col, CB_SETCURSEL, cur_col, 0);
-    }
-
-    tab_ctrls[1].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        lang.slider_opacity(),
-        SS_NOPREFIX,
-        18,
-        97,
-        150,
-        22,
-        0,
-        font,
-    ));
-    let cb_op = create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
-        178,
-        94,
-        248,
-        160,
-        ID_SET_OPACITY,
-        font,
-    );
-    tab_ctrls[1].push(cb_op);
-    let mut best_op_idx = 0usize;
-    let mut best_diff = f32::MAX;
-    for (i, &val) in OPACITY_STEPS.iter().enumerate() {
-        let label = format!("{}%", (val * 100.0).round() as i32);
-        let w = to_wide(&label);
-        unsafe {
-            SendMessageW(cb_op, CB_ADDSTRING, 0, w.as_ptr() as isize);
-        }
-        let d = (val - cfg.opacity).abs();
-        if d < best_diff {
-            best_diff = d;
-            best_op_idx = i;
-        }
-    }
-    unsafe {
-        SendMessageW(cb_op, CB_SETCURSEL, best_op_idx, 0);
-    }
-
-    tab_ctrls[1].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        lang.label_loss_alert(),
-        SS_NOPREFIX | SS_CENTERIMAGE,
-        18,
-        130,
-        150,
-        24,
-        0,
-        font,
-    ));
-    let loss_init = if (cfg.loss_alert_pct - cfg.loss_alert_pct.round()).abs() < 1e-6 {
-        format!("{}", cfg.loss_alert_pct.round() as i32)
-    } else {
-        format!("{:.2}", cfg.loss_alert_pct)
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-    };
-    tab_ctrls[1].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "EDIT",
-        &loss_init,
-        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-        178,
-        130,
-        68,
-        24,
-        ID_SET_LOSS_ALERT,
-        font,
-    ));
-    tab_ctrls[1].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        lang.loss_alert_hint(),
-        SS_NOPREFIX | SS_CENTERIMAGE,
-        252,
-        130,
-        110,
-        24,
-        0,
-        small_font,
-    ));
-
-    tab_ctrls[1].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.chk_dark(),
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        18,
-        164,
-        408,
-        24,
-        ID_SET_DARK,
-        font,
-    ));
-    set_checked(dlg, ID_SET_DARK, cfg.dark_mode);
-
-    // --- Tab 2: 刷新（刷新頻率、開盤感知、最小化暫停、美股盤前盤後）---
-    tab_ctrls[2].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        lang.sec_refresh(),
-        SS_NOPREFIX,
-        18,
-        61,
-        150,
-        22,
-        0,
-        font,
-    ));
-    let cb_ref = create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
-        178,
-        58,
-        248,
-        180,
-        ID_SET_REFRESH,
-        font,
-    );
-    tab_ctrls[2].push(cb_ref);
-    let modes = RefreshMode::all();
-    let mut cur_ref = 1usize;
-    for (i, m) in modes.iter().enumerate() {
-        let w = to_wide(lang.refresh_label(*m));
-        unsafe {
-            SendMessageW(cb_ref, CB_ADDSTRING, 0, w.as_ptr() as isize);
-        }
-        if *m == cfg.refresh_mode {
-            cur_ref = i;
-        }
-    }
-    unsafe {
-        SendMessageW(cb_ref, CB_SETCURSEL, cur_ref, 0);
-    }
-
-    tab_ctrls[2].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.chk_smart_hours(),
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        18,
-        94,
-        408,
-        24,
-        ID_SET_SMART_HRS,
-        font,
-    ));
-    set_checked(dlg, ID_SET_SMART_HRS, cfg.smart_market_hours);
-
-    tab_ctrls[2].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.chk_pause_min(),
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        18,
-        122,
-        408,
-        24,
-        ID_SET_PAUSE_MIN,
-        font,
-    ));
-    set_checked(dlg, ID_SET_PAUSE_MIN, cfg.pause_when_minimized);
-
-    tab_ctrls[2].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.chk_us_ext(),
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        18,
-        150,
-        408,
-        24,
-        ID_SET_US_EXT,
-        font,
-    ));
-    set_checked(dlg, ID_SET_US_EXT, cfg.include_us_extended);
-
-    // --- Tab 3: 關於（版本、檢查更新、DPAPI 加密提示、設定檔路徑）---
+    // --- Tab 0..3 與底部按鈕（維持原始建立順序以確保 Tab 鍵順序一致）---
+    let (tab0_ctrls, cb_lang, autostart_supported, initial_autostart) =
+        build_settings_tab_general(dlg, dpi, dark, lang, cfg, font);
+    let tab1_ctrls = build_settings_tab_appearance(dlg, dpi, dark, lang, cfg, font, small_font);
+    let tab2_ctrls = build_settings_tab_refresh(dlg, dpi, dark, lang, cfg, font);
     let is_store = is_microsoft_store_package();
-    let ver_str = lang.about_version_label(env!("CARGO_PKG_VERSION"), is_store);
-    tab_ctrls[3].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        &ver_str,
-        SS_NOPREFIX,
-        18,
-        61,
-        188,
-        22,
-        0,
-        font,
-    ));
-    tab_ctrls[3].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.btn_check_update(),
-        BS_OWNERDRAW as u32 | WS_TABSTOP,
-        210,
-        58,
-        108,
-        26,
-        ID_SET_CHECK_UPD,
-        font,
-    ));
-    if is_store {
-        tab_ctrls[3].push(create_ctrl(
-            dlg,
-            dpi,
-            dark,
-            "BUTTON",
-            lang.btn_go_website(),
-            BS_OWNERDRAW as u32 | WS_TABSTOP,
-            322,
-            58,
-            104,
-            26,
-            ID_SET_WEBSITE,
-            font,
-        ));
-    } else {
-        let btn_dl = create_ctrl(
-            dlg,
-            dpi,
-            dark,
-            "BUTTON",
-            lang.btn_download_update(),
-            BS_OWNERDRAW as u32 | WS_TABSTOP,
-            322,
-            58,
-            104,
-            26,
-            ID_SET_DOWNLOAD,
-            font,
-        );
-        unsafe {
-            EnableWindow(btn_dl, 0);
-        }
-        tab_ctrls[3].push(btn_dl);
-    }
-    tab_ctrls[3].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        if is_store {
-            lang.store_update_note()
-        } else {
-            ""
-        },
-        SS_NOPREFIX | SS_ENDELLIPSIS,
-        18,
-        90,
-        408,
-        20,
-        ID_SET_UPD_STATUS,
-        small_font,
-    ));
-    tab_ctrls[3].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        lang.dpapi_encrypted_note(),
-        SS_NOPREFIX,
-        18,
-        112,
-        408,
-        34,
-        0,
-        small_font,
-    ));
-    let cfg_path_str = format!(
-        "{}{}",
-        lang.config_file_label(),
-        AppConfig::config_path().display()
-    );
-    tab_ctrls[3].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        &cfg_path_str,
-        SS_PATHELLIPSIS | SS_NOPREFIX,
-        18,
-        148,
-        408,
-        20,
-        0,
-        small_font,
-    ));
+    let tab3_ctrls =
+        build_settings_tab_about(dlg, dpi, dark, lang, is_store, font, font_semi, small_font);
+    let tab_ctrls = [tab0_ctrls, tab1_ctrls, tab2_ctrls, tab3_ctrls];
 
-    // 作者的話區塊（依語系與 DPI 動態加高至無卷軸，極矮螢幕才由 switch_settings_tab 降級開卷軸）
-    let init_author_h = measure_about_author_height_l(lang, dpi);
-    tab_ctrls[3].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        lang.about_author_title(),
-        SS_NOPREFIX,
-        18,
-        ABOUT_AUTHOR_LBL_Y,
-        ABOUT_AUTHOR_EDIT_W,
-        ABOUT_LBL_H,
-        ID_SET_ABOUT_AUTHOR_LBL,
-        font_semi,
-    ));
-    let author_edit = create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "EDIT",
-        lang.about_author_body(),
-        ABOUT_AUTHOR_EDIT_STYLE,
-        18,
-        ABOUT_AUTHOR_EDIT_Y,
-        ABOUT_AUTHOR_EDIT_W,
-        init_author_h,
-        ID_SET_ABOUT_AUTHOR,
-        small_font,
-    );
-    apply_multiline_edit_padding(author_edit, dpi);
-    tab_ctrls[3].push(author_edit);
-
-    // 常見問題區塊（可垂直捲動）
-    let init_faq_lbl_y = ABOUT_AUTHOR_EDIT_Y + init_author_h + ABOUT_SEC_GAP;
-    tab_ctrls[3].push(create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        lang.about_faq_title(),
-        SS_NOPREFIX,
-        18,
-        init_faq_lbl_y,
-        ABOUT_AUTHOR_EDIT_W,
-        ABOUT_LBL_H,
-        ID_SET_ABOUT_FAQ_LBL,
-        font_semi,
-    ));
-    let faq_edit = create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "EDIT",
-        lang.about_faq_body(),
-        ABOUT_FAQ_EDIT_STYLE,
-        18,
-        init_faq_lbl_y + ABOUT_LBL_H + ABOUT_LBL_GAP,
-        ABOUT_AUTHOR_EDIT_W,
-        ABOUT_FAQ_EDIT_H,
-        ID_SET_ABOUT_FAQ,
-        small_font,
-    );
-    apply_multiline_edit_padding(faq_edit, dpi);
-    tab_ctrls[3].push(faq_edit);
-
-    // 底部操作按鈕（跨分頁固定顯示）
-    create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.btn_report_issue(),
-        BS_OWNERDRAW as u32 | WS_TABSTOP,
-        18,
-        218,
-        78,
-        22,
-        ID_SET_REPORT_ISSUE,
-        small_font,
-    );
-    create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.btn_save(),
-        BS_OWNERDRAW as u32 | WS_TABSTOP,
-        250,
-        216,
-        84,
-        26,
-        ID_SET_SAVE,
-        font,
-    );
-    create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "BUTTON",
-        lang.btn_cancel(),
-        BS_OWNERDRAW as u32 | WS_TABSTOP,
-        342,
-        216,
-        84,
-        26,
-        ID_SET_CANCEL,
-        font,
-    );
+    create_settings_footer_buttons(dlg, dpi, dark, lang, font, small_font);
 
     let mut state = Box::new(SettingsState {
         cfg: RefCell::new(cfg.clone()),

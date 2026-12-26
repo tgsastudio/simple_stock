@@ -1475,3 +1475,24 @@ fn map_chart_point_at_pos_filters_nan_and_bounds() {
         None
     );
 }
+
+#[test]
+fn detail_palette_matches_price_colors_across_themes() {
+    for dark in [false, true] {
+        for is_red_up in [false, true] {
+            let pal = super::paint::build_detail_palette(dark, is_red_up);
+            let up = crate::win32_util::price_colors(dark, is_red_up);
+            let down = crate::win32_util::price_colors(dark, !is_red_up);
+            assert_eq!(pal.up_col, up.fg);
+            assert_eq!(pal.up_fill, up.fill);
+            assert_eq!(pal.down_col, down.fg);
+            assert_eq!(pal.down_fill, down.fill);
+            assert_ne!(pal.bg_col, pal.text_primary);
+            assert_ne!(pal.card_bg, pal.text_primary);
+        }
+    }
+    let light_pal = super::paint::build_detail_palette(false, true);
+    let dark_pal = super::paint::build_detail_palette(true, true);
+    assert_ne!(light_pal.bg_col, dark_pal.bg_col);
+    assert_ne!(light_pal.card_bg, dark_pal.card_bg);
+}

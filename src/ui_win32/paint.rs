@@ -388,6 +388,39 @@ impl AppState {
         hits: &mut Vec<HitRect>,
     ) -> i32 {
         unsafe {
+            let top_h = self.sc(24);
+            // 先加入標題區（浮動模式拖曳區）於底層，確保右側按鈕永遠優先命中不被遮擋
+            let title_r = RECT {
+                left: ctx.pad,
+                top: y,
+                right: ctx.width - ctx.pad,
+                bottom: y + top_h,
+            };
+            hits.push(HitRect {
+                rect: title_r,
+                target: HitTarget::DragTitle,
+            });
+
+            let rx = self.paint_toolbar_buttons(ctx, y, top_h, hits);
+            let title_right = (rx - self.sc(4)).max(ctx.pad);
+            self.paint_toolbar_title_and_status(ctx, y, top_h, title_right, tw_is_open, us_phase);
+
+            let mut y = y + top_h + self.sc(6);
+            draw_hline(ctx.mem_dc, ctx.pad, ctx.width - ctx.pad, y, ctx.divider_col);
+            y += self.sc(6);
+            y
+        }
+    }
+
+    /// 繪製工具列右側按鈕與模式切換膠囊，並依由右至左順序加入命中區，回傳剩餘右界 `rx`
+    fn paint_toolbar_buttons(
+        &self,
+        ctx: &PaintCtx,
+        y: i32,
+        top_h: i32,
+        hits: &mut Vec<HitRect>,
+    ) -> i32 {
+        unsafe {
             let mem_dc = ctx.mem_dc;
             let width = ctx.width;
             let pad = ctx.pad;
@@ -397,14 +430,12 @@ impl AppState {
             let lang = ctx.lang;
             let hover_target = ctx.hover_target;
             let card_border = ctx.card_border;
-            let divider_col = ctx.divider_col;
             let text_primary = ctx.text_primary;
             let text_muted = ctx.text_muted;
             let pill_active = ctx.pill_active;
             let pill_hover = ctx.pill_hover;
             let pill_idle = ctx.pill_idle;
 
-            let top_h = self.sc(24);
             let mut rx = width - pad;
             let rad5 = self.sc(5);
             let gap4 = self.sc(4);
@@ -486,18 +517,6 @@ impl AppState {
             let w28 = self.sc(28);
             let w34 = self.sc(34);
             let w36 = self.sc(36);
-
-            // 先加入標題區（浮動模式拖曳區）於底層，確保右側按鈕永遠優先命中不被遮擋
-            let title_r = RECT {
-                left: pad,
-                top: y,
-                right: width - pad,
-                bottom: y + top_h,
-            };
-            hits.push(HitRect {
-                rect: title_r,
-                target: HitTarget::DragTitle,
-            });
 
             if mode == ViewMode::FloatingWidget {
                 push_btn(
@@ -613,8 +632,29 @@ impl AppState {
                 );
             }
 
+            rx
+        }
+    }
+
+    /// 繪製左側標題與 TW / US 盤中指示燈（依 `title_right` 限制寬度避免與右側按鈕重疊）
+    fn paint_toolbar_title_and_status(
+        &self,
+        ctx: &PaintCtx,
+        y: i32,
+        top_h: i32,
+        title_right: i32,
+        tw_is_open: bool,
+        us_phase: MarketPhase,
+    ) {
+        unsafe {
+            let mem_dc = ctx.mem_dc;
+            let pad = ctx.pad;
+            let dark = ctx.dark;
+            let mode = ctx.mode;
+            let text_primary = ctx.text_primary;
+            let text_muted = ctx.text_muted;
+
             // 繪製左側標題文字（所有模式皆完整顯示 Stock TW，自動限制寬度不與右側按鈕重疊）
-            let title_right = (rx - self.sc(4)).max(pad);
             let title_draw_r = RECT {
                 left: pad,
                 top: y,
@@ -684,12 +724,6 @@ impl AppState {
                     DT_SINGLELINE | DT_VCENTER | DT_LEFT,
                 );
             }
-
-            let mut y = y;
-            y += top_h + self.sc(6);
-            draw_hline(mem_dc, pad, width - pad, y, divider_col);
-            y += self.sc(6);
-            y
         }
     }
 

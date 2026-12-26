@@ -1381,6 +1381,231 @@ fn trigger_edit_position(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>) {
     }
 }
 
+fn handle_detail_timer(state_rc: &Rc<RefCell<DetailState>>) {
+    let (rx_repaint, rx_title, changed, started_fetch) = {
+        let mut st = state_rc.borrow_mut();
+        let (rx_repaint, rx_title) = st.poll_fetch_rx();
+        let is_open = st.is_market_open_for_timer();
+        let changed = is_open != st.last_market_open;
+        if changed {
+            st.last_market_open = is_open;
+        }
+        let should_fetch = !st.minimized && is_open;
+        // 前次抓取仍在進行時 start_fetch 會直接返回，不算「已啟動新抓取」，須照常重繪
+        let was_busy = st.loading && st.fetch_rx.is_some();
+        if should_fetch {
+            st.start_fetch();
+        }
+        (rx_repaint, rx_title, changed, should_fetch && !was_busy)
+    };
+    if changed || rx_title {
+        sync_window_title(state_rc);
+    }
+    if (changed || rx_repaint) && !started_fetch {
+        state_rc.borrow().repaint();
+    }
+}
+
+fn handle_detail_sync(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>) {
+    let maybe_cfg = {
+        let guard = latest_synced_config()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    };
+    if let Some(new_cfg) = maybe_cfg {
+        let sync_action = {
+            let mut st = state_rc.borrow_mut();
+            let key = st.item.key();
+            if st.is_index {
+                let dark_changed = st.config.dark_mode != new_cfg.dark_mode;
+                let new_dark = new_cfg.dark_mode;
+                let new_lang = resolve_lang(new_cfg.language);
+                if new_lang != st.fonts.lang {
+                    let dpi = st.fonts.dpi;
+                    st.fonts.destroy();
+                    st.fonts = DetailFonts::new(dpi, new_lang);
+                }
+                let localized_name = new_lang.index_name_full(&st.item.symbol);
+                if !localized_name.is_empty() {
+                    st.item.name = localized_name.to_string();
+                }
+                st.config = new_cfg;
+                Some((dark_changed, new_dark, false))
+            } else if let Some(updated_item) = new_cfg.watchlist.iter().find(|w| w.key() == key) {
+                let dark_changed = st.config.dark_mode != new_cfg.dark_mode;
+                let new_dark = new_cfg.dark_mode;
+                let ext_changed = st.item.market == Market::Us
+                    && st.config.include_us_extended != new_cfg.include_us_extended;
+                let new_lang = resolve_lang(new_cfg.language);
+                if new_lang != st.fonts.lang {
+                    let dpi = st.fonts.dpi;
+                    st.fonts.destroy();
+                    st.fonts = DetailFonts::new(dpi, new_lang);
+                }
+                st.item = updated_item.clone();
+                st.config = new_cfg;
+                Some((dark_changed, new_dark, ext_changed))
+            } else {
+                None
+            }
+        };
+        match sync_action {
+            None => {
+                if is_detail_window_evictable(hwnd) {
+                    unsafe { DestroyWindow(hwnd) };
+                } else {
+                    state_rc.borrow_mut().pending_close_on_enable = true;
+                }
+            }
+            Some((dark_changed, new_dark, ext_changed)) => {
+                if dark_changed {
+                    apply_dark_title_bar(hwnd, new_dark);
+                }
+                sync_window_title(state_rc);
+                {
+                    let mut st = state_rc.borrow_mut();
+                    st.pending_close_on_enable = false;
+                    if ext_changed {
+                        st.start_fetch_with_force(true);
+                    }
+                    st.repaint();
+                }
+            }
+        }
+    }
+}
+
+fn handle_detail_mousemove(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>, lparam: LPARAM) {
+    let x = (lparam & 0xFFFF) as i16 as i32;
+    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+    let need_track = {
+        let mut st = state_rc.borrow_mut();
+        let was = st.tracking_mouse;
+        if !was {
+            st.tracking_mouse = true;
+        }
+        !was
+    };
+    if need_track {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        unsafe { TrackMouseEvent(&mut tme) };
+    }
+    {
+        let mut st = state_rc.borrow_mut();
+        let new_ctrl = st.hit_test_ctrl(x, y);
+        let new_pt = if new_ctrl.is_none() {
+            st.map_mouse_to_point(x, y)
+        } else {
+            None
+        };
+        let new_kv = if new_ctrl.is_none() {
+            st.hit_test_kv_tooltip(x, y)
+        } else {
+            None
+        };
+        let ctrl_changed = core::mem::discriminant(&new_ctrl)
+            != core::mem::discriminant(&st.hover_target)
+            || match (new_ctrl, st.hover_target) {
+                (
+                    Some(DetailHitTarget::RefreshChoice(a)),
+                    Some(DetailHitTarget::RefreshChoice(b)),
+                ) => a != b,
+                _ => false,
+            };
+        let kv_changed = match (&new_kv, &st.hover_kv_tooltip) {
+            (None, None) => false,
+            (Some((r1, s1)), Some((r2, s2))) => {
+                r1.left != r2.left
+                    || r1.top != r2.top
+                    || r1.right != r2.right
+                    || r1.bottom != r2.bottom
+                    || s1 != s2
+            }
+            _ => true,
+        };
+        if ctrl_changed || new_pt != st.hover_point_idx || kv_changed {
+            st.hover_target = new_ctrl;
+            st.hover_point_idx = new_pt;
+            st.hover_kv_tooltip = new_kv;
+            st.repaint();
+        }
+    }
+}
+
+fn handle_detail_lbuttondown(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>, lparam: LPARAM) {
+    let x = (lparam & 0xFFFF) as i16 as i32;
+    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+    let target = state_rc.borrow().hit_test_ctrl(x, y);
+    match target {
+        Some(DetailHitTarget::RefreshChoice(choice)) => {
+            let mut st = state_rc.borrow_mut();
+            if st.refresh_choice != choice {
+                st.refresh_choice = choice;
+                st.reset_timer();
+                st.repaint();
+            }
+        }
+        Some(DetailHitTarget::RefreshNow) => {
+            state_rc.borrow_mut().start_fetch_with_force(true);
+        }
+        Some(DetailHitTarget::OpenWeb) => {
+            let url_opt = {
+                let st = state_rc.borrow();
+                let sym = sanitize_symbol(&st.item.symbol);
+                if sym.is_empty() {
+                    None
+                } else if st.is_index {
+                    let ysym = crate::config::find_market_index(&st.item.symbol)
+                        .map_or(sym.as_str(), |s| s.yahoo_symbol);
+                    let encoded = crate::quote::url_encode_component(ysym);
+                    Some(format!("https://finance.yahoo.com/quote/{encoded}"))
+                } else {
+                    let encoded = crate::quote::url_encode_component(&sym);
+                    Some(match st.item.market {
+                        Market::Tw => format!("https://www.cnyes.com/twstock/{encoded}"),
+                        Market::Us => {
+                            format!("https://invest.cnyes.com/usstock/detail/{encoded}")
+                        }
+                    })
+                }
+            };
+            if let Some(url) = url_opt {
+                open_url_in_browser(&url);
+            }
+        }
+        Some(DetailHitTarget::EditPosition) if !state_rc.borrow().is_index => {
+            trigger_edit_position(hwnd, state_rc);
+        }
+        Some(DetailHitTarget::EditPosition) | None => {}
+    }
+}
+
+fn handle_detail_keydown(hwnd: HWND, state_rc: &Rc<RefCell<DetailState>>, wparam: WPARAM) -> bool {
+    match wparam {
+        VK_ESCAPE => {
+            close_detail_window(hwnd, state_rc);
+            true
+        }
+        VK_F5 => {
+            state_rc.borrow_mut().start_fetch_with_force(true);
+            true
+        }
+        VK_E => {
+            if !state_rc.borrow().is_index {
+                trigger_edit_position(hwnd, state_rc);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 unsafe extern "system" fn detail_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1481,28 +1706,7 @@ unsafe extern "system" fn detail_wndproc(
         }
         WM_TIMER => {
             if wparam == TIMER_REFRESH_ID {
-                let (rx_repaint, rx_title, changed, started_fetch) = {
-                    let mut st = state_rc.borrow_mut();
-                    let (rx_repaint, rx_title) = st.poll_fetch_rx();
-                    let is_open = st.is_market_open_for_timer();
-                    let changed = is_open != st.last_market_open;
-                    if changed {
-                        st.last_market_open = is_open;
-                    }
-                    let should_fetch = !st.minimized && is_open;
-                    // 前次抓取仍在進行時 start_fetch 會直接返回，不算「已啟動新抓取」，須照常重繪
-                    let was_busy = st.loading && st.fetch_rx.is_some();
-                    if should_fetch {
-                        st.start_fetch();
-                    }
-                    (rx_repaint, rx_title, changed, should_fetch && !was_busy)
-                };
-                if changed || rx_title {
-                    sync_window_title(&state_rc);
-                }
-                if (changed || rx_repaint) && !started_fetch {
-                    state_rc.borrow().repaint();
-                }
+                handle_detail_timer(&state_rc);
             }
             0
         }
@@ -1517,76 +1721,7 @@ unsafe extern "system" fn detail_wndproc(
             0
         }
         WM_APP_DETAIL_SYNC => {
-            let maybe_cfg = {
-                let guard = latest_synced_config()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.clone()
-            };
-            if let Some(new_cfg) = maybe_cfg {
-                let sync_action = {
-                    let mut st = state_rc.borrow_mut();
-                    let key = st.item.key();
-                    if st.is_index {
-                        let dark_changed = st.config.dark_mode != new_cfg.dark_mode;
-                        let new_dark = new_cfg.dark_mode;
-                        let new_lang = resolve_lang(new_cfg.language);
-                        if new_lang != st.fonts.lang {
-                            let dpi = st.fonts.dpi;
-                            st.fonts.destroy();
-                            st.fonts = DetailFonts::new(dpi, new_lang);
-                        }
-                        let localized_name = new_lang.index_name_full(&st.item.symbol);
-                        if !localized_name.is_empty() {
-                            st.item.name = localized_name.to_string();
-                        }
-                        st.config = new_cfg;
-                        Some((dark_changed, new_dark, false))
-                    } else if let Some(updated_item) =
-                        new_cfg.watchlist.iter().find(|w| w.key() == key)
-                    {
-                        let dark_changed = st.config.dark_mode != new_cfg.dark_mode;
-                        let new_dark = new_cfg.dark_mode;
-                        let ext_changed = st.item.market == Market::Us
-                            && st.config.include_us_extended != new_cfg.include_us_extended;
-                        let new_lang = resolve_lang(new_cfg.language);
-                        if new_lang != st.fonts.lang {
-                            let dpi = st.fonts.dpi;
-                            st.fonts.destroy();
-                            st.fonts = DetailFonts::new(dpi, new_lang);
-                        }
-                        st.item = updated_item.clone();
-                        st.config = new_cfg;
-                        Some((dark_changed, new_dark, ext_changed))
-                    } else {
-                        None
-                    }
-                };
-                match sync_action {
-                    None => {
-                        if is_detail_window_evictable(hwnd) {
-                            unsafe { DestroyWindow(hwnd) };
-                        } else {
-                            state_rc.borrow_mut().pending_close_on_enable = true;
-                        }
-                        return 0;
-                    }
-                    Some((dark_changed, new_dark, ext_changed)) => {
-                        if dark_changed {
-                            apply_dark_title_bar(hwnd, new_dark);
-                        }
-                        sync_window_title(&state_rc);
-                        {
-                            let mut st = state_rc.borrow_mut();
-                            st.pending_close_on_enable = false;
-                            if ext_changed {
-                                st.start_fetch_with_force(true);
-                            }
-                            st.repaint();
-                        }
-                    }
-                }
-            }
+            handle_detail_sync(hwnd, &state_rc);
             0
         }
         WM_ENABLE => {
@@ -1614,65 +1749,7 @@ unsafe extern "system" fn detail_wndproc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSEMOVE => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let need_track = {
-                let mut st = state_rc.borrow_mut();
-                let was = st.tracking_mouse;
-                if !was {
-                    st.tracking_mouse = true;
-                }
-                !was
-            };
-            if need_track {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                unsafe { TrackMouseEvent(&mut tme) };
-            }
-            {
-                let mut st = state_rc.borrow_mut();
-                let new_ctrl = st.hit_test_ctrl(x, y);
-                let new_pt = if new_ctrl.is_none() {
-                    st.map_mouse_to_point(x, y)
-                } else {
-                    None
-                };
-                let new_kv = if new_ctrl.is_none() {
-                    st.hit_test_kv_tooltip(x, y)
-                } else {
-                    None
-                };
-                let ctrl_changed = core::mem::discriminant(&new_ctrl)
-                    != core::mem::discriminant(&st.hover_target)
-                    || match (new_ctrl, st.hover_target) {
-                        (
-                            Some(DetailHitTarget::RefreshChoice(a)),
-                            Some(DetailHitTarget::RefreshChoice(b)),
-                        ) => a != b,
-                        _ => false,
-                    };
-                let kv_changed = match (&new_kv, &st.hover_kv_tooltip) {
-                    (None, None) => false,
-                    (Some((r1, s1)), Some((r2, s2))) => {
-                        r1.left != r2.left
-                            || r1.top != r2.top
-                            || r1.right != r2.right
-                            || r1.bottom != r2.bottom
-                            || s1 != s2
-                    }
-                    _ => true,
-                };
-                if ctrl_changed || new_pt != st.hover_point_idx || kv_changed {
-                    st.hover_target = new_ctrl;
-                    st.hover_point_idx = new_pt;
-                    st.hover_kv_tooltip = new_kv;
-                    st.repaint();
-                }
-            }
+            handle_detail_mousemove(hwnd, &state_rc, lparam);
             0
         }
         WM_MOUSELEAVE => {
@@ -1690,72 +1767,15 @@ unsafe extern "system" fn detail_wndproc(
             0
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let target = state_rc.borrow().hit_test_ctrl(x, y);
-            match target {
-                Some(DetailHitTarget::RefreshChoice(choice)) => {
-                    let mut st = state_rc.borrow_mut();
-                    if st.refresh_choice != choice {
-                        st.refresh_choice = choice;
-                        st.reset_timer();
-                        st.repaint();
-                    }
-                }
-                Some(DetailHitTarget::RefreshNow) => {
-                    state_rc.borrow_mut().start_fetch_with_force(true);
-                }
-                Some(DetailHitTarget::OpenWeb) => {
-                    let url_opt = {
-                        let st = state_rc.borrow();
-                        let sym = sanitize_symbol(&st.item.symbol);
-                        if sym.is_empty() {
-                            None
-                        } else if st.is_index {
-                            let ysym = crate::config::find_market_index(&st.item.symbol)
-                                .map_or(sym.as_str(), |s| s.yahoo_symbol);
-                            let encoded = crate::quote::url_encode_component(ysym);
-                            Some(format!("https://finance.yahoo.com/quote/{encoded}"))
-                        } else {
-                            let encoded = crate::quote::url_encode_component(&sym);
-                            Some(match st.item.market {
-                                Market::Tw => format!("https://www.cnyes.com/twstock/{encoded}"),
-                                Market::Us => {
-                                    format!("https://invest.cnyes.com/usstock/detail/{encoded}")
-                                }
-                            })
-                        }
-                    };
-                    if let Some(url) = url_opt {
-                        open_url_in_browser(&url);
-                    }
-                }
-                Some(DetailHitTarget::EditPosition) if !state_rc.borrow().is_index => {
-                    trigger_edit_position(hwnd, &state_rc);
-                }
-                Some(DetailHitTarget::EditPosition) | None => {}
-            }
+            handle_detail_lbuttondown(hwnd, &state_rc, lparam);
             0
         }
         WM_KEYDOWN => {
-            match wparam {
-                VK_ESCAPE => {
-                    close_detail_window(hwnd, &state_rc);
-                    return 0;
-                }
-                VK_F5 => {
-                    state_rc.borrow_mut().start_fetch_with_force(true);
-                    return 0;
-                }
-                VK_E => {
-                    if !state_rc.borrow().is_index {
-                        trigger_edit_position(hwnd, &state_rc);
-                    }
-                    return 0;
-                }
-                _ => {}
+            if handle_detail_keydown(hwnd, &state_rc, wparam) {
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
             close_detail_window(hwnd, &state_rc);

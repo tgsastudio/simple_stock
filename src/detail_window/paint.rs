@@ -1,5 +1,69 @@
 use super::*;
 
+pub(super) fn build_detail_palette(dark: bool, is_red_up: bool) -> ChartPalette {
+    ChartPalette {
+        bg_col: if dark {
+            rgb(18, 21, 28)
+        } else {
+            rgb(243, 246, 251)
+        },
+        card_bg: if dark {
+            rgb(24, 28, 36)
+        } else {
+            rgb(255, 255, 255)
+        },
+        card_border: if dark {
+            rgb(40, 48, 64)
+        } else {
+            rgb(214, 222, 234)
+        },
+        text_primary: if dark {
+            rgb(241, 245, 249)
+        } else {
+            rgb(15, 23, 42)
+        },
+        text_muted: if dark {
+            rgb(148, 163, 184)
+        } else {
+            rgb(100, 116, 139)
+        },
+        text_dim: if dark {
+            rgb(100, 116, 139)
+        } else {
+            rgb(148, 163, 184)
+        },
+        div_col: if dark {
+            rgb(38, 45, 61)
+        } else {
+            rgb(226, 232, 240)
+        },
+        grid_col: if dark {
+            rgb(35, 41, 54)
+        } else {
+            rgb(236, 240, 247)
+        },
+        up_col: crate::win32_util::price_colors(dark, is_red_up).fg,
+        down_col: crate::win32_util::price_colors(dark, !is_red_up).fg,
+        up_fill: crate::win32_util::price_colors(dark, is_red_up).fill,
+        down_fill: crate::win32_util::price_colors(dark, !is_red_up).fill,
+        amber_col: if dark {
+            rgb(245, 158, 11)
+        } else {
+            rgb(217, 119, 6)
+        },
+        cyan_col: if dark {
+            rgb(56, 189, 248)
+        } else {
+            rgb(2, 132, 199)
+        },
+        blue_col: if dark {
+            rgb(96, 165, 250)
+        } else {
+            rgb(37, 99, 235)
+        },
+    }
+}
+
 impl DetailState {
     pub(super) fn paint(&mut self, hdc: HDC, w: i32, h: i32) {
         self.backbuf.ensure(hdc, w, h);
@@ -12,87 +76,13 @@ impl DetailState {
         self.hits.clear();
         self.kv_tooltips.clear();
         let dark = self.config.dark_mode;
-        let lang = self.lang();
         let dpi = self.dpi();
         let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
-
-        // Palette（集中建立後解構回本地名稱，供下方既有繪製程式碼沿用）
-        let pal = ChartPalette {
-            bg_col: if dark {
-                rgb(18, 21, 28)
-            } else {
-                rgb(243, 246, 251)
-            },
-            card_bg: if dark {
-                rgb(24, 28, 36)
-            } else {
-                rgb(255, 255, 255)
-            },
-            card_border: if dark {
-                rgb(40, 48, 64)
-            } else {
-                rgb(214, 222, 234)
-            },
-            text_primary: if dark {
-                rgb(241, 245, 249)
-            } else {
-                rgb(15, 23, 42)
-            },
-            text_muted: if dark {
-                rgb(148, 163, 184)
-            } else {
-                rgb(100, 116, 139)
-            },
-            text_dim: if dark {
-                rgb(100, 116, 139)
-            } else {
-                rgb(148, 163, 184)
-            },
-            div_col: if dark {
-                rgb(38, 45, 61)
-            } else {
-                rgb(226, 232, 240)
-            },
-            grid_col: if dark {
-                rgb(35, 41, 54)
-            } else {
-                rgb(236, 240, 247)
-            },
-            up_col: crate::win32_util::price_colors(dark, self.is_red_up()).fg,
-            down_col: crate::win32_util::price_colors(dark, !self.is_red_up()).fg,
-            up_fill: crate::win32_util::price_colors(dark, self.is_red_up()).fill,
-            down_fill: crate::win32_util::price_colors(dark, !self.is_red_up()).fill,
-            amber_col: if dark {
-                rgb(245, 158, 11)
-            } else {
-                rgb(217, 119, 6)
-            },
-            cyan_col: if dark {
-                rgb(56, 189, 248)
-            } else {
-                rgb(2, 132, 199)
-            },
-            blue_col: if dark {
-                rgb(96, 165, 250)
-            } else {
-                rgb(37, 99, 235)
-            },
-        };
-        let ChartPalette {
-            bg_col,
-            card_bg,
-            card_border,
-            text_primary,
-            text_muted,
-            text_dim,
-            cyan_col,
-            blue_col,
-            ..
-        } = pal;
+        let pal = build_detail_palette(dark, self.is_red_up());
 
         unsafe {
             SetBkMode(dc, TRANSPARENT as i32);
-            let bg_br = CreateSolidBrush(bg_col);
+            let bg_br = CreateSolidBrush(pal.bg_col);
             let full_rc = RECT {
                 left: 0,
                 top: 0,
@@ -105,6 +95,42 @@ impl DetailState {
 
         let pad = sc(14);
         let top_y = sc(12);
+        let (cur_price, prev_close) = self.paint_header(dc, w, pad, top_y, &pal, dark);
+
+        let vlayout = compute_detail_vertical_layout_for_mode(h, dpi, self.is_index);
+        self.paint_chart_section(dc, w, pad, &vlayout, prev_close, &pal, dark);
+        self.paint_bottom_cards(dc, w, pad, &vlayout, cur_price, prev_close, &pal, dark);
+        self.paint_footer(dc, w, pad, &vlayout, &pal);
+        self.paint_kv_tooltip(dc, w, h, pad, &pal, dark);
+
+        // 輸出雙緩衝至視窗
+        if !self.backbuf.dc().is_null() {
+            unsafe {
+                BitBlt(hdc, 0, 0, w, h, self.backbuf.dc(), 0, 0, SRCCOPY);
+            }
+        }
+    }
+
+    fn paint_header(
+        &mut self,
+        dc: HDC,
+        w: i32,
+        pad: i32,
+        top_y: i32,
+        pal: &ChartPalette,
+        dark: bool,
+    ) -> (Option<f64>, Option<f64>) {
+        let lang = self.lang();
+        let dpi = self.dpi();
+        let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+        let ChartPalette {
+            card_border,
+            text_primary,
+            text_muted,
+            cyan_col,
+            blue_col,
+            ..
+        } = *pal;
 
         // ─── 1. 頂部摘要列 ───
         // 右側按鈕（從右往左排版）
@@ -474,8 +500,32 @@ impl DetailState {
             );
         }
 
+        (cur_price, prev_close)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_chart_section(
+        &mut self,
+        dc: HDC,
+        w: i32,
+        pad: i32,
+        vlayout: &DetailVerticalLayout,
+        prev_close: Option<f64>,
+        pal: &ChartPalette,
+        dark: bool,
+    ) {
+        let lang = self.lang();
+        let dpi = self.dpi();
+        let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+        let dec = self.price_decimals();
+        let ChartPalette {
+            card_bg,
+            card_border,
+            text_muted,
+            ..
+        } = *pal;
+
         // ─── 2. 中央當日走勢折線圖 + 成交量副圖 ───
-        let vlayout = compute_detail_vertical_layout_for_mode(h, self.dpi(), self.is_index);
         let chart_bottom = vlayout.chart_bottom;
         let chart_rc = RECT {
             left: pad,
@@ -626,7 +676,7 @@ impl DetailState {
                         c,
                         prev_close.unwrap_or(c.prev_close),
                         &geom,
-                        &pal,
+                        pal,
                         dark,
                     );
                     RestoreDC(dc, saved_dc);
@@ -650,6 +700,27 @@ impl DetailState {
             let summary = err.summary(lang);
             draw_wrapped_centered_text(dc, &summary, &self.plot_rect, err_col, self.fonts.body);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_bottom_cards(
+        &mut self,
+        dc: HDC,
+        w: i32,
+        pad: i32,
+        vlayout: &DetailVerticalLayout,
+        cur_price: Option<f64>,
+        prev_close: Option<f64>,
+        pal: &ChartPalette,
+        dark: bool,
+    ) {
+        let dpi = self.dpi();
+        let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+        let ChartPalette {
+            card_bg,
+            card_border,
+            ..
+        } = *pal;
 
         // ─── 3. 底部詳情卡片（指數模式隱藏持股區塊，當日行情展開為全寬緊湊列） ───
         let cards_top = vlayout.cards_top;
@@ -662,7 +733,7 @@ impl DetailState {
                 bottom: cards_bot,
             };
             draw_round_card(dc, &full_card, sc(10), card_bg, card_border);
-            self.paint_market_card(dc, &full_card, cur_price, prev_close, &pal);
+            self.paint_market_card(dc, &full_card, cur_price, prev_close, pal);
         } else {
             let gap = sc(10);
             let half_w = (w - pad * 2 - gap) / 2;
@@ -675,7 +746,7 @@ impl DetailState {
                 bottom: cards_bot,
             };
             draw_round_card(dc, &left_card, sc(10), card_bg, card_border);
-            self.paint_market_card(dc, &left_card, cur_price, prev_close, &pal);
+            self.paint_market_card(dc, &left_card, cur_price, prev_close, pal);
 
             // 右卡：持股與損益
             let right_card = RECT {
@@ -685,8 +756,21 @@ impl DetailState {
                 bottom: cards_bot,
             };
             draw_round_card(dc, &right_card, sc(10), card_bg, card_border);
-            self.paint_position_card(dc, &right_card, cur_price, &pal, dark);
+            self.paint_position_card(dc, &right_card, cur_price, pal, dark);
         }
+    }
+
+    fn paint_footer(
+        &self,
+        dc: HDC,
+        w: i32,
+        pad: i32,
+        vlayout: &DetailVerticalLayout,
+        pal: &ChartPalette,
+    ) {
+        let lang = self.lang();
+        let dpi = self.dpi();
+        let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
 
         // ─── 4. 底部狀態列 ───
         let foot_top = vlayout.foot_top;
@@ -710,7 +794,7 @@ impl DetailState {
             dc,
             &src_text,
             &foot_l_rc,
-            text_dim,
+            pal.text_dim,
             self.fonts.small,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -724,13 +808,17 @@ impl DetailState {
             dc,
             esc_txt,
             &foot_r_rc,
-            text_dim,
+            pal.text_dim,
             self.fonts.small,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
+    }
 
+    fn paint_kv_tooltip(&self, dc: HDC, w: i32, h: i32, pad: i32, pal: &ChartPalette, dark: bool) {
         // ─── 5. 滑鼠懸停完整數值 Tooltip（繪於所有卡片與圖表之上） ───
         if let Some((ref anchor, ref tip_text)) = self.hover_kv_tooltip {
+            let dpi = self.dpi();
+            let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
             let tip_pad_x = sc(10);
             let raw_tip_w = measure_text_width_gdi(dc, tip_text, self.fonts.small) + tip_pad_x * 2;
             let max_tip_w = (w - pad * 2).max(sc(60));
@@ -771,17 +859,10 @@ impl DetailState {
                 dc,
                 tip_text,
                 &tip_text_rc,
-                text_primary,
+                pal.text_primary,
                 self.fonts.small,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
-        }
-
-        // 輸出雙緩衝至視窗
-        if !self.backbuf.dc().is_null() {
-            unsafe {
-                BitBlt(hdc, 0, 0, w, h, self.backbuf.dc(), 0, 0, SRCCOPY);
-            }
         }
     }
 
