@@ -444,6 +444,38 @@ impl WorkerState {
         }
     }
 
+    fn force_market_poll(&self, market: Market) -> bool {
+        let (initial_done, indices_attempted) = match market {
+            Market::Tw => (self.tw_initial_done, self.tw_indices_attempted),
+            Market::Us => (self.us_initial_done, self.us_indices_attempted),
+        };
+        !initial_done
+            || (self.config.show_market_indices && !indices_attempted)
+            || !self.config.smart_market_hours
+    }
+
+    fn settle_skipped_stock_poll(
+        &mut self,
+        market: Market,
+        evt_tx: &Sender<WorkerEvent>,
+        wake_ui: &impl Fn(),
+    ) {
+        if self.last_emitted_status.is_some() {
+            return;
+        }
+        let has_items = self.config.watchlist.iter().any(|s| s.market == market);
+        let want_indices = self.config.show_market_indices;
+        let is_open = self
+            .periods_snapshot()
+            .phase_for(market, self.config.include_us_extended, Utc::now())
+            .is_open();
+        if self.config.smart_market_hours && !is_open && (has_items || want_indices) {
+            self.emit_idle_closed(evt_tx, wake_ui);
+        } else {
+            self.emit_updated_if_changed(evt_tx, wake_ui);
+        }
+    }
+
     fn emit_idle_closed(&mut self, evt_tx: &Sender<WorkerEvent>, wake_ui: &impl Fn()) {
         if self.last_emitted_status != Some(WorkerStatus::IdleClosed) {
             self.last_emitted_status = Some(WorkerStatus::IdleClosed);
@@ -746,13 +778,13 @@ fn poll_tw_market(
     state: &mut WorkerState,
     calendar_tw_open: bool,
 ) -> ControlFlow<()> {
-    let tw_needs_indices = state.tw_needs_indices();
     let tw_init_done = state.current_init_done();
     if !state.should_poll(
         tw_init_done,
         state.last_tw_fetch,
         state.tw_consecutive_errors,
     ) {
+        state.settle_skipped_stock_poll(Market::Tw, ctx.evt_tx, &ctx.wake_ui);
         return ControlFlow::Continue(());
     }
 
@@ -773,7 +805,7 @@ fn poll_tw_market(
         now_utc,
     )
     .is_open();
-    let force_tw = !state.tw_initial_done || tw_needs_indices || !state.config.smart_market_hours;
+    let force_tw = state.force_market_poll(Market::Tw);
     let has_tw = state
         .config
         .watchlist
@@ -875,13 +907,13 @@ fn poll_us_market(
     state: &mut WorkerState,
     calendar_us_open: bool,
 ) -> ControlFlow<()> {
-    let us_needs_indices = state.us_needs_indices();
     let us_init_done = state.current_init_done();
     if !state.should_poll(
         us_init_done,
         state.last_us_fetch,
         state.us_consecutive_errors,
     ) {
+        state.settle_skipped_stock_poll(Market::Us, ctx.evt_tx, &ctx.wake_ui);
         return ControlFlow::Continue(());
     }
 
@@ -906,7 +938,7 @@ fn poll_us_market(
         MarketPhase::Closed => UsPhase::Closed,
     };
     let us_active_now = us_phase_now != UsPhase::Closed;
-    let force_us = !state.us_initial_done || us_needs_indices || !state.config.smart_market_hours;
+    let force_us = state.force_market_poll(Market::Us);
     let has_us = state
         .config
         .watchlist
@@ -1064,6 +1096,9 @@ fn poll_fx_market(ctx: &WorkerCtx<'_>, state: &mut WorkerState) -> ControlFlow<(
         state.last_fx_fetch,
         state.fx_consecutive_errors,
     ) {
+        if state.last_emitted_status.is_none() {
+            state.emit_updated_if_changed(ctx.evt_tx, &ctx.wake_ui);
+        }
         return ControlFlow::Continue(());
     }
 
@@ -2298,5 +2333,305 @@ mod tests {
         drop(cmd_tx);
         assert!(!st.drain_pending(&cmd_rx, &shutdown));
         assert!(shutdown.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn m1_switch_back_within_10s_settles_updating_status_for_all_tabs() {
+        use crate::config::RefreshMode;
+
+        let agent = build_agent();
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
+        let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let shutdown = AtomicBool::new(false);
+        let wakes = std::sync::atomic::AtomicUsize::new(0);
+        let wake = || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        };
+        let ctx = WorkerCtx {
+            agent: &agent,
+            cmd_rx: &cmd_rx,
+            evt_tx: &evt_tx,
+            shutdown: &shutdown,
+            wake_ui: &wake,
+        };
+
+        let now_ts = Utc::now().timestamp();
+        let closed_tp = TradingPeriod {
+            reg_start: now_ts - 7200,
+            reg_end: now_ts - 3600,
+            ..TradingPeriod::default()
+        };
+        let open_tp = TradingPeriod {
+            reg_start: now_ts - 600,
+            reg_end: now_ts + 3600,
+            ..TradingPeriod::default()
+        };
+
+        let mut cfg = AppConfig {
+            market_filter: MarketFilter::TwOnly,
+            refresh_mode: RefreshMode::Manual,
+            smart_market_hours: true,
+            show_market_indices: false,
+            watchlist: vec![
+                StockItem {
+                    symbol: "2330".into(),
+                    name: "台積電".into(),
+                    market: Market::Tw,
+                    shares: 0.0,
+                    avg_cost: 0.0,
+                },
+                StockItem {
+                    symbol: "NVDA".into(),
+                    name: "NVIDIA".into(),
+                    market: Market::Us,
+                    shares: 0.0,
+                    avg_cost: 0.0,
+                },
+            ],
+            fx_watchlist: vec![FxPair::new("USD", "TWD")],
+            ..Default::default()
+        };
+
+        let mut st = WorkerState::new(cfg.clone());
+        st.tw_initial_done = true;
+        st.last_tw_fetch = Some(Instant::now());
+        st.tw_period = Some(closed_tp);
+        st.last_tw_probe_utc = Some(now_ts);
+        st.last_emitted_status = Some(WorkerStatus::IdleClosed);
+
+        // 切至美股分頁後觸發 Updating，接著於 10 秒內切回台股（不重置 tw_initial_done）
+        cfg.market_filter = MarketFilter::UsOnly;
+        assert!(st.apply_command(WorkerCommand::UpdateConfig(cfg.clone())));
+        st.emit_updating(&evt_tx, &wake);
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Status(WorkerStatus::Updating))
+        ));
+
+        cfg.market_filter = MarketFilter::TwOnly;
+        assert!(st.apply_command(WorkerCommand::UpdateConfig(cfg.clone())));
+        assert!(st.tw_initial_done);
+        assert!(st.last_emitted_status.is_none());
+
+        // 台股休市 + smart_market_hours + 有自選：應補發 IdleClosed 避免卡在 Updating
+        assert!(matches!(
+            poll_tw_market(&ctx, &mut st, false),
+            ControlFlow::Continue(())
+        ));
+        assert_eq!(st.last_emitted_status, Some(WorkerStatus::IdleClosed));
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Status(WorkerStatus::IdleClosed))
+        ));
+
+        // 已有收斂狀態時不再重複發送
+        let wake_before = wakes.load(Ordering::Relaxed);
+        assert!(matches!(
+            poll_tw_market(&ctx, &mut st, false),
+            ControlFlow::Continue(())
+        ));
+        assert_eq!(wakes.load(Ordering::Relaxed), wake_before);
+        assert!(evt_rx.try_recv().is_err());
+
+        // 台股開盤時應補發 Updated
+        st.tw_period = Some(open_tp);
+        st.last_emitted_status = None;
+        assert!(matches!(
+            poll_tw_market(&ctx, &mut st, true),
+            ControlFlow::Continue(())
+        ));
+        assert_eq!(st.last_emitted_status, Some(WorkerStatus::Updated));
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Status(WorkerStatus::Updated))
+        ));
+
+        // 台股休市但關閉智慧省電時應補發 Updated
+        st.tw_period = Some(closed_tp);
+        st.config.smart_market_hours = false;
+        st.last_emitted_status = None;
+        assert!(matches!(
+            poll_tw_market(&ctx, &mut st, false),
+            ControlFlow::Continue(())
+        ));
+        assert_eq!(st.last_emitted_status, Some(WorkerStatus::Updated));
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Status(WorkerStatus::Updated))
+        ));
+
+        // 美股分頁：10 秒內切回，休市時補發 IdleClosed、開盤時補發 Updated
+        st.config.smart_market_hours = true;
+        st.us_initial_done = true;
+        st.last_us_fetch = Some(Instant::now());
+        st.us_period = Some(closed_tp);
+        st.last_us_probe_utc = Some(now_ts);
+        cfg.market_filter = MarketFilter::UsOnly;
+        assert!(st.apply_command(WorkerCommand::UpdateConfig(cfg.clone())));
+        assert!(st.us_initial_done);
+        assert!(st.last_emitted_status.is_none());
+        assert!(matches!(
+            poll_us_market(&ctx, &mut st, false),
+            ControlFlow::Continue(())
+        ));
+        assert_eq!(st.last_emitted_status, Some(WorkerStatus::IdleClosed));
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Status(WorkerStatus::IdleClosed))
+        ));
+
+        st.us_period = Some(open_tp);
+        st.last_emitted_status = None;
+        assert!(matches!(
+            poll_us_market(&ctx, &mut st, true),
+            ControlFlow::Continue(())
+        ));
+        assert_eq!(st.last_emitted_status, Some(WorkerStatus::Updated));
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Status(WorkerStatus::Updated))
+        ));
+
+        // 外匯分頁：10 秒內切回時補發 Updated
+        st.fx_initial_done = true;
+        st.last_fx_fetch = Some(Instant::now());
+        cfg.market_filter = MarketFilter::FxOnly;
+        assert!(st.apply_command(WorkerCommand::UpdateConfig(cfg)));
+        assert!(st.fx_initial_done);
+        assert!(st.last_emitted_status.is_none());
+        assert!(matches!(
+            poll_fx_market(&ctx, &mut st),
+            ControlFlow::Continue(())
+        ));
+        assert_eq!(st.last_emitted_status, Some(WorkerStatus::Updated));
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Status(WorkerStatus::Updated))
+        ));
+        assert!(evt_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn m3_indices_failure_after_attempt_respects_smart_market_hours_when_closed() {
+        use crate::config::RefreshMode;
+
+        let agent = build_agent();
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
+        let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let shutdown = AtomicBool::new(false);
+        let wake = || {};
+        let ctx = WorkerCtx {
+            agent: &agent,
+            cmd_rx: &cmd_rx,
+            evt_tx: &evt_tx,
+            shutdown: &shutdown,
+            wake_ui: &wake,
+        };
+
+        let now_ts = Utc::now().timestamp();
+        let closed_tp = TradingPeriod {
+            reg_start: now_ts - 7200,
+            reg_end: now_ts - 3600,
+            ..TradingPeriod::default()
+        };
+
+        // 1. 台股：個股成功但大盤指數全敗（tw_indices_attempted = true, tw_indices_initial_done = false）
+        let tw_cfg = AppConfig {
+            market_filter: MarketFilter::TwOnly,
+            refresh_mode: RefreshMode::Balanced15s,
+            smart_market_hours: true,
+            show_market_indices: true,
+            watchlist: vec![StockItem {
+                symbol: "2330".into(),
+                name: "台積電".into(),
+                market: Market::Tw,
+                shares: 0.0,
+                avg_cost: 0.0,
+            }],
+            ..Default::default()
+        };
+        let mut tw_st = WorkerState::new(tw_cfg);
+        tw_st.tw_initial_done = true;
+        assert!(tw_st.force_market_poll(Market::Tw));
+
+        tw_st.tw_indices_initial_done = false;
+        tw_st.tw_indices_attempted = true;
+        tw_st.tw_consecutive_errors = 0;
+        tw_st.last_tw_fetch = None;
+        tw_st.tw_period = Some(closed_tp);
+        tw_st.last_tw_probe = Some(Instant::now());
+        tw_st.last_tw_probe_utc = Some(now_ts);
+        assert!(!tw_st.force_market_poll(Market::Tw));
+
+        assert!(matches!(
+            poll_tw_market(&ctx, &mut tw_st, false),
+            ControlFlow::Continue(())
+        ));
+        assert_eq!(tw_st.last_emitted_status, Some(WorkerStatus::IdleClosed));
+        assert!(tw_st.last_tw_fetch.is_some());
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Status(WorkerStatus::IdleClosed))
+        ));
+        assert!(evt_rx.try_recv().is_err());
+
+        // ForceRefresh 應重置 attempted 並允許重試
+        assert!(tw_st.apply_command(WorkerCommand::ForceRefresh));
+        assert!(!tw_st.tw_indices_attempted);
+        assert!(tw_st.force_market_poll(Market::Tw));
+
+        // 2. 美股：個股成功但大盤指數全敗（us_indices_attempted = true, us_indices_initial_done = false）
+        let mut us_cfg = AppConfig {
+            market_filter: MarketFilter::UsOnly,
+            refresh_mode: RefreshMode::Balanced15s,
+            smart_market_hours: true,
+            show_market_indices: true,
+            watchlist: vec![StockItem {
+                symbol: "NVDA".into(),
+                name: "NVIDIA".into(),
+                market: Market::Us,
+                shares: 0.0,
+                avg_cost: 0.0,
+            }],
+            ..Default::default()
+        };
+        let mut us_st = WorkerState::new(us_cfg.clone());
+        us_st.us_initial_done = true;
+        assert!(us_st.force_market_poll(Market::Us));
+
+        us_st.us_indices_initial_done = false;
+        us_st.us_indices_attempted = true;
+        us_st.us_consecutive_errors = 0;
+        us_st.last_us_fetch = None;
+        us_st.us_period = Some(closed_tp);
+        us_st.last_us_probe = Some(Instant::now());
+        us_st.last_us_probe_utc = Some(now_ts);
+        assert!(!us_st.force_market_poll(Market::Us));
+
+        assert!(matches!(
+            poll_us_market(&ctx, &mut us_st, false),
+            ControlFlow::Continue(())
+        ));
+        assert_eq!(us_st.last_emitted_status, Some(WorkerStatus::IdleClosed));
+        assert!(us_st.last_us_fetch.is_some());
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Status(WorkerStatus::IdleClosed))
+        ));
+        assert!(evt_rx.try_recv().is_err());
+
+        // 重切大盤開關應重置 attempted 並允許重試
+        us_cfg.show_market_indices = false;
+        assert!(us_st.apply_command(WorkerCommand::UpdateConfig(us_cfg.clone())));
+        us_cfg.show_market_indices = true;
+        assert!(us_st.apply_command(WorkerCommand::UpdateConfig(us_cfg)));
+        assert!(!us_st.us_indices_attempted);
+        assert!(us_st.force_market_poll(Market::Us));
+
+        // 關閉智慧省電時仍強制輪詢
+        us_st.us_initial_done = true;
+        us_st.us_indices_attempted = true;
+        us_st.config.smart_market_hours = false;
+        assert!(us_st.force_market_poll(Market::Us));
     }
 }

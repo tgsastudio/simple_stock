@@ -429,10 +429,9 @@ where
             GWLP_USERDATA,
             (&*state as *const AddFxState<'_>) as isize,
         );
-        SetFocus(cb_base);
     }
 
-    run_modal_loop(parent, dlg, &state.done);
+    run_modal_loop(parent, dlg, cb_base, &state.done);
     state.theme.destroy();
     unsafe {
         DeleteObject(font as _);
@@ -974,11 +973,8 @@ pub fn open_fx_converter_dialog(
         );
     }
     recalc_fx_converter(dlg, &state, true);
-    unsafe {
-        SetFocus(ed_amt1);
-    }
 
-    run_modal_loop(parent, dlg, &state.done);
+    run_modal_loop(parent, dlg, ed_amt1, &state.done);
     state.theme.destroy();
     unsafe {
         DeleteObject(font as _);

@@ -204,6 +204,51 @@ fn format_pnl_variant(
     format!("{alert_prefix}{label_prefix}{p_sign}{amt} ({p_sign}{disp_pct:.2}%)")
 }
 
+/// 選擇總收益摘要列的三階顯示文字：
+/// 1. 完整千分位數字 + 標籤
+/// 2. 精簡金額（萬/億/K/M）+ 標籤
+/// 3. 極窄寬度下省略左側標籤，保留幣別、精簡金額與報酬率不被截斷
+pub(super) fn select_summary_bar_text(
+    dc: HDC,
+    fonts: &FontSet,
+    lang: Lang,
+    market: Market,
+    profit: f64,
+    pct: f64,
+    avail_w: i32,
+) -> String {
+    let (cur_code, dec) = match market {
+        Market::Tw => ("TWD", 0),
+        Market::Us => ("USD", 2),
+    };
+    let pct = norm_zero_pct(pct);
+    let sign = crate::win32_util::price_change_sign(profit);
+    let fits = |s: &str| {
+        measure_text_width_gdi(dc, s, fonts.small) <= avail_w
+            || measure_text_width_gdi(dc, s, fonts.xs) <= avail_w
+    };
+
+    let full_txt = format!(
+        "{}  |  {cur_code} {sign}{} ({sign}{pct:.2}%)",
+        lang.label_total_pnl(),
+        format_number(profit, dec)
+    );
+    if fits(&full_txt) {
+        return full_txt;
+    }
+
+    let compact_amt = format_compact_amount(profit, lang);
+    let compact_labeled = format!(
+        "{}  |  {cur_code} {sign}{compact_amt} ({sign}{pct:.2}%)",
+        lang.label_total_pnl()
+    );
+    if fits(&compact_labeled) {
+        return compact_labeled;
+    }
+
+    format!("{cur_code} {sign}{compact_amt} ({sign}{pct:.2}%)")
+}
+
 impl AppState {
     /// 雙緩衝 GDI 畫面主繪製函式（配色與間距精準對齊原 egui 介面）
     pub(super) fn paint(&mut self) {
@@ -1433,17 +1478,6 @@ impl AppState {
                 } else {
                     rgb(146, 92, 6)
                 };
-                let (cur_code, dec) = match active_market {
-                    Market::Tw => ("TWD", 0),
-                    Market::Us => ("USD", 2),
-                };
-                let pct = norm_zero_pct(pct);
-                let sign = crate::win32_util::price_change_sign(p);
-                let summary_txt = format!(
-                    "{}  |  {cur_code} {sign}{} ({sign}{pct:.2}%)",
-                    lang.label_total_pnl(),
-                    format_number(p, dec)
-                );
                 let txt_r = RECT {
                     left: sum_r.left + self.sc(8),
                     top: sum_r.top,
@@ -1451,18 +1485,15 @@ impl AppState {
                     bottom: sum_r.bottom,
                 };
                 let avail_w = (txt_r.right - txt_r.left).max(0);
-                let fits_normal = measure_text_width_gdi(mem_dc, &summary_txt, self.fonts.small)
-                    <= avail_w
-                    || measure_text_width_gdi(mem_dc, &summary_txt, self.fonts.xs) <= avail_w;
-                let draw_txt = if fits_normal {
-                    summary_txt
-                } else {
-                    format!(
-                        "{}  |  {cur_code} {sign}{} ({sign}{pct:.2}%)",
-                        lang.label_total_pnl(),
-                        format_compact_amount(p, lang)
-                    )
-                };
+                let draw_txt = select_summary_bar_text(
+                    mem_dc,
+                    &self.fonts,
+                    lang,
+                    active_market,
+                    p,
+                    pct,
+                    avail_w,
+                );
                 draw_text_fit(
                     mem_dc,
                     &draw_txt,

@@ -871,36 +871,35 @@ fn main_window_narrow_layouts_fit_across_dpi_and_langs() {
                     );
                 }
 
-                // 2.5 總收益摘要列（label_total_pnl + 金額）與底部狀態列（狀態文案 / 錯誤入口 / hint_keyboard）
+                // 2.5 總收益摘要列（label_total_pnl + 金額，含第三階無標籤回退）與底部狀態列（狀態文案 / 錯誤入口 / hint_keyboard）
                 for (mode_name, win_w) in [("Floating260", 260), ("Standard300", 300)] {
                     let sum_avail_w = sc(win_w) - pad * 2 - sc(16);
-                    for (market, cur_code, dec, profit, pct) in [
-                        (Market::Tw, "TWD", 0, 12_345_678.0, 123.45),
-                        (Market::Us, "USD", 2, -12_345_678.0, -45.67),
+                    for (market, profit, pct) in [
+                        (Market::Tw, 12_345_678.0, 123.45),
+                        (Market::Us, -12_345_678.0, -45.67),
+                        (Market::Tw, -123_456_789.0, -100.0),
+                        (Market::Us, -123_456_789.0, -100.0),
                     ] {
                         let sign = price_change_sign(profit);
                         let p = norm_zero_pct(pct);
-                        let summary_txt = format!(
-                            "{}  |  {cur_code} {sign}{} ({sign}{p:.2}%)",
-                            lang.label_total_pnl(),
-                            format_number(profit, dec)
+                        let draw_txt = paint::select_summary_bar_text(
+                            dc,
+                            &fonts,
+                            lang,
+                            market,
+                            profit,
+                            pct,
+                            sum_avail_w,
                         );
-                        let fits_normal = measure_text_width_gdi(dc, &summary_txt, fonts.small)
-                            <= sum_avail_w
-                            || measure_text_width_gdi(dc, &summary_txt, fonts.xs) <= sum_avail_w;
-                        let draw_txt = if fits_normal {
-                            summary_txt
-                        } else {
-                            format!(
-                                "{}  |  {cur_code} {sign}{} ({sign}{p:.2}%)",
-                                lang.label_total_pnl(),
-                                format_compact_amount(profit, lang)
-                            )
-                        };
                         let sum_w = measure_text_width_gdi(dc, &draw_txt, fonts.xs);
                         assert!(
                             sum_w <= sum_avail_w,
                             "{mode_name} summary bar ({market:?}) '{draw_txt}' overflow @ {dpi}dpi {lang:?}: {sum_w} > {sum_avail_w}"
+                        );
+                        let pct_suffix = format!("({sign}{p:.2}%)");
+                        assert!(
+                            draw_txt.ends_with(&pct_suffix),
+                            "{mode_name} summary bar ({market:?}) '{draw_txt}' missing return pct '{pct_suffix}' @ {dpi}dpi {lang:?}"
                         );
                     }
 
@@ -1108,6 +1107,94 @@ fn main_window_narrow_layouts_fit_across_dpi_and_langs() {
                             <= std480_fx_name_avail,
                         "Standard480 FX longest pair '{longest_pair}' clipped @ {dpi}dpi {lang:?}: avail={std480_fx_name_avail}"
                     );
+                }
+
+                fonts.destroy();
+            }
+        }
+
+        DeleteDC(dc);
+        ReleaseDC(ptr::null_mut(), screen_dc);
+    }
+}
+
+#[test]
+fn summary_bar_text_three_tier_fallback_across_dpi_and_langs() {
+    use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC};
+
+    unsafe {
+        let screen_dc = GetDC(ptr::null_mut());
+        let dc = CreateCompatibleDC(screen_dc);
+        assert!(!dc.is_null());
+
+        let langs = [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja];
+        let dpis = [96u32, 120, 144, 168, 192, 240, 288];
+        let profit = -123_456_789.0;
+        let pct = -100.0;
+
+        for &dpi in &dpis {
+            let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+            let floating_avail_w = sc(260) - sc(10) * 2 - sc(16);
+
+            for &lang in &langs {
+                let mut fonts = FontSet::new(dpi, lang);
+                let compact_amt = format_compact_amount(profit, lang);
+
+                for (market, cur_code, dec) in [(Market::Tw, "TWD", 0), (Market::Us, "USD", 2)] {
+                    // 1. Floating260 大額損益不可超出可用寬度且報酬率不得截斷
+                    let float_txt = paint::select_summary_bar_text(
+                        dc,
+                        &fonts,
+                        lang,
+                        market,
+                        profit,
+                        pct,
+                        floating_avail_w,
+                    );
+                    assert!(
+                        measure_text_width_gdi(dc, &float_txt, fonts.xs) <= floating_avail_w,
+                        "Floating260 summary bar overflow @ {dpi}dpi {lang:?} {market:?}: '{float_txt}'"
+                    );
+                    assert!(
+                        float_txt.ends_with("(-100.00%)"),
+                        "Floating260 summary bar missing return pct @ {dpi}dpi {lang:?} {market:?}: '{float_txt}'"
+                    );
+
+                    // 2. 驗證三階回退精確切換：完整 -> 精簡含標籤 -> 精簡省略左側標籤
+                    let tier1_expected = format!(
+                        "{}  |  {cur_code} {} (-100.00%)",
+                        lang.label_total_pnl(),
+                        format_number(profit, dec)
+                    );
+                    let tier2_expected = format!(
+                        "{}  |  {cur_code} {compact_amt} (-100.00%)",
+                        lang.label_total_pnl()
+                    );
+                    let tier3_expected = format!("{cur_code} {compact_amt} (-100.00%)");
+
+                    let w_tier1 = measure_text_width_gdi(dc, &tier1_expected, fonts.small);
+                    assert_eq!(
+                        paint::select_summary_bar_text(
+                            dc, &fonts, lang, market, profit, pct, w_tier1
+                        ),
+                        tier1_expected
+                    );
+
+                    let w_tier2 = measure_text_width_gdi(dc, &tier2_expected, fonts.xs);
+                    assert_eq!(
+                        paint::select_summary_bar_text(
+                            dc, &fonts, lang, market, profit, pct, w_tier2
+                        ),
+                        tier2_expected
+                    );
+
+                    let w_tier3 = measure_text_width_gdi(dc, &tier3_expected, fonts.xs);
+                    assert!(w_tier3 < w_tier2);
+                    let got_tier3 = paint::select_summary_bar_text(
+                        dc, &fonts, lang, market, profit, pct, w_tier3,
+                    );
+                    assert_eq!(got_tier3, tier3_expected);
+                    assert!(!got_tier3.contains(lang.label_total_pnl()));
                 }
 
                 fonts.destroy();

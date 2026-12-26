@@ -227,30 +227,39 @@ if (Get-Process -Name simple_stock -ErrorAction SilentlyContinue) {
 $exe = Join-Path $PSScriptRoot "..\target\release\simple_stock.exe"
 $cfgPath = "$env:APPDATA\tgsastudio\simple_stock\config\config.dat"
 $cfgDir = Split-Path $cfgPath -Parent
-$preExistingBaks = @(Get-ChildItem "$cfgDir\config.dat*.bak" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+$preExistingBaks = @()
 $backupPath = "$env:TEMP\stock_tw_config_e2e_backup.dat"
 $hadBackup = $false
-if (Test-Path $cfgPath) {
-    Copy-Item $cfgPath $backupPath -Force
-    $hadBackup = $true
-    Remove-Item $cfgPath -Force
-}
+$cfgPrepared = $false
 
 $runRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $runRegName = "Stock TW"
 $origAutoStart = $null
 $hadOrigAutoStart = $false
-try {
-    $regProps = Get-ItemProperty -Path $runRegPath -Name $runRegName -ErrorAction SilentlyContinue
-    if ($null -ne $regProps -and $null -ne $regProps.$runRegName) {
-        $origAutoStart = $regProps.$runRegName
-        $hadOrigAutoStart = $true
-        Remove-ItemProperty -Path $runRegPath -Name $runRegName -ErrorAction SilentlyContinue
-    }
-} catch {}
+$regBackedUp = $false
 
 $proc = $null
 try {
+    $preExistingBaks = @(Get-ChildItem "$cfgDir\config.dat*.bak" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+    if ((Test-Path $backupPath) -and -not (Test-Path $cfgPath)) {
+        throw "FAIL: Orphaned E2E backup found at '$backupPath' while '$cfgPath' is missing! Please restore '$cfgPath' from '$backupPath' manually before re-running E2E tests."
+    }
+    if (Test-Path $cfgPath) {
+        Copy-Item $cfgPath $backupPath -Force
+        $hadBackup = $true
+        Remove-Item $cfgPath -Force
+    }
+    $cfgPrepared = $true
+
+    try {
+        $regProps = Get-ItemProperty -Path $runRegPath -Name $runRegName -ErrorAction SilentlyContinue
+        if ($null -ne $regProps -and $null -ne $regProps.$runRegName) {
+            $origAutoStart = $regProps.$runRegName
+            $hadOrigAutoStart = $true
+            Remove-ItemProperty -Path $runRegPath -Name $runRegName -ErrorAction SilentlyContinue
+        }
+    } catch {}
+    $regBackedUp = $true
     # 1. 全新啟動（預設 Standard 模式）
     $proc = Start-Process $exe -PassThru
     $main = Wait-Window "StockTW_MainWindow_v2" 6000 -ProcessId $proc.Id
@@ -1130,23 +1139,28 @@ finally {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     }
     Get-Process -Name simple_stock -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    if (Test-Path $cfgPath) {
-        try { (Get-Item $cfgPath).IsReadOnly = $false } catch {}
-    }
     if ($hadBackup -and (Test-Path $backupPath)) {
+        if (Test-Path $cfgPath) {
+            try { (Get-Item $cfgPath).IsReadOnly = $false } catch {}
+        }
         Copy-Item $backupPath $cfgPath -Force
         Remove-Item $backupPath -Force -ErrorAction SilentlyContinue
-    } elseif (-not $hadBackup -and (Test-Path $cfgPath)) {
+    } elseif ($cfgPrepared -and -not $hadBackup -and (Test-Path $cfgPath)) {
+        try { (Get-Item $cfgPath).IsReadOnly = $false } catch {}
         Remove-Item $cfgPath -Force -ErrorAction SilentlyContinue
     }
-    Get-ChildItem "$cfgDir\config.dat*.bak" -ErrorAction SilentlyContinue | Where-Object {
-        $preExistingBaks -notcontains $_.FullName
-    } | Remove-Item -Force -ErrorAction SilentlyContinue
-    try {
-        if ($hadOrigAutoStart) {
-            Set-ItemProperty -Path $runRegPath -Name $runRegName -Value $origAutoStart -ErrorAction SilentlyContinue
-        } else {
-            Remove-ItemProperty -Path $runRegPath -Name $runRegName -ErrorAction SilentlyContinue
-        }
-    } catch {}
+    if ($cfgPrepared) {
+        Get-ChildItem "$cfgDir\config.dat*.bak" -ErrorAction SilentlyContinue | Where-Object {
+            $preExistingBaks -notcontains $_.FullName
+        } | Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+    if ($regBackedUp) {
+        try {
+            if ($hadOrigAutoStart) {
+                Set-ItemProperty -Path $runRegPath -Name $runRegName -Value $origAutoStart -ErrorAction SilentlyContinue
+            } else {
+                Remove-ItemProperty -Path $runRegPath -Name $runRegName -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
 }

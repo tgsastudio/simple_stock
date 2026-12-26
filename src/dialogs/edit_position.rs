@@ -539,10 +539,9 @@ where
             GWLP_USERDATA,
             (&*state as *const EditPosState<'_>) as isize,
         );
-        SetFocus(ed_shares);
     }
 
-    run_modal_loop(parent, dlg, &state.done);
+    run_modal_loop(parent, dlg, ed_shares, &state.done);
     state.theme.destroy();
     unsafe {
         DeleteObject(font as _);

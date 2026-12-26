@@ -14,31 +14,47 @@ pub(super) fn is_valid_stock_symbol_format(sym: &str, market: Market) -> bool {
     }
 }
 
-/// 嚴格解析選填非負十進位數值（空白視為 0.0；非空白僅允許數字、千分位逗號與最多一個小數點）
+const MAX_POSITION_VALUE: f64 = 1e15;
+
+/// 嚴格解析非負十進位數值（拒絕空白、負數、科學記號、超界或非法千分位逗號；僅允許標準千分位逗號與最多一個小數點）
 pub(super) fn parse_optional_nonneg_decimal(raw: &str) -> Result<f64, ()> {
-    let clean = raw.trim().replace(',', "");
-    if clean.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(()); // 讓呼叫者顯示警告，禁止靜默 fallback 為 0
     }
-    let mut dot_count = 0u32;
-    let mut has_digit = false;
-    for ch in clean.chars() {
-        if ch.is_ascii_digit() {
-            has_digit = true;
-        } else if ch == '.' {
-            dot_count += 1;
-            if dot_count > 1 {
-                return Err(());
-            }
-        } else {
+    let mut parts = trimmed.split('.');
+    let int_part = parts.next().ok_or(())?;
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        return Err(());
+    }
+    if int_part.contains(',') {
+        let mut groups = int_part.split(',');
+        let first = groups.next().ok_or(())?;
+        if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
             return Err(());
         }
+        for g in groups {
+            if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+        }
+    } else if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
     }
-    if !has_digit {
+    if let Some(frac) = frac_part
+        && !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(());
+    }
+    let clean = trimmed.replace(',', "");
+    if !clean.bytes().any(|b| b.is_ascii_digit()) {
         return Err(());
     }
     match clean.parse::<f64>() {
-        Ok(v) if v.is_finite() && v >= 0.0 => Ok(if v == 0.0 { 0.0 } else { v }),
+        Ok(v) if v.is_finite() && (0.0..=MAX_POSITION_VALUE).contains(&v) => {
+            Ok(if v == 0.0 { 0.0 } else { v })
+        }
         _ => Err(()),
     }
 }
@@ -64,6 +80,10 @@ pub(super) fn parse_and_validate_position_pair(
         return Err(PositionPairError::PartialPosition {
             zero_shares: shares == 0.0,
         });
+    }
+    let total = shares * cost;
+    if !total.is_finite() || total > MAX_POSITION_VALUE {
+        return Err(PositionPairError::InvalidCost);
     }
     Ok((shares, cost))
 }
@@ -104,7 +124,12 @@ mod tests {
         assert_eq!(parse_optional_nonneg_decimal("100"), Ok(100.0));
         assert_eq!(parse_optional_nonneg_decimal("12.345"), Ok(12.345));
         assert_eq!(parse_optional_nonneg_decimal("1,234.56"), Ok(1234.56));
+        assert_eq!(
+            parse_optional_nonneg_decimal("1,234,567.89"),
+            Ok(1_234_567.89)
+        );
         assert_eq!(parse_optional_nonneg_decimal(".5"), Ok(0.5));
+        assert_eq!(parse_optional_nonneg_decimal("1000000000000000"), Ok(1e15));
 
         assert!(parse_optional_nonneg_decimal("-1").is_err());
         assert!(parse_optional_nonneg_decimal("+10").is_err());
@@ -115,10 +140,18 @@ mod tests {
         assert!(parse_optional_nonneg_decimal("1e5").is_err());
         assert!(parse_optional_nonneg_decimal("NaN").is_err());
         assert!(parse_optional_nonneg_decimal("inf").is_err());
-        // 負零、尾端小數點與連續逗號邊界
+        // 負零、尾端小數點、非法逗號與上界邊界
         assert!(parse_optional_nonneg_decimal("-0").is_err());
         assert_eq!(parse_optional_nonneg_decimal("10."), Ok(10.0));
-        assert_eq!(parse_optional_nonneg_decimal("1,,000"), Ok(1000.0));
+        assert!(parse_optional_nonneg_decimal("1,,000").is_err());
+        assert!(parse_optional_nonneg_decimal("12,34").is_err());
+        assert!(parse_optional_nonneg_decimal("1,23").is_err());
+        assert!(parse_optional_nonneg_decimal(",100").is_err());
+        assert!(parse_optional_nonneg_decimal("10.1,2").is_err());
+        assert!(parse_optional_nonneg_decimal("1,000,").is_err());
+        assert!(parse_optional_nonneg_decimal("1234,567").is_err());
+        assert!(parse_optional_nonneg_decimal("1000000000000001").is_err());
+        assert!(parse_optional_nonneg_decimal("999999999999999999999").is_err());
     }
 
     #[test]
@@ -227,6 +260,23 @@ mod tests {
         assert_eq!(
             parse_and_validate_position_pair("abc", "xyz"),
             Err(PositionPairError::InvalidShares)
+        );
+        // 乘積與單欄超過 MAX_POSITION_VALUE (1e15) 邊界
+        assert_eq!(
+            parse_and_validate_position_pair("100000000", "10000000"),
+            Ok((1e8, 1e7))
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("100000000", "100000000"),
+            Err(PositionPairError::InvalidCost)
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("1000000000000001", "1"),
+            Err(PositionPairError::InvalidShares)
+        );
+        assert_eq!(
+            parse_and_validate_position_pair("1", "1000000000000001"),
+            Err(PositionPairError::InvalidCost)
         );
     }
 

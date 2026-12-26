@@ -7,3 +7,5 @@
 Thumbs.db
 config.json
 config.dat
+*_check.txt
+*_output.txt

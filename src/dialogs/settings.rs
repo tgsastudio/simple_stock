@@ -536,6 +536,24 @@ enum LossAlertParseError {
     OutOfRange,
 }
 
+fn format_loss_alert_input(v: f64) -> String {
+    if !v.is_finite() || v <= 0.0 {
+        return "0".to_string();
+    }
+    let rounded = v.round();
+    if (v - rounded).abs() < 1e-6 {
+        format!("{}", rounded as i64)
+    } else {
+        let s = format!("{v:.6}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-0" {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
 fn parse_loss_alert_pct_detail(raw: &str) -> Result<f64, LossAlertParseError> {
     let trimmed = raw.trim();
     let trimmed = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
@@ -1302,14 +1320,7 @@ fn build_settings_tab_appearance(
         0,
         font,
     ));
-    let loss_init = if (cfg.loss_alert_pct - cfg.loss_alert_pct.round()).abs() < 1e-6 {
-        format!("{}", cfg.loss_alert_pct.round() as i32)
-    } else {
-        format!("{:.2}", cfg.loss_alert_pct)
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-    };
+    let loss_init = format_loss_alert_input(cfg.loss_alert_pct);
     ctrls.push(create_ctrl(
         dlg,
         dpi,
@@ -1836,10 +1847,9 @@ where
             GWLP_USERDATA,
             (&*state as *const SettingsState<'_>) as isize,
         );
-        SetFocus(cb_lang);
     }
 
-    run_modal_loop(parent, dlg, &state.done);
+    run_modal_loop(parent, dlg, cb_lang, &state.done);
     state.theme.destroy();
     unsafe {
         DeleteObject(font as _);
@@ -2195,5 +2205,44 @@ mod tests {
             parse_loss_alert_pct_detail(""),
             Err(LossAlertParseError::InvalidNumber)
         );
+    }
+
+    #[test]
+    fn loss_alert_high_precision_roundtrip_does_not_trigger_dirty_check() {
+        assert_eq!(format_loss_alert_input(7.0), "7");
+        assert_eq!(format_loss_alert_input(7.5), "7.5");
+        assert_eq!(format_loss_alert_input(7.125), "7.125");
+        assert_eq!(format_loss_alert_input(0.0), "0");
+        assert_eq!(format_loss_alert_input(100.0), "100");
+        assert_eq!(format_loss_alert_input(12.345678), "12.345678");
+
+        let init = AppConfig {
+            language: LanguageSetting::ZhTw,
+            color_scheme: ColorScheme::TwRedUp,
+            opacity: 0.85,
+            refresh_mode: RefreshMode::Balanced15s,
+            smart_market_hours: true,
+            pause_when_minimized: true,
+            include_us_extended: false,
+            dark_mode: true,
+            always_on_top: false,
+            loss_alert_pct: 7.125,
+            ..AppConfig::default()
+        };
+        let loss_init = format_loss_alert_input(init.loss_alert_pct);
+        let form = SettingsFormSnapshot {
+            lang_idx: 1,
+            color_idx: 0,
+            opacity_idx: 2,
+            refresh_idx: 1,
+            smart_market_hours: true,
+            pause_when_minimized: true,
+            include_us_extended: false,
+            dark_mode: true,
+            always_on_top: false,
+            autostart_checked: false,
+            loss_alert_raw: &loss_init,
+        };
+        assert!(!is_settings_form_dirty(&init, true, false, &form));
     }
 }

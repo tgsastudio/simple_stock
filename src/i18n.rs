@@ -1230,7 +1230,7 @@ impl Lang {
     }
 
     pub fn btn_refresh(self) -> &'static str {
-        l10n!(self, "重新整理", "重新整理", "Refresh", "再読み込み")
+        l10n!(self, "重新整理", "刷新", "Refresh", "再読み込み")
     }
 
     pub fn unsaved_changes_title(self) -> &'static str {

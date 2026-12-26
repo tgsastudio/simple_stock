@@ -697,6 +697,12 @@ impl AppState {
         }
     }
 
+    fn clear_hits_and_hover(&mut self) {
+        self.hits.clear();
+        self.hover_card = None;
+        self.hover_target = None;
+    }
+
     /// 結束拖曳排序狀態；若拖曳期間有實際調整順序，於此時一次性交易式存檔並同步（失敗則回滾）
     fn end_drag(&mut self) -> Option<(Lang, String)> {
         let was_dragging = self.dragging_idx.is_some() || self.dragging_fx_idx.is_some();
@@ -705,8 +711,12 @@ impl AppState {
         self.dragging_fx_idx = None;
         let err = if self.drag_dirty {
             self.drag_dirty = false;
-            self.try_save_and_sync_or_rollback(prev_cfg.unwrap_or_else(|| self.config.clone()))
-                .err()
+            let res =
+                self.try_save_and_sync_or_rollback(prev_cfg.unwrap_or_else(|| self.config.clone()));
+            if res.is_err() {
+                self.clear_hits_and_hover();
+            }
+            res.err()
         } else {
             None
         };
@@ -726,6 +736,7 @@ impl AppState {
         self.drag_dirty = false;
         if let Some(prev) = self.drag_prev_cfg.take() {
             self.config = prev;
+            self.clear_hits_and_hover();
         }
         self.repaint();
         true
@@ -1294,7 +1305,7 @@ fn switch_market_filter(cell: &RefCell<AppState>, f: MarketFilter) {
     st.hover_card = None;
     st.hover_target = None;
     st.hits.clear();
-    st.last_error = None;
+    clear_quote_error_on_refresh(&mut st.last_error);
     // 分頁切換後可見清單不同，清除鍵盤焦點
     st.kbd_focus = None;
     let needs_initial = match f {

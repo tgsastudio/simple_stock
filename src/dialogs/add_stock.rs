@@ -52,6 +52,7 @@ struct AddStockState<'a> {
     status_is_error: Cell<bool>,
     in_child_modal: Cell<bool>,
     pending_verify_msg: Cell<bool>,
+    pending_search_msg: Cell<bool>,
     done: AtomicBool,
     alive: Arc<AtomicBool>,
     save_fn: SaveItemFn<'a, StockItem>,
@@ -83,6 +84,9 @@ fn handle_add_stock_close_request(hwnd: HWND, st: &AddStockState<'_>) {
                 }
                 if st.pending_verify_msg.replace(false) {
                     PostMessageW(hwnd, WM_APP_DLG_ASYNC, 1, 0);
+                }
+                if st.pending_search_msg.replace(false) {
+                    PostMessageW(hwnd, WM_APP_DLG_ASYNC, 0, 0);
                 }
             }
             return;
@@ -320,6 +324,10 @@ unsafe extern "system" fn add_stock_wndproc(
                         }
                     }
                 }
+                return 0;
+            }
+            if st.in_child_modal.get() {
+                st.pending_search_msg.set(true);
                 return 0;
             }
             let mut search_disconnected = false;
@@ -905,6 +913,7 @@ where
         status_is_error: Cell::new(false),
         in_child_modal: Cell::new(false),
         pending_verify_msg: Cell::new(false),
+        pending_search_msg: Cell::new(false),
         done: AtomicBool::new(false),
         alive: Arc::new(AtomicBool::new(true)),
         save_fn: RefCell::new(Box::new(save_fn)),
@@ -916,10 +925,9 @@ where
             GWLP_USERDATA,
             (&*state as *const AddStockState<'_>) as isize,
         );
-        SetFocus(ed_sym);
     }
 
-    run_modal_loop(parent, dlg, &state.done);
+    run_modal_loop(parent, dlg, ed_sym, &state.done);
     state.theme.destroy();
     unsafe {
         DeleteObject(font as _);

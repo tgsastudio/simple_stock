@@ -187,10 +187,9 @@ pub fn open_update_prompt_dialog(parent: HWND, cfg: &AppConfig, latest_version: 
             GWLP_USERDATA,
             (&*state as *const UpdatePromptState) as isize,
         );
-        SetFocus(btn_dl);
     }
 
-    run_modal_loop(parent, dlg, &state.done);
+    run_modal_loop(parent, dlg, btn_dl, &state.done);
     state.theme.destroy();
     unsafe {
         DeleteObject(font as _);
@@ -453,10 +452,9 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
             GWLP_USERDATA,
             (&*state as *const ErrorDetailState) as isize,
         );
-        SetFocus(ed_err);
     }
 
-    run_modal_loop(parent, dlg, &state.done);
+    run_modal_loop(parent, dlg, ed_err, &state.done);
     state.theme.destroy();
     unsafe {
         DeleteObject(font as _);
@@ -830,7 +828,7 @@ pub fn show_themed_message(
             dpi,
             dark,
             "BUTTON",
-            "",
+            lang.btn_ok(),
             BS_OWNERDRAW as u32 | WS_TABSTOP,
             client_w_l - pad_l - btn_w_l,
             by,
@@ -845,7 +843,7 @@ pub fn show_themed_message(
                 dpi,
                 dark,
                 "BUTTON",
-                "",
+                lang.btn_no(),
                 BS_OWNERDRAW as u32 | WS_TABSTOP,
                 client_w_l - pad_l - btn_w_l,
                 by,
@@ -859,7 +857,7 @@ pub fn show_themed_message(
                 dpi,
                 dark,
                 "BUTTON",
-                "",
+                lang.btn_yes(),
                 BS_OWNERDRAW as u32 | WS_TABSTOP,
                 client_w_l - pad_l - btn_w_l * 2 - gap_l,
                 by,
@@ -897,10 +895,9 @@ pub fn show_themed_message(
 
     unsafe {
         SetWindowLongPtrW(dlg, GWLP_USERDATA, (&*state as *const MsgBoxState) as isize);
-        SetFocus(focus_btn);
     }
 
-    run_modal_loop(parent, dlg, &state.done);
+    run_modal_loop(parent, dlg, focus_btn, &state.done);
     state.theme.destroy();
     unsafe {
         DeleteObject(body_font as _);

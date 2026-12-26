@@ -951,7 +951,7 @@ pub use msgbox::{
 pub use settings::open_settings_dialog;
 use validation::{is_valid_stock_symbol_format, parse_optional_nonneg_decimal};
 
-fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
+fn run_modal_loop(parent: HWND, dlg: HWND, initial_focus: HWND, done_flag: &AtomicBool) {
     unsafe {
         let parent_was_enabled = !parent.is_null() && IsWindowEnabled(parent) != 0;
         if parent_was_enabled {
@@ -959,6 +959,9 @@ fn run_modal_loop(parent: HWND, dlg: HWND, done_flag: &AtomicBool) {
         }
         ShowWindow(dlg, SW_SHOW);
         SetForegroundWindow(dlg);
+        if !initial_focus.is_null() {
+            SetFocus(initial_focus);
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         let mut quit_code: Option<i32> = None;
