@@ -157,10 +157,14 @@ function Wait-Window([string]$cls, [int]$timeoutMs = 5000, [uint32]$ProcessId = 
     return [IntPtr]::Zero
 }
 
-function Wait-WindowClosed([string]$cls, [int]$timeoutMs = 4000) {
+function Wait-WindowClosed([string]$cls, [int]$timeoutMs = 4000, [uint32]$ProcessId = 0) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
-        $h = [E2EFull.U32]::FindWindowW($cls, [NullString]::Value)
+        if ($ProcessId -ne 0) {
+            $h = [E2EFull.U32]::FindProcessWindow($cls, $ProcessId)
+        } else {
+            $h = [E2EFull.U32]::FindWindowW($cls, [NullString]::Value)
+        }
         if ($h -eq [IntPtr]::Zero) { return $true }
         Start-Sleep -Milliseconds 100
     }
@@ -234,7 +238,7 @@ $proc = $null
 try {
     # 1. 全新啟動（預設 Standard 模式）
     $proc = Start-Process $exe -PassThru
-    $main = Wait-Window "StockTW_MainWindow_v2" 6000
+    $main = Wait-Window "StockTW_MainWindow_v2" 6000 -ProcessId $proc.Id
     if ($main -eq [IntPtr]::Zero) { throw "FAIL: Main window did not appear!" }
     Start-Sleep -Milliseconds 1500
     $c = GetTopBarCoords $main
@@ -268,7 +272,7 @@ try {
 
     # 4. 新增自選股（先驗證無效代碼 999999 會攔截並停留視窗，再加入 2454 並設定持股數量 100 / 成本 1000）
     ClickAt $main $c.AddX $c.TopY
-    $addDlg = Wait-Window "StockTW_AddStockDlg_v2" 4000
+    $addDlg = Wait-Window "StockTW_AddStockDlg_v2" 4000 -ProcessId $proc.Id
     if ($addDlg -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog did not open!" }
     SetCtrlText $addDlg 201 "999999"
     # 持股/成本須先填入（空欄位會觸發數字格式驗證之 modal 而阻擋，不會走到代碼驗證）
@@ -286,16 +290,16 @@ try {
     }
     SetCtrlText $addDlg 201 "2454"
     [void][E2EFull.U32]::PostMessageW($addDlg, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
-    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 6000)) { throw "FAIL: Add Stock dialog did not close after adding!" }
+    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 6000 -ProcessId $proc.Id)) { throw "FAIL: Add Stock dialog did not close after adding!" }
     Write-Host "[PASS] 4. Invalid symbol 999999 rejected, then added stock 2454 with position (100 @ 1000)"
 
     # 4b. 重複加入已存在的 2454 應被阻擋並彈出提示，且不關閉新增視窗
     ClickAt $main $c.AddX $c.TopY
-    $addDup = Wait-Window "StockTW_AddStockDlg_v2" 4000
+    $addDup = Wait-Window "StockTW_AddStockDlg_v2" 4000 -ProcessId $proc.Id
     if ($addDup -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog did not reopen for duplicate test!" }
     SetCtrlText $addDup 201 "2454"
     [void][E2EFull.U32]::PostMessageW($addDup, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
-    $msgBox = Wait-Window "StockTW_MsgBoxDlg_v1" 3000
+    $msgBox = Wait-Window "StockTW_MsgBoxDlg_v1" 3000 -ProcessId $proc.Id
     if ($msgBox -eq [IntPtr]::Zero) { throw "FAIL: Duplicate stock themed warning dialog did not appear!" }
     Start-Sleep -Milliseconds 150
     # 版面驗證：自繪訊息框「確定」按鈕(ID_MSG_OK=1) 必須可見且完整落在客戶區內（抓跑版/按鈕被推出）
@@ -310,14 +314,14 @@ try {
     Write-Host "  [theme OK] 深色 MsgBox 背景 RGB=$dbg"
     [void][E2EFull.U32]::PostMessageW($msgBox, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE themed msgbox
     Start-Sleep -Milliseconds 250
-    if ((Wait-Window "StockTW_AddStockDlg_v2" 500) -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog closed unexpectedly on duplicate!" }
+    if ((Wait-Window "StockTW_AddStockDlg_v2" 500 -ProcessId $proc.Id) -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog closed unexpectedly on duplicate!" }
     [void][E2EFull.U32]::PostMessageW($addDup, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE AddStockDlg
-    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 3000)) { throw "FAIL: Add Stock dialog did not close!" }
+    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 3000 -ProcessId $proc.Id)) { throw "FAIL: Add Stock dialog did not close!" }
     Write-Host "[PASS] 4b. Duplicate stock 2454 blocked with warning dialog"
 
     # 5. 新增自選股（線上搜尋 MSFT + Esc 鍵關閉）
     ClickAt $main $c.AddX $c.TopY
-    $addDlg2 = Wait-Window "StockTW_AddStockDlg_v2" 4000
+    $addDlg2 = Wait-Window "StockTW_AddStockDlg_v2" 4000 -ProcessId $proc.Id
     SetCtrlText $addDlg2 201 "MSFT"
     [void][E2EFull.U32]::PostMessageW($addDlg2, 0x0111, [IntPtr]202, [IntPtr]::Zero) # ID_ADD_SEARCH
     $lb = [E2EFull.U32]::GetDlgItem($addDlg2, 208)
@@ -329,7 +333,7 @@ try {
     }
     if ($foundCount -le 0) { throw "FAIL: Online stock search returned 0 results!" }
     [void][E2EFull.U32]::PostMessageW($addDlg2, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL (Esc)
-    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 3000)) { throw "FAIL: Add Stock dialog did not close on Esc!" }
+    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 3000 -ProcessId $proc.Id)) { throw "FAIL: Add Stock dialog did not close on Esc!" }
     Write-Host "[PASS] 5. Online search returned $foundCount results for MSFT and closed via Esc"
 
     # 6. 編輯現有自選股持股（雙擊第一張卡片 -> 輸入 500 @ 900 -> 驗證即時預覽 -> 儲存）
@@ -338,7 +342,7 @@ try {
     $cardX = [int]($c.W / 2)
     $cardY = & $sc 168
     [void][E2EFull.U32]::PostMessageW($main, 0x0203, [IntPtr]1, (MakeLParam $cardX $cardY)) # WM_LBUTTONDBLCLK
-    $epDlg = Wait-Window "StockTW_EditPosDlg_v2" 4000
+    $epDlg = Wait-Window "StockTW_EditPosDlg_v2" 4000 -ProcessId $proc.Id
     if ($epDlg -eq [IntPtr]::Zero) { throw "FAIL: Edit Position dialog did not open!" }
     SetCtrlText $epDlg 101 "500"
     SetCtrlText $epDlg 102 "900"
@@ -347,11 +351,11 @@ try {
     if ([string]::IsNullOrWhiteSpace($preview)) { throw "FAIL: Edit Position live preview is empty!" }
     if ($preview -notmatch "450,000") { throw "FAIL: Edit Position live preview missing expected 450,000 cost basis! Got: '$preview'" }
     [void][E2EFull.U32]::PostMessageW($epDlg, 0x0111, [IntPtr]104, [IntPtr]::Zero) # ID_EP_SAVE
-    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000)) { throw "FAIL: Edit Position dialog did not close on Save!" }
+    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000 -ProcessId $proc.Id)) { throw "FAIL: Edit Position dialog did not close on Save!" }
     # 重新開啟 EditPosDlg 驗證 500 @ 900 真實落盤持久化
     Start-Sleep -Milliseconds 150
     [void][E2EFull.U32]::PostMessageW($main, 0x0203, [IntPtr]1, (MakeLParam $cardX $cardY)) # WM_LBUTTONDBLCLK
-    $epVerify = Wait-Window "StockTW_EditPosDlg_v2" 4000
+    $epVerify = Wait-Window "StockTW_EditPosDlg_v2" 4000 -ProcessId $proc.Id
     if ($epVerify -eq [IntPtr]::Zero) { throw "FAIL: Edit Position dialog did not reopen to verify persistence!" }
     $savedShares = (GetCtrlText $epVerify 101).Trim()
     $savedCost = GetCtrlText $epVerify 102
@@ -359,12 +363,12 @@ try {
         throw "FAIL: Edit Position did not persist! Expected shares='500', cost~'900', got shares='$savedShares', cost='$savedCost'"
     }
     [void][E2EFull.U32]::PostMessageW($epVerify, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL
-    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000)) { throw "FAIL: Edit Position verification dialog did not close!" }
+    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000 -ProcessId $proc.Id)) { throw "FAIL: Edit Position verification dialog did not close!" }
     Write-Host "[PASS] 6. Edit Position saved, persisted (500 @ 900), & live preview verified: '$preview'"
 
     # 7. 設定對話框（四分頁切換驗證 + Windows 開機自動啟動寫入/移除 + GitHub 更新檢查 + 切換語系為英文）
     ClickAt $main $c.SetX $c.TopY
-    $setDlg = Wait-Window "StockTW_SettingsDlg_v2" 4000
+    $setDlg = Wait-Window "StockTW_SettingsDlg_v2" 4000 -ProcessId $proc.Id
     if ($setDlg -eq [IntPtr]::Zero) { throw "FAIL: Settings dialog did not open!" }
 
     # 驗證預設開啟於分頁 0（一般）：語系與自動啟動可視，其他分頁控制項隱藏
@@ -422,7 +426,7 @@ try {
 
     # 儲存設定並驗證 Windows 自動啟動機碼已寫入
     [void][E2EFull.U32]::PostMessageW($setDlg, 0x0111, [IntPtr]313, [IntPtr]::Zero) # ID_SET_SAVE
-    if (-not (Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000)) { throw "FAIL: Settings dialog did not close on Save!" }
+    if (-not (Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000 -ProcessId $proc.Id)) { throw "FAIL: Settings dialog did not close on Save!" }
     $regAfterOn = (Get-ItemProperty -Path $runRegPath -Name $runRegName -ErrorAction SilentlyContinue).$runRegName
     if ([string]::IsNullOrWhiteSpace($regAfterOn)) {
         throw "FAIL: Windows auto-start registry value was not written on Save!"
@@ -431,7 +435,7 @@ try {
     # 重新開啟設定驗證英文語系標題重繪與自動啟動核取狀態，取消勾選並儲存以驗證移除機碼
     Start-Sleep -Milliseconds 200
     ClickAt $main $c.SetX $c.TopY
-    $setDlg2 = Wait-Window "StockTW_SettingsDlg_v2" 4000
+    $setDlg2 = Wait-Window "StockTW_SettingsDlg_v2" 4000 -ProcessId $proc.Id
     if ($setDlg2 -eq [IntPtr]::Zero) { throw "FAIL: Settings dialog did not reopen!" }
     $setTitle = GetWindowTitle $setDlg2
     if ($setTitle -ne "Settings") {
@@ -442,7 +446,7 @@ try {
     if ($chkState -ne 1) { throw "FAIL: Auto-start checkbox did not reflect enabled registry state (got $chkState)!" }
     [void][E2EFull.U32]::SendMessageW($hAuto2, 0x00F1, [IntPtr]0, [IntPtr]::Zero) # BM_SETCHECK = BST_UNCHECKED
     [void][E2EFull.U32]::PostMessageW($setDlg2, 0x0111, [IntPtr]313, [IntPtr]::Zero) # ID_SET_SAVE
-    if (-not (Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000)) { throw "FAIL: Settings dialog did not close on second Save!" }
+    if (-not (Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000 -ProcessId $proc.Id)) { throw "FAIL: Settings dialog did not close on second Save!" }
     $regAfterOff = (Get-ItemProperty -Path $runRegPath -Name $runRegName -ErrorAction SilentlyContinue).$runRegName
     if (-not [string]::IsNullOrWhiteSpace($regAfterOff)) {
         throw "FAIL: Windows auto-start registry value was not removed when unchecked!"
@@ -452,11 +456,11 @@ try {
     # 7c. 淺色主題驗證：此時 App 已切為淺色，再觸發一次重複股票自繪警示框，
     #     驗證版面（按鈕在客戶區內）且背景為淺色（各通道 > 200），確認有跟著深/淺色設定走。
     ClickAt $main $c.AddX $c.TopY
-    $addLight = Wait-Window "StockTW_AddStockDlg_v2" 4000
+    $addLight = Wait-Window "StockTW_AddStockDlg_v2" 4000 -ProcessId $proc.Id
     if ($addLight -eq [IntPtr]::Zero) { throw "FAIL: Add Stock dialog did not open for light-mode test!" }
     SetCtrlText $addLight 201 "2454"
     [void][E2EFull.U32]::PostMessageW($addLight, 0x0111, [IntPtr]207, [IntPtr]::Zero) # ID_ADD_DIRECT
-    $msgLight = Wait-Window "StockTW_MsgBoxDlg_v1" 3000
+    $msgLight = Wait-Window "StockTW_MsgBoxDlg_v1" 3000 -ProcessId $proc.Id
     if ($msgLight -eq [IntPtr]::Zero) { throw "FAIL: Light-mode themed warning dialog did not appear!" }
     Start-Sleep -Milliseconds 150
     Assert-ChildInClient $msgLight 1 "MsgBox(淺色確定)"
@@ -470,7 +474,7 @@ try {
     [void][E2EFull.U32]::PostMessageW($msgLight, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
     Start-Sleep -Milliseconds 150
     [void][E2EFull.U32]::PostMessageW($addLight, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE addDlg
-    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 3000)) { throw "FAIL: Add Stock dialog did not close after light test!" }
+    if (-not (Wait-WindowClosed "StockTW_AddStockDlg_v2" 3000 -ProcessId $proc.Id)) { throw "FAIL: Add Stock dialog did not close after light test!" }
     Write-Host "[PASS] 7c. Light theme themed msgbox layout + color verified (RGB=$lbg)"
 
     # 8. 篩選分頁（台股 / 美股 / 匯率）、捲動後分頁點擊不被後方卡片攔截、匯率對話框與立即刷新
@@ -490,7 +494,7 @@ try {
     Start-Sleep -Milliseconds 600
     # 驗證匯率分頁按 ＋ 開啟「新增貨幣對」對話框 + 同幣別防呆驗證
     ClickAt $main $c.AddX $c.TopY
-    $addFxDlg = Wait-Window "StockTW_AddFxDlg_v1" 4000
+    $addFxDlg = Wait-Window "StockTW_AddFxDlg_v1" 4000 -ProcessId $proc.Id
     if ($addFxDlg -eq [IntPtr]::Zero) { throw "FAIL: Add FX dialog did not open on FX tab!" }
     $cbBase = [E2EFull.U32]::GetDlgItem($addFxDlg, 501)
     $cbQuote = [E2EFull.U32]::GetDlgItem($addFxDlg, 502)
@@ -507,20 +511,20 @@ try {
     [void][E2EFull.U32]::SendMessageW($cbBase, 0x014E, [IntPtr]6, [IntPtr]::Zero)  # CB_SETCURSEL 6 (GBP)
     [void][E2EFull.U32]::SendMessageW($cbQuote, 0x014E, [IntPtr]2, [IntPtr]::Zero) # CB_SETCURSEL 2 (JPY)
     [void][E2EFull.U32]::PostMessageW($addFxDlg, 0x0111, [IntPtr]505, [IntPtr]::Zero) # ID_FX_ADD_OK
-    if (-not (Wait-WindowClosed "StockTW_AddFxDlg_v1" 3000)) {
+    if (-not (Wait-WindowClosed "StockTW_AddFxDlg_v1" 3000 -ProcessId $proc.Id)) {
         throw "FAIL: Add FX dialog did not close after submitting valid pair GBP/JPY!"
     }
     # 驗證點擊快速換匯入口列開啟「快速換匯計算機」對話框並輸入金額
     $convBarY = $filterY + (& $sc 28)
     ClickAt $main ([int]($c.W / 2)) $convBarY
-    $convDlg = Wait-Window "StockTW_FxConverterDlg_v1" 4000
+    $convDlg = Wait-Window "StockTW_FxConverterDlg_v1" 4000 -ProcessId $proc.Id
     if ($convDlg -eq [IntPtr]::Zero) { throw "FAIL: FX Converter dialog did not open!" }
     SetCtrlText $convDlg 601 "100"
     Start-Sleep -Milliseconds 150
     $amt1Text = GetCtrlText $convDlg 601
     if ($amt1Text -notmatch "100") { throw "FAIL: FX Converter input did not accept amount! Got: '$amt1Text'" }
     [void][E2EFull.U32]::PostMessageW($convDlg, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL
-    if (-not (Wait-WindowClosed "StockTW_FxConverterDlg_v1" 3000)) { throw "FAIL: FX Converter dialog did not close!" }
+    if (-not (Wait-WindowClosed "StockTW_FxConverterDlg_v1" 3000 -ProcessId $proc.Id)) { throw "FAIL: FX Converter dialog did not close!" }
     ClickAt $main (& $sc 30) $filterY    # TW tab
     Start-Sleep -Milliseconds 120
     ClickAt $main $c.RefX $c.TopY        # Force refresh
@@ -531,7 +535,7 @@ try {
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) # VK_DOWN -> focus card 0
     Start-Sleep -Milliseconds 120
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero) # VK_RETURN -> open detail
-    $det1 = Wait-Window "StockTW_DetailWindow_v1" 4000
+    $det1 = Wait-Window "StockTW_DetailWindow_v1" 4000 -ProcessId $proc.Id
     if ($det1 -eq [IntPtr]::Zero) { throw "FAIL: Detail window did not open via Enter key!" }
     Start-Sleep -Milliseconds 200
     # 再次按 Enter 開啟同檔，應喚醒同一視窗（HWND 相同）
@@ -544,7 +548,7 @@ try {
 
     # 8b-sync. 詳情子視窗內編輯持股同步主視窗 ＋ 同檔跨視窗編輯互斥
     [void][E2EFull.U32]::PostMessageW($det1, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E -> EditPosDlg from detail
-    $epDet = Wait-Window "StockTW_EditPosDlg_v2" 4000
+    $epDet = Wait-Window "StockTW_EditPosDlg_v2" 4000 -ProcessId $proc.Id
     if ($epDet -eq [IntPtr]::Zero) { throw "FAIL: Edit Position dialog did not open from Detail window!" }
     # 對主視窗同檔送出 VK_E 嘗試再開第二個編輯框，應受互斥保護而維持僅 1 窗且 HWND 相同
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E
@@ -557,12 +561,12 @@ try {
     SetCtrlText $epDet 102 "850"
     Start-Sleep -Milliseconds 120
     [void][E2EFull.U32]::PostMessageW($epDet, 0x0111, [IntPtr]1, [IntPtr]::Zero) # IDOK
-    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000)) { throw "FAIL: Detail Edit Position dialog did not close on IDOK!" }
+    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000 -ProcessId $proc.Id)) { throw "FAIL: Detail Edit Position dialog did not close on IDOK!" }
     [void][E2EFull.U32]::PostMessageW($det1, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) # VK_ESCAPE
-    if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000)) { throw "FAIL: Detail window did not close on Esc!" }
+    if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000 -ProcessId $proc.Id)) { throw "FAIL: Detail window did not close on Esc!" }
     Start-Sleep -Milliseconds 150
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E
-    $epSyncVerify = Wait-Window "StockTW_EditPosDlg_v2" 4000
+    $epSyncVerify = Wait-Window "StockTW_EditPosDlg_v2" 4000 -ProcessId $proc.Id
     if ($epSyncVerify -eq [IntPtr]::Zero) { throw "FAIL: Main Edit Position dialog did not open after detail sync!" }
     $syncShares = (GetCtrlText $epSyncVerify 101).Trim()
     $syncCost = GetCtrlText $epSyncVerify 102
@@ -570,7 +574,7 @@ try {
         throw "FAIL: Detail position edit did not sync to main window! Expected 600 @ 850, got shares='$syncShares', cost='$syncCost'"
     }
     [void][E2EFull.U32]::PostMessageW($epSyncVerify, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL
-    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000)) { throw "FAIL: Sync verification Edit Position dialog did not close!" }
+    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000 -ProcessId $proc.Id)) { throw "FAIL: Sync verification Edit Position dialog did not close!" }
     Write-Host "[PASS] 8b-sync. Detail-window edit mutex, save sync (600 @ 850) to main, & Esc close verified"
 
     # 8b2. 跨分頁大盤開關排列組合（美股關閉 -> 切台股 -> 台股開啟 -> 點大盤開唯讀走勢視窗 -> 浮動模式切換組別）
@@ -585,7 +589,7 @@ try {
     Start-Sleep -Milliseconds 600
     $idxCardY = $filterY + (& $sc 34)
     ClickAt $main (& $sc 80) $idxCardY
-    $idxDet = Wait-Window "StockTW_DetailWindow_v1" 4000
+    $idxDet = Wait-Window "StockTW_DetailWindow_v1" 4000 -ProcessId $proc.Id
     if ($idxDet -eq [IntPtr]::Zero) { throw "FAIL: Market index detail window did not open!" }
     Start-Sleep -Milliseconds 150
     [void][E2EFull.U32]::PostMessageW($idxDet, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E must be ignored on index
@@ -594,15 +598,15 @@ try {
         throw "FAIL: Edit Position dialog opened on read-only market index!"
     }
     [void][E2EFull.U32]::PostMessageW($idxDet, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) # VK_ESCAPE
-    if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000)) { throw "FAIL: Index detail window did not close on Esc!" }
+    if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000 -ProcessId $proc.Id)) { throw "FAIL: Index detail window did not close on Esc!" }
     # 切到美股分頁點擊大盤格確認同樣可開啟唯讀走勢視窗
     ClickAt $main (& $sc 80) $filterY
     Start-Sleep -Milliseconds 400
     ClickAt $main (& $sc 80) $idxCardY
-    $usIdxDet = Wait-Window "StockTW_DetailWindow_v1" 4000
+    $usIdxDet = Wait-Window "StockTW_DetailWindow_v1" 4000 -ProcessId $proc.Id
     if ($usIdxDet -eq [IntPtr]::Zero) { throw "FAIL: US Market index detail window did not open!" }
     [void][E2EFull.U32]::PostMessageW($usIdxDet, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero)
-    if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000)) { throw "FAIL: US Index detail window did not close on Esc!" }
+    if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000 -ProcessId $proc.Id)) { throw "FAIL: US Index detail window did not close on Esc!" }
     ClickAt $main (& $sc 30) $filterY    # 切回台股分頁供後續 8c 測試
     Start-Sleep -Milliseconds 200
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) # VK_DOWN -> 恢復卡片 0 鍵盤焦點
@@ -611,40 +615,46 @@ try {
 
     # 8c. 未儲存變更提示（Dirty Guard）與鍵盤刪除確認（取消保留 -> 確認刪除）
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x45, [IntPtr]::Zero) # VK_E -> Edit Position
-    $epDirty = Wait-Window "StockTW_EditPosDlg_v2" 4000
+    $epDirty = Wait-Window "StockTW_EditPosDlg_v2" 4000 -ProcessId $proc.Id
     if ($epDirty -eq [IntPtr]::Zero) { throw "FAIL: Edit Position did not open via E key!" }
     SetCtrlText $epDirty 101 "777"
     Start-Sleep -Milliseconds 120
     [void][E2EFull.U32]::PostMessageW($epDirty, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL -> dirty guard
-    $dirtyBox = Wait-Window "StockTW_MsgBoxDlg_v1" 3000
+    $dirtyBox = Wait-Window "StockTW_MsgBoxDlg_v1" 3000 -ProcessId $proc.Id
     if ($dirtyBox -eq [IntPtr]::Zero) { throw "FAIL: Unsaved changes confirmation MsgBox did not appear!" }
     [void][E2EFull.U32]::PostMessageW($dirtyBox, 0x0111, [IntPtr]6, [IntPtr]::Zero) # IDYES (discard)
-    [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000)
-    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000)) { throw "FAIL: Edit Position did not close after discarding!" }
+    [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000 -ProcessId $proc.Id)
+    if (-not (Wait-WindowClosed "StockTW_EditPosDlg_v2" 3000 -ProcessId $proc.Id)) { throw "FAIL: Edit Position did not close after discarding!" }
     # 鍵盤 Delete -> 先選「否」取消刪除，再選「是」確認刪除
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x2E, [IntPtr]::Zero) # VK_DELETE
-    $delBox1 = Wait-Window "StockTW_MsgBoxDlg_v1" 3000
+    $delBox1 = Wait-Window "StockTW_MsgBoxDlg_v1" 3000 -ProcessId $proc.Id
     if ($delBox1 -eq [IntPtr]::Zero) { throw "FAIL: Delete confirmation MsgBox did not appear!" }
     [void][E2EFull.U32]::PostMessageW($delBox1, 0x0111, [IntPtr]7, [IntPtr]::Zero) # IDNO (cancel)
-    [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000)
+    [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000 -ProcessId $proc.Id)
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x2E, [IntPtr]::Zero) # VK_DELETE again
-    $delBox2 = Wait-Window "StockTW_MsgBoxDlg_v1" 3000
+    $delBox2 = Wait-Window "StockTW_MsgBoxDlg_v1" 3000 -ProcessId $proc.Id
     if ($delBox2 -eq [IntPtr]::Zero) { throw "FAIL: Second delete confirmation MsgBox did not appear!" }
     [void][E2EFull.U32]::PostMessageW($delBox2, 0x0111, [IntPtr]6, [IntPtr]::Zero) # IDYES (confirm)
-    [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000)
-    # 刪除落盤確認：原第 0 筆卡片 (2330) 已移除，按 VK_DOWN + VK_RETURN 不可再開啟原刪除個股
+    [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000 -ProcessId $proc.Id)
+    # 刪除落盤確認：原第 0 筆卡片 (2330) 已移除，按 VK_DOWN + VK_RETURN 應改開啟新的第 0 筆卡片 (0050)
     Start-Sleep -Milliseconds 200
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) # VK_DOWN
     Start-Sleep -Milliseconds 120
     [void][E2EFull.U32]::PostMessageW($main, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero) # VK_RETURN
-    $detAfterDel = Wait-Window "StockTW_DetailWindow_v1" 600
-    if ($detAfterDel -ne [IntPtr]::Zero) {
-        $afterTitle = GetWindowTitle $detAfterDel
-        if ($afterTitle -eq $det1Title -or $afterTitle -match "\b2330\b") {
-            throw "FAIL: Deleted stock still opened at card 0 after VK_DELETE! Title: '$afterTitle'"
-        }
-        [void][E2EFull.U32]::PostMessageW($detAfterDel, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) # VK_ESCAPE
-        [void](Wait-WindowClosed "StockTW_DetailWindow_v1" 3000)
+    $detAfterDel = Wait-Window "StockTW_DetailWindow_v1" 4000 -ProcessId $proc.Id
+    if ($detAfterDel -eq [IntPtr]::Zero) {
+        throw "FAIL: Detail window did not open for remaining card 0 after VK_DELETE!"
+    }
+    $afterTitle = GetWindowTitle $detAfterDel
+    if ($afterTitle -eq $det1Title -or $afterTitle -match "\b2330\b") {
+        throw "FAIL: Deleted stock still opened at card 0 after VK_DELETE! Title: '$afterTitle'"
+    }
+    if ($afterTitle -notmatch "\b0050\b") {
+        throw "FAIL: Expected remaining card 0 detail title to contain 0050 after deleting 2330! Title: '$afterTitle'"
+    }
+    [void][E2EFull.U32]::PostMessageW($detAfterDel, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) # VK_ESCAPE
+    if (-not (Wait-WindowClosed "StockTW_DetailWindow_v1" 3000 -ProcessId $proc.Id)) {
+        throw "FAIL: Detail window after delete did not close on Esc!"
     }
     Write-Host "[PASS] 8c. Dirty-guard confirm & keyboard Delete (cancel + confirm + removal verified)"
 
@@ -665,7 +675,7 @@ try {
 
     # 10. 重啟驗證 DWM 隱形邊框負座標 (-7, 180) 位置記憶與狀態延續（高度取安全值避免低解析度螢幕裁切）
     $proc = Start-Process $exe -PassThru
-    $main2 = Wait-Window "StockTW_MainWindow_v2" 5000
+    $main2 = Wait-Window "StockTW_MainWindow_v2" 5000 -ProcessId $proc.Id
     if ($main2 -eq [IntPtr]::Zero) { throw "FAIL: Relaunch failed!" }
     Start-Sleep -Milliseconds 300
     $dpi2 = [Math]::Max(96, [int][E2EFull.U32]::GetDpiForWindow($main2))
@@ -676,7 +686,7 @@ try {
     if (-not $proc.WaitForExit(4000)) { throw "FAIL: Second exit failed!" }
 
     $proc = Start-Process $exe -PassThru
-    $main3 = Wait-Window "StockTW_MainWindow_v2" 5000
+    $main3 = Wait-Window "StockTW_MainWindow_v2" 5000 -ProcessId $proc.Id
     if ($main3 -eq [IntPtr]::Zero) { throw "FAIL: Third launch failed!" }
     Start-Sleep -Milliseconds 300
     $r3 = New-Object E2EFull.U32+RECT
@@ -706,12 +716,12 @@ try {
             $env:STOCK_TW_FORCE_STORE = $prevForceStore
         }
     }
-    $main4 = Wait-Window "StockTW_MainWindow_v2" 5000
+    $main4 = Wait-Window "StockTW_MainWindow_v2" 5000 -ProcessId $proc.Id
     if ($main4 -eq [IntPtr]::Zero) { throw "FAIL: Store-simulated launch failed!" }
     Start-Sleep -Milliseconds 300
     $c4 = GetTopBarCoords $main4
     ClickAt $main4 $c4.SetX $c4.TopY
-    $setDlg4 = Wait-Window "StockTW_SettingsDlg_v2" 4000
+    $setDlg4 = Wait-Window "StockTW_SettingsDlg_v2" 4000 -ProcessId $proc.Id
     if ($setDlg4 -eq [IntPtr]::Zero) { throw "FAIL: Settings dialog did not open in Store mode!" }
     [void][E2EFull.U32]::PostMessageW($setDlg4, 0x0111, [IntPtr]323, [IntPtr]::Zero) # ID_SET_TAB_ABOUT
     Start-Sleep -Milliseconds 150
@@ -733,7 +743,7 @@ try {
     }
 
     [void][E2EFull.U32]::PostMessageW($setDlg4, 0x0111, [IntPtr]314, [IntPtr]::Zero) # ID_SET_CANCEL
-    [void](Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000)
+    [void](Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000 -ProcessId $proc.Id)
     # 關閉 Store 模擬行程，避免跨步驟污染後續一般模式驗證
     [void][E2EFull.U32]::PostMessageW($main4, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
     if (-not $proc.WaitForExit(4000)) { throw "FAIL: Store-mode process did not exit cleanly!" }
@@ -741,7 +751,7 @@ try {
 
     # 12. 交易式存檔回滾（一般模式）：將 config.dat 設為唯讀，儲存設定應跳出警示且對話框保持開啟不誤關閉
     $proc = Start-Process $exe -PassThru
-    $main4b = Wait-Window "StockTW_MainWindow_v2" 5000
+    $main4b = Wait-Window "StockTW_MainWindow_v2" 5000 -ProcessId $proc.Id
     if ($main4b -eq [IntPtr]::Zero) { throw "FAIL: Normal-mode relaunch for Step 12 failed!" }
     Start-Sleep -Milliseconds 300
     $c4b = GetTopBarCoords $main4b
@@ -749,18 +759,18 @@ try {
     $cfgItem.IsReadOnly = $true
     try {
         ClickAt $main4b $c4b.SetX $c4b.TopY
-        $setRo = Wait-Window "StockTW_SettingsDlg_v2" 4000
+        $setRo = Wait-Window "StockTW_SettingsDlg_v2" 4000 -ProcessId $proc.Id
         if ($setRo -eq [IntPtr]::Zero) { throw "FAIL: Settings dialog did not open for readonly test!" }
         [void][E2EFull.U32]::PostMessageW($setRo, 0x0111, [IntPtr]313, [IntPtr]::Zero) # ID_SET_SAVE
-        $saveErrBox = Wait-Window "StockTW_MsgBoxDlg_v1" 4000
+        $saveErrBox = Wait-Window "StockTW_MsgBoxDlg_v1" 4000 -ProcessId $proc.Id
         if ($saveErrBox -eq [IntPtr]::Zero) { throw "FAIL: Save-failed alert MsgBox did not appear on read-only config!" }
         [void][E2EFull.U32]::PostMessageW($saveErrBox, 0x0111, [IntPtr]1, [IntPtr]::Zero) # IDOK
-        [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000)
+        [void](Wait-WindowClosed "StockTW_MsgBoxDlg_v1" 3000 -ProcessId $proc.Id)
         if ([E2EFull.U32]::FindWindowW("StockTW_SettingsDlg_v2", [NullString]::Value) -eq [IntPtr]::Zero) {
             throw "FAIL: Settings dialog closed despite save failure!"
         }
         [void][E2EFull.U32]::PostMessageW($setRo, 0x0111, [IntPtr]314, [IntPtr]::Zero) # ID_SET_CANCEL
-        [void](Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000)
+        [void](Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000 -ProcessId $proc.Id)
     } finally {
         if (Test-Path $cfgPath) { (Get-Item $cfgPath).IsReadOnly = $false }
     }
@@ -779,7 +789,7 @@ try {
     if (-not $proc.WaitForExit(4000)) { throw "FAIL: Floating mode exit via ✕ button failed!" }
 
     $proc = Start-Process $exe -PassThru
-    $main5 = Wait-Window "StockTW_MainWindow_v2" 5000
+    $main5 = Wait-Window "StockTW_MainWindow_v2" 5000 -ProcessId $proc.Id
     if ($main5 -eq [IntPtr]::Zero) { throw "FAIL: Floating relaunch failed!" }
     Start-Sleep -Milliseconds 300
     $cFloat2 = GetTopBarCoords $main5

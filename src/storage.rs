@@ -178,6 +178,7 @@ pub fn encrypt_bytes(plaintext: &[u8]) -> Result<Vec<u8>, SaveError> {
         out.extend_from_slice(&dpapi::encrypt(plaintext)?);
         Ok(out)
     }
+    /// Non-Windows fallback: plaintext passthrough (the app only supports Windows).
     #[cfg(not(target_os = "windows"))]
     {
         Ok(plaintext.to_vec())
@@ -193,6 +194,7 @@ pub fn decrypt_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
             Err("Invalid encrypted file header".to_string())
         }
     }
+    /// Non-Windows fallback: plaintext passthrough (the app only supports Windows).
     #[cfg(not(target_os = "windows"))]
     {
         Ok(data.to_vec())
@@ -257,7 +259,7 @@ pub fn write_encrypted(path: &Path, plaintext: &[u8]) -> Result<(), SaveError> {
         fs::create_dir_all(parent).map_err(|e| SaveError::CreateDirFailed(e.to_string()))?;
     }
     let encrypted = encrypt_bytes(plaintext)?;
-    let tmp_path = path.with_extension("dat.tmp");
+    let tmp_path = path.with_extension(format!("dat.{}.tmp", std::process::id()));
 
     let write_res = (|| -> std::io::Result<()> {
         let mut file = File::create(&tmp_path)?;
@@ -345,7 +347,11 @@ mod tests {
 
         write_encrypted(&path, payload).expect("write_encrypted failed");
         assert!(path.exists());
-        assert!(!path.with_extension("dat.tmp").exists());
+        assert!(
+            !path
+                .with_extension(format!("dat.{}.tmp", std::process::id()))
+                .exists()
+        );
 
         let read_back = read_encrypted(&path).expect("read_encrypted failed");
         assert_eq!(read_back, payload);
@@ -382,7 +388,9 @@ mod tests {
         let res = write_encrypted(&target_as_dir, br#"{"x":1}"#);
         assert!(matches!(res, Err(SaveError::RenameFailed(_))));
         assert!(
-            !target_as_dir.with_extension("dat.tmp").exists(),
+            !target_as_dir
+                .with_extension(format!("dat.{}.tmp", std::process::id()))
+                .exists(),
             "temp file must be cleaned up when atomic replace fails"
         );
 

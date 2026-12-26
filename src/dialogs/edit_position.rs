@@ -128,6 +128,21 @@ unsafe extern "system" fn edit_pos_wndproc(
                 st.result.set(Some((shares, cost)));
                 st.done.store(true, Ordering::Release);
             } else if id == ID_EP_CLEAR {
+                if (st.item.has_position() || st.is_dirty(hwnd))
+                    && show_themed_message(
+                        hwnd,
+                        st.lang.edit_pos_title(),
+                        st.lang.confirm_clear_pos_msg(),
+                        MsgKind::Confirm,
+                        st.dark,
+                        st.lang,
+                    ) != MsgResult::Yes
+                {
+                    unsafe {
+                        SetFocus(GetDlgItem(hwnd, ID_EP_SHARES));
+                    }
+                    return 0;
+                }
                 let save_res = {
                     let mut cb = st.save_fn.borrow_mut();
                     cb(0.0, 0.0)
@@ -212,7 +227,7 @@ fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState<'_>) {
             let pnl = market_val - basis;
             let pct = (pnl / basis) * 100.0;
             if market_val.is_finite() && pnl.is_finite() && pct.is_finite() {
-                let sign = if pnl > 0.0 { "+" } else { "" };
+                let sign = crate::win32_util::price_change_sign(pnl);
                 let pct_str = crate::win32_util::format_percent(
                     pct,
                     crate::win32_util::norm_zero_pct(pct) > 0.0,
@@ -274,6 +289,24 @@ fn update_edit_pos_preview(hwnd: HWND, st: &EditPosState<'_>) {
         set_ctrl_text(hwnd, ID_EP_PREVIEW, &text);
     } else {
         set_ctrl_text(hwnd, ID_EP_PREVIEW, "");
+    }
+}
+
+/// 格式化持有平均成本輸入初始字串：超過 2 位小數時保留最多 6 位小數並去除尾端多餘 `0`，否則維持 2 位小數
+fn format_avg_cost_input(cost: f64) -> String {
+    if !cost.is_finite() {
+        return "0.00".to_string();
+    }
+    if (cost * 100.0 - (cost * 100.0).round()).abs() > 1e-6 {
+        let s = format!("{cost:.6}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-0" {
+            "0.00".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        format!("{cost:.2}")
     }
 }
 
@@ -341,7 +374,7 @@ where
     let (shares_init, cost_init) = if item.has_position() {
         (
             format_shares(item.shares).replace(',', ""),
-            format!("{:.2}", item.avg_cost),
+            format_avg_cost_input(item.avg_cost),
         )
     } else {
         ("0".to_string(), "0".to_string())
@@ -494,4 +527,22 @@ where
         DeleteObject(font as _);
     }
     state.result.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_avg_cost_input_preserves_high_precision_when_needed() {
+        assert_eq!(format_avg_cost_input(100.0), "100.00");
+        assert_eq!(format_avg_cost_input(12.5), "12.50");
+        assert_eq!(format_avg_cost_input(12.34), "12.34");
+        assert_eq!(format_avg_cost_input(0.0), "0.00");
+        assert_eq!(format_avg_cost_input(0.1234), "0.1234");
+        assert_eq!(format_avg_cost_input(0.000123), "0.000123");
+        assert_eq!(format_avg_cost_input(123.456789), "123.456789");
+        assert_eq!(format_avg_cost_input(12.345000), "12.345");
+        assert_eq!(format_avg_cost_input(f64::NAN), "0.00");
+    }
 }

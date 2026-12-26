@@ -852,22 +852,83 @@ fn set_dlg_icon(dlg: HWND) {
     }
 }
 
+fn parent_work_area(parent: HWND) -> (i32, i32, i32, i32) {
+    if !parent.is_null() && unsafe { IsWindow(parent) != 0 } {
+        monitor_work_area(parent)
+    } else {
+        virtual_screen_bounds()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClampedScrollDlgLayout {
+    outer_w: i32,
+    outer_h: i32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    client_h_l: i32,
+    scroll_h_l: i32,
+    btn_y_l: i32,
+}
+
+/// 依 DPI 與螢幕工作區高度動態計算含可捲動區之對話框版面，必要時壓縮捲動區高度確保底部按鈕可見
+#[allow(clippy::too_many_arguments)]
+fn compute_clamped_scroll_layout(
+    dpi: u32,
+    work_area_h: i32,
+    client_w_l: i32,
+    scroll_y_l: i32,
+    default_scroll_h_l: i32,
+    min_scroll_h_l: i32,
+    btn_gap_l: i32,
+    btn_h_l: i32,
+    bot_margin_l: i32,
+) -> ClampedScrollDlgLayout {
+    let default_client_h_l = scroll_y_l + default_scroll_h_l + btn_gap_l + btn_h_l + bot_margin_l;
+    let (outer_w, default_outer_h) = dlg_outer_size(dpi, client_w_l, default_client_h_l);
+    let max_outer_h = work_area_h - sc(dpi, 16);
+    let excess_px = (default_outer_h - max_outer_h).max(0);
+    let avail_shrink = (default_scroll_h_l - min_scroll_h_l).max(0);
+    let shrink_l = if excess_px > 0 && avail_shrink > 0 {
+        let scale = dpi as f32 / 96.0;
+        ((excess_px as f32 / scale).ceil() as i32).clamp(0, avail_shrink)
+    } else {
+        0
+    };
+    let scroll_h_l = default_scroll_h_l - shrink_l;
+    let btn_y_l = scroll_y_l + scroll_h_l + btn_gap_l;
+    let client_h_l = btn_y_l + btn_h_l + bot_margin_l;
+    let (_, outer_h) = dlg_outer_size(dpi, client_w_l, client_h_l);
+    ClampedScrollDlgLayout {
+        outer_w,
+        outer_h,
+        client_h_l,
+        scroll_h_l,
+        btn_y_l,
+    }
+}
+
 fn center_pos(parent: HWND, dlg_w: i32, dlg_h: i32) -> (i32, i32) {
     unsafe {
-        let (vx, vy, vw, vh) = virtual_screen_bounds();
+        let has_parent = !parent.is_null() && IsWindow(parent) != 0;
+        let (wa_x, wa_y, wa_w, wa_h) = parent_work_area(parent);
         let mut r = RECT {
-            left: vx + 100,
-            top: vy + 100,
-            right: vx + 580,
-            bottom: vy + 600,
+            left: wa_x,
+            top: wa_y,
+            right: wa_x + wa_w,
+            bottom: wa_y + wa_h,
         };
-        if !parent.is_null() {
-            GetWindowRect(parent, &mut r);
+        if has_parent {
+            let mut pr: RECT = std::mem::zeroed();
+            if GetWindowRect(parent, &mut pr) != 0 {
+                r = pr;
+            }
         }
-        let min_x = vx + 10;
-        let max_x = (vx + vw - dlg_w - 10).max(min_x);
-        let min_y = vy + 10;
-        let max_y = (vy + vh - dlg_h - 10).max(min_y);
+        let margin_x = 10.min(((wa_w - dlg_w) / 2).max(0));
+        let margin_y = 10.min(((wa_h - dlg_h) / 2).max(0));
+        let min_x = wa_x + margin_x;
+        let max_x = (wa_x + wa_w - dlg_w - margin_x).max(min_x);
+        let min_y = wa_y + margin_y;
+        let max_y = (wa_y + wa_h - dlg_h - margin_y).max(min_y);
         let cx = (r.left + ((r.right - r.left) - dlg_w) / 2).clamp(min_x, max_x);
         let cy = (r.top + ((r.bottom - r.top) - dlg_h) / 2).clamp(min_y, max_y);
         (cx, cy)

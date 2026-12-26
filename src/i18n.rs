@@ -1384,6 +1384,17 @@ impl Lang {
         )
     }
 
+    /// 清除持股確認訊息
+    pub fn confirm_clear_pos_msg(self) -> &'static str {
+        l10n!(
+            self,
+            "確定要清除這檔股票的持股股數與成本嗎？",
+            "确定要清除这只股票的持股股数与成本吗？",
+            "Clear shares and average cost for this stock?",
+            "この銘柄の保有株数と平均取得単価をクリアしますか？"
+        )
+    }
+
     // ------------------------------------------------------------------------
     // 台股 / 美股大盤指數相關多語系
     // ------------------------------------------------------------------------
@@ -1406,7 +1417,7 @@ impl Lang {
             "^TWII" => l10n!(self, "加權", "加权", "TWII", "加権"),
             "^TWOII" => l10n!(self, "櫃買", "柜买", "OTC", "OTC"),
             "^GSPC" => l10n!(self, "S&P", "S&P", "S&P", "S&P"),
-            "^IXIC" => l10n!(self, "NDX", "NDX", "NDX", "NDX"),
+            "^IXIC" => l10n!(self, "IXIC", "IXIC", "IXIC", "IXIC"),
             "^DJI" => l10n!(self, "道瓊", "道琼", "Dow", "ダウ"),
             "^SOX" => l10n!(self, "費半", "费半", "SOX", "SOX"),
             _ => "",
@@ -1854,6 +1865,7 @@ mod tests {
             ("btn_cancel", Lang::btn_cancel),
             ("btn_close", Lang::btn_close),
             ("btn_clear_pos", Lang::btn_clear_pos),
+            ("confirm_clear_pos_msg", Lang::confirm_clear_pos_msg),
             ("dpapi_encrypted_note", Lang::dpapi_encrypted_note),
             ("about_author_title", Lang::about_author_title),
             ("about_author_body", Lang::about_author_body),

@@ -80,12 +80,18 @@ Name: "{group}\{cm:UninstallProgram,Stock TW}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Stock TW"; Filename: "{app}\simple_stock.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Stock TW"; ValueData: """{app}\simple_stock.exe"""; Flags: uninsdeletevalue; Tasks: startup
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Stock TW"; ValueData: """{app}\simple_stock.exe"""; Flags: uninsdeletevalue; Check: ShouldWriteStartupEntry
 
 [Run]
 Filename: "{app}\simple_stock.exe"; Description: "{cm:LaunchProgram,Stock TW}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+var
+  IsUpgradeInstall: Boolean;
+  InitialHasStartupReg: Boolean;
+  StartupTaskInitialized: Boolean;
+  StartupTaskTouchedByPage: Boolean;
+
 function GetInstalledVersion(): String;
 var
   UninstallKey: String;
@@ -104,12 +110,50 @@ var
   PrevVer: String;
 begin
   PrevVer := GetInstalledVersion();
+  IsUpgradeInstall := (PrevVer <> '');
+  InitialHasStartupReg := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Stock TW');
+  StartupTaskInitialized := False;
+  StartupTaskTouchedByPage := False;
+
   if PrevVer <> '' then
   begin
     WizardForm.WelcomeLabel2.Caption :=
       FmtMessage(CustomMessage('UpgradeNote'), [PrevVer]) + #13#10#13#10 +
       WizardForm.WelcomeLabel2.Caption;
   end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpSelectTasks) and IsUpgradeInstall and (not StartupTaskInitialized) then
+  begin
+    StartupTaskInitialized := True;
+    if InitialHasStartupReg then
+      WizardSelectTasks('startup')
+    else
+      WizardSelectTasks('!startup');
+  end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = wpSelectTasks then
+    StartupTaskTouchedByPage := True;
+end;
+
+function ShouldWriteStartupEntry(): Boolean;
+begin
+  if IsUpgradeInstall and (not StartupTaskTouchedByPage) then
+    Result := InitialHasStartupReg
+  else
+    Result := WizardIsTaskSelected('startup');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and IsUpgradeInstall and StartupTaskTouchedByPage and InitialHasStartupReg and (not WizardIsTaskSelected('startup')) then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Stock TW');
 end;
 
 function ConfirmDeleteUserData(): Boolean;

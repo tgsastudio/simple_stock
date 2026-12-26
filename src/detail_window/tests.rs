@@ -545,11 +545,152 @@ fn short_window_vertical_layout_prevents_card_footer_overlap_and_negative_plot_a
             assert!(l.vol_b > l.vol_t, "vol_b must be below vol_t");
             assert!(l.vol_t > l.line_b, "vol_t must be below line_b");
         }
-        // 極端矮視窗保護：不產生負高度或反轉座標
+        // 極端矮視窗保護：不產生負高度或反轉座標且不溢出 chart_bottom
         let tiny = compute_detail_vertical_layout(sc(200), dpi);
-        assert!(tiny.total_plot_h > 0);
-        assert!(tiny.line_b > tiny.plot_t);
-        assert!(tiny.vol_b >= tiny.vol_t);
+        assert!(tiny.total_plot_h >= 0);
+        assert!(tiny.plot_t <= tiny.line_b);
+        assert!(tiny.line_b <= tiny.vol_t);
+        assert!(tiny.vol_t <= tiny.vol_b);
+        assert!(tiny.vol_b <= tiny.chart_bottom);
+    }
+}
+
+#[test]
+fn compressed_1080p_288dpi_and_tiny_avail_span_never_overflow_chart_bounds() {
+    let assert_layout_bounds = |l: &DetailVerticalLayout, dpi: u32, is_index: bool, h: i32| {
+        let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+        assert!(
+            l.total_plot_h >= 0,
+            "dpi={dpi} is_index={is_index} h={h}: total_plot_h={} < 0",
+            l.total_plot_h
+        );
+        assert!(
+            l.plot_t <= l.line_b && l.line_b <= l.vol_t && l.vol_t <= l.vol_b,
+            "dpi={dpi} is_index={is_index} h={h}: ordering violated plot_t={} line_b={} vol_t={} vol_b={}",
+            l.plot_t,
+            l.line_b,
+            l.vol_t,
+            l.vol_b
+        );
+        assert!(
+            l.plot_t <= l.chart_bottom,
+            "dpi={dpi} is_index={is_index} h={h}: plot_t={} > chart_bottom={}",
+            l.plot_t,
+            l.chart_bottom
+        );
+        let vol_b_limit = l.chart_bottom - sc(22);
+        if vol_b_limit >= l.chart_top {
+            assert!(
+                l.vol_b <= vol_b_limit,
+                "dpi={dpi} is_index={is_index} h={h}: vol_b={} > vol_b_limit={vol_b_limit}",
+                l.vol_b
+            );
+        } else {
+            assert!(
+                l.vol_b <= l.chart_bottom,
+                "dpi={dpi} is_index={is_index} h={h}: vol_b={} > chart_bottom={}",
+                l.vol_b,
+                l.chart_bottom
+            );
+        }
+        if l.vol_t - l.line_b >= 2 {
+            let div_y = (l.line_b + l.vol_t) / 2;
+            assert!(
+                l.line_b <= div_y && div_y <= l.vol_t && l.vol_t <= l.vol_b,
+                "dpi={dpi} is_index={is_index} h={h}: div_y={div_y} out of [{}..={}, vol_b={}]",
+                l.line_b,
+                l.vol_t,
+                l.vol_b
+            );
+        }
+    };
+
+    // 1920x1080 @ 288 DPI（工作區高度壓縮情境，含最小/初始視窗與多種客戶區高度）
+    let dpi_288 = 288u32;
+    for is_index in [false, true] {
+        for &wa_h in &[984i32, 1032, 1040, 1080] {
+            let (_, min_h) = detail_window_min_track_size(dpi_288, 1920, wa_h);
+            let (_, init_h) = detail_window_initial_size(dpi_288, 1920, wa_h);
+            for h in [min_h, init_h, (min_h - 120).max(1), (min_h - 200).max(1)] {
+                let l = compute_detail_vertical_layout_for_mode(h, dpi_288, is_index);
+                assert_layout_bounds(&l, dpi_288, is_index, h);
+            }
+        }
+        for h in (700..=1080).step_by(2) {
+            let l = compute_detail_vertical_layout_for_mode(h, dpi_288, is_index);
+            assert_layout_bounds(&l, dpi_288, is_index, h);
+        }
+    }
+
+    // 極端矮視窗（涵蓋 avail_span = 0..=2、vol_b_limit < chart_top + min_top_pad 與 vol_b_limit < chart_top）
+    for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
+        let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+        for is_index in [false, true] {
+            for logical_h in (120..=280).step_by(2) {
+                let h = sc(logical_h);
+                let l = compute_detail_vertical_layout_for_mode(h, dpi, is_index);
+                assert_layout_bounds(&l, dpi, is_index, h);
+            }
+            for delta in -4..=4 {
+                let h = sc(266) + delta;
+                let l = compute_detail_vertical_layout_for_mode(h, dpi, is_index);
+                assert_layout_bounds(&l, dpi, is_index, h);
+            }
+        }
+    }
+}
+
+#[test]
+fn compressed_detail_layout_280_to_900_never_overflows_timeline_all_dpi() {
+    for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
+        let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+        for is_index in [false, true] {
+            for logical_h in 280..=900 {
+                let h = sc(logical_h);
+                let l = compute_detail_vertical_layout_for_mode(h, dpi, is_index);
+                assert!(
+                    l.vol_b + sc(19) <= l.chart_bottom,
+                    "dpi={dpi} is_index={is_index} logical_h={logical_h}: timeline bottom ({}) overflows chart_bottom ({})",
+                    l.vol_b + sc(19),
+                    l.chart_bottom
+                );
+                assert!(
+                    l.chart_bottom < l.cards_top,
+                    "dpi={dpi} is_index={is_index} logical_h={logical_h}: chart_bottom ({}) >= cards_top ({})",
+                    l.chart_bottom,
+                    l.cards_top
+                );
+                assert!(
+                    l.cards_bot - l.cards_top >= l.min_cards_h,
+                    "dpi={dpi} is_index={is_index} logical_h={logical_h}: cards_h ({}) < min_cards_h ({})",
+                    l.cards_bot - l.cards_top,
+                    l.min_cards_h
+                );
+                assert!(l.cards_bot < l.foot_top);
+                assert!(l.total_plot_h > 0);
+                assert!(l.line_b > l.plot_t);
+                assert!(l.vol_t > l.line_b);
+                assert!(l.vol_b > l.vol_t);
+            }
+        }
+    }
+}
+
+#[test]
+fn detail_window_initial_and_min_track_sizes_stay_consistent_and_bounded() {
+    for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
+        for &(wa_w, wa_h) in &[(1366, 720), (1920, 984), (2560, 1340), (3840, 2080)] {
+            let (min_w, min_h) = detail_window_min_track_size(dpi, wa_w, wa_h);
+            let (init_w, init_h) = detail_window_initial_size(dpi, wa_w, wa_h);
+            assert!(
+                init_w >= min_w && init_w <= wa_w,
+                "dpi={dpi} wa=({wa_w},{wa_h}): init_w={init_w} min_w={min_w}"
+            );
+            assert!(
+                init_h >= min_h && init_h <= wa_h,
+                "dpi={dpi} wa=({wa_w},{wa_h}): init_h={init_h} min_h={min_h}"
+            );
+        }
     }
 }
 
@@ -565,22 +706,45 @@ fn narrow_kv_cell_protects_value_width_and_records_ellipsis_tooltip() {
                 let cell_w = sc(112);
                 let lbl_gap = sc(6);
 
-                let lbl = lang.lbl_unrealized_pnl();
+                // 涵蓋右側「持股與損益」與左側「當日行情」所有欄位標籤
+                let all_labels = [
+                    lang.lbl_shares(),
+                    lang.lbl_avg_cost(),
+                    lang.lbl_total_cost(),
+                    lang.lbl_market_value(),
+                    lang.lbl_unrealized_pnl(),
+                    lang.lbl_return_pct(),
+                    lang.lbl_open_price(),
+                    lang.lbl_prev_close_price(),
+                    lang.lbl_high_price(),
+                    lang.lbl_low_price(),
+                    lang.lbl_amplitude(),
+                    lang.chart_volume(),
+                    lang.volume(),
+                ];
                 let val = "+12,345.67".to_string();
-                let raw_lbl_w = measure_text_width_gdi(dc, lbl, fonts.small) + lbl_gap;
                 let v_std_w = measure_text_width_gdi(dc, &val, fonts.body_bold);
                 let v_min_w = measure_text_width_gdi(dc, &val, fonts.badge);
-                let (actual_lbl_w, lbl_draw_w, val_avail_w) =
-                    allocate_kv_cell_widths(cell_w, raw_lbl_w, v_std_w, v_min_w, sc(38), lbl_gap);
-                assert!(
-                    val_avail_w >= ((cell_w * 55) / 100).min(v_std_w),
-                    "lang={lang:?} dpi={dpi}: val_avail_w={val_avail_w} compressed below protected floor (cell_w={cell_w}, v_std_w={v_std_w})"
-                );
-                assert!(
-                    val_avail_w >= v_min_w.min(cell_w - sc(38).min((cell_w * 45) / 100)),
-                    "lang={lang:?} dpi={dpi}: val_avail_w={val_avail_w} < v_min_w={v_min_w}"
-                );
-                assert!(actual_lbl_w >= lbl_draw_w);
+                for lbl in all_labels {
+                    let raw_lbl_w = measure_text_width_gdi(dc, lbl, fonts.small) + lbl_gap;
+                    let (actual_lbl_w, lbl_draw_w, val_avail_w) = allocate_kv_cell_widths(
+                        cell_w,
+                        raw_lbl_w,
+                        v_std_w,
+                        v_min_w,
+                        sc(38),
+                        lbl_gap,
+                    );
+                    assert!(
+                        val_avail_w >= ((cell_w * 55) / 100).min(v_std_w),
+                        "lang={lang:?} dpi={dpi} lbl={lbl}: val_avail_w={val_avail_w} compressed below protected floor (cell_w={cell_w}, v_std_w={v_std_w})"
+                    );
+                    assert!(
+                        val_avail_w >= v_min_w.min(cell_w - sc(38).min((cell_w * 45) / 100)),
+                        "lang={lang:?} dpi={dpi} lbl={lbl}: val_avail_w={val_avail_w} < v_min_w={v_min_w}"
+                    );
+                    assert!(actual_lbl_w >= lbl_draw_w);
+                }
 
                 // 透過 draw_kv_rows 實際繪製窄卡片，確認四語系標籤縮略時皆會記錄完整 tooltip
                 let card = RECT {
@@ -589,6 +753,7 @@ fn narrow_kv_cell_protects_value_width_and_records_ellipsis_tooltip() {
                     right: sc(230),
                     bottom: sc(118),
                 };
+                let lbl = lang.lbl_unrealized_pnl();
                 let tip_val = "+1,234,567.89".to_string();
                 let rows = [
                     (
@@ -612,6 +777,33 @@ fn narrow_kv_cell_protects_value_width_and_records_ellipsis_tooltip() {
                         .any(|t| t.text.contains(lbl) && t.text.contains(&tip_val)),
                     "lang={lang:?} dpi={dpi}: expected tooltip containing full label and value, got {:?}",
                     tooltips.iter().map(|t| &t.text).collect::<Vec<_>>()
+                );
+
+                // 左側「當日行情」卡片窄寬下亦須保護核心價格數值並對縮略欄位記錄 tooltip
+                let mkt_lbl = lang.lbl_prev_close_price();
+                let mkt_tip_val = "1,234,567.89".to_string();
+                let mkt_rows = [
+                    (
+                        KvCell::new(lang.lbl_open_price(), "42,589.12".to_string(), 0),
+                        KvCell::new(mkt_lbl, mkt_tip_val.clone(), 0),
+                    ),
+                    (
+                        KvCell::new(lang.lbl_high_price(), "42,710.50".to_string(), 0),
+                        KvCell::new(lang.lbl_low_price(), "42,350.00".to_string(), 0),
+                    ),
+                    (
+                        KvCell::new(lang.chart_volume(), "123,456,789".to_string(), 0),
+                        KvCell::new(lang.lbl_amplitude(), "10.85%".to_string(), 0),
+                    ),
+                ];
+                let mut mkt_tooltips = Vec::new();
+                draw_kv_rows(dc, &card, sc(44), &mkt_rows, &fonts, 0, &mut mkt_tooltips);
+                assert!(
+                    mkt_tooltips
+                        .iter()
+                        .any(|t| t.text.contains(mkt_lbl) && t.text.contains(&mkt_tip_val)),
+                    "lang={lang:?} dpi={dpi}: expected market card tooltip containing full label and value, got {:?}",
+                    mkt_tooltips.iter().map(|t| &t.text).collect::<Vec<_>>()
                 );
             }
         }
@@ -778,6 +970,181 @@ fn detail_labels_and_buttons_fit_across_dpi_and_langs() {
                     pos_title_w <= pos_title_avail,
                     "dpi={dpi} lang={lang:?}: pos_title={pos_title} ({pos_title_w}) > avail={pos_title_avail} (edit_w={edit_w})"
                 );
+            }
+        }
+        DeleteDC(dc);
+        ReleaseDC(ptr::null_mut(), screen_dc);
+    }
+}
+
+#[test]
+fn top_header_560px_no_overlap_and_preserves_price_width_across_dpi_and_langs() {
+    unsafe {
+        let screen_dc = GetDC(ptr::null_mut());
+        let dc = CreateCompatibleDC(screen_dc);
+        let langs = [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja];
+        let dpis = [96u32, 120, 144, 168, 192, 240, 288];
+
+        for &dpi in &dpis {
+            let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+            let min_win_w = sc(560);
+            let pad = sc(14);
+            let top_y = sc(12);
+            let btn_h = sc(26);
+            let row2_y = top_y + sc(30);
+
+            for &lang in &langs {
+                let fonts = DetailFonts::new(dpi, lang);
+
+                // 1. 頂部第一列右側按鈕由右至左排版（btn_web_link -> btn_refresh_icon -> 30s/5m/10m）
+                let mut rx = min_win_w - pad;
+                let web_txt = lang.btn_web_link();
+                let web_w = pill_width_for_text(dc, web_txt, fonts.small_bold, sc(18), sc(58));
+                let web_rc = RECT {
+                    left: rx - web_w,
+                    top: top_y,
+                    right: rx,
+                    bottom: top_y + btn_h,
+                };
+                assert!(
+                    measure_text_width_gdi(dc, web_txt, fonts.small_bold) + sc(8) <= web_w,
+                    "dpi={dpi} lang={lang:?}: web button text overflows pill"
+                );
+                rx -= web_w + sc(6);
+
+                let ref_w = sc(30);
+                let ref_rc = RECT {
+                    left: rx - ref_w,
+                    top: top_y,
+                    right: rx,
+                    bottom: top_y + btn_h,
+                };
+                let ref_meas =
+                    measure_text_width_gdi(dc, lang.btn_refresh_icon(), fonts.small_bold);
+                assert!(
+                    ref_meas <= ref_w - sc(4),
+                    "dpi={dpi} lang={lang:?}: refresh icon ({ref_meas}) overflows ref_w ({ref_w})"
+                );
+                assert!(ref_rc.right < web_rc.left);
+                rx -= ref_w + sc(8);
+
+                let mut prev_left = ref_rc.left;
+                for choice in RefreshChoice::all().iter().rev() {
+                    let cw = sc(36);
+                    let crc = RECT {
+                        left: rx - cw,
+                        top: top_y,
+                        right: rx,
+                        bottom: top_y + btn_h,
+                    };
+                    let c_meas = measure_text_width_gdi(dc, choice.label(), fonts.small_bold);
+                    assert!(
+                        c_meas <= cw - sc(4),
+                        "dpi={dpi} lang={lang:?}: choice {} ({c_meas}) overflows cw ({cw})",
+                        choice.label()
+                    );
+                    assert!(crc.right < prev_left);
+                    prev_left = crc.left;
+                    rx -= cw + sc(4);
+                }
+                let leftmost_btn_x = prev_left;
+
+                // 2. 頂部第一列左側：市場徽章 + 代碼名稱 + index_readonly_badge 不與右側按鈕重疊
+                let mkt_w = sc(30);
+                for market in [Market::Tw, Market::Us] {
+                    let mkt_meas = measure_text_width_gdi(dc, market.badge(), fonts.badge);
+                    assert!(
+                        mkt_meas <= mkt_w - sc(4),
+                        "dpi={dpi} lang={lang:?}: market badge {} ({mkt_meas}) overflows mkt_w ({mkt_w})",
+                        market.badge()
+                    );
+                }
+                let mkt_rc_right = pad + mkt_w;
+                let lx = mkt_rc_right + sc(8);
+                assert!(
+                    rx - sc(10) >= lx + sc(80),
+                    "dpi={dpi} lang={lang:?}: title_max_r hit minimum floor and may overlap right controls (rx={rx}, lx={lx})"
+                );
+                let title_max_r = (rx - sc(10)).max(lx + sc(80));
+                assert!(
+                    title_max_r < leftmost_btn_x,
+                    "dpi={dpi} lang={lang:?}: title_max_r ({title_max_r}) >= leftmost_btn_x ({leftmost_btn_x})"
+                );
+
+                let ro_txt = lang.index_readonly_badge();
+                let ro_w = pill_width_for_text(dc, ro_txt, fonts.badge, sc(14), sc(42));
+                let ro_gap = sc(6);
+                assert!(
+                    title_max_r - lx - ro_w - ro_gap >= sc(80),
+                    "dpi={dpi} lang={lang:?}: index title area too cramped with ro_w={ro_w}"
+                );
+                let avail_for_title = (title_max_r - lx - ro_w - ro_gap).max(sc(40));
+                for title_str in [
+                    "TWII 加權指數",
+                    "GSPC S&P 500",
+                    "NVDA NVIDIA Corporation Long Name",
+                ] {
+                    let title_meas_w = measure_text_width_gdi(dc, title_str, fonts.title);
+                    let actual_title_w = title_meas_w.min(avail_for_title);
+                    let title_right = lx + actual_title_w;
+                    let ro_left = title_right + ro_gap;
+                    assert!(
+                        ro_left + ro_w <= title_max_r && ro_left + ro_w < leftmost_btn_x,
+                        "dpi={dpi} lang={lang:?} title={title_str}: ro_rc right ({}) overlaps right buttons ({leftmost_btn_x})",
+                        ro_left + ro_w
+                    );
+                }
+
+                // 3. 頂部第二列：現價 + 漲跌 vs 右側開/休市徽章，不重疊且完整保留現價寬度
+                for badge in [
+                    lang.market_open_badge(),
+                    lang.market_closed_badge(),
+                    lang.market_extended_badge(),
+                ] {
+                    let st_w = pill_width_for_text(dc, badge, fonts.badge, sc(18), sc(68));
+                    let st_left = min_win_w - pad - st_w;
+                    assert!(
+                        st_left - sc(10) >= pad + sc(40),
+                        "dpi={dpi} lang={lang:?} badge={badge}: st_left={st_left} crowds price area"
+                    );
+                    let avail_right = st_left - sc(10);
+                    let avail_w = avail_right - pad;
+                    let gap_pc = sc(10);
+
+                    for (price_str, chg_str) in [
+                        ("42,589.12", "+1,234.56 (+2.98%)"),
+                        ("123,456.78", "-9,876.54 (-7.41%)"),
+                    ] {
+                        let price_w_lg = measure_text_width_gdi(dc, price_str, fonts.price);
+                        let chg_w_lg = measure_text_width_gdi(dc, chg_str, fonts.change);
+                        let raw_p_w = if price_w_lg + gap_pc + chg_w_lg <= avail_w {
+                            price_w_lg
+                        } else {
+                            measure_text_width_gdi(dc, price_str, fonts.title)
+                        };
+                        let actual_price_w =
+                            raw_p_w.min((avail_w - sc(40)).max(sc(30))).min(avail_w);
+                        let price_rc = RECT {
+                            left: pad,
+                            top: row2_y,
+                            right: pad + actual_price_w,
+                            bottom: row2_y + sc(26),
+                        };
+                        let chg_left = (price_rc.right + gap_pc).min(avail_right);
+                        assert!(
+                            actual_price_w >= raw_p_w,
+                            "dpi={dpi} lang={lang:?} badge={badge} price={price_str}: price width truncated ({actual_price_w} < {raw_p_w})"
+                        );
+                        assert!(
+                            price_rc.right + gap_pc <= chg_left && chg_left < avail_right,
+                            "dpi={dpi} lang={lang:?} badge={badge}: change rect [{chg_left}, {avail_right}] invalid or overlaps price"
+                        );
+                        assert!(
+                            avail_right <= st_left - sc(10),
+                            "dpi={dpi} lang={lang:?} badge={badge}: change rect overlaps market status badge"
+                        );
+                    }
+                }
             }
         }
         DeleteDC(dc);

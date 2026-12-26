@@ -17,6 +17,27 @@ const ID_ADD_LIST: i32 = 208;
 const ID_ADD_STATUS: i32 = 209;
 const ID_ADD_CLOSE: i32 = 210;
 
+const ADD_LIST_Y: i32 = 180;
+const ADD_DEFAULT_LIST_H: i32 = 112;
+const ADD_MIN_LIST_H: i32 = 24;
+const ADD_BTN_GAP: i32 = 12;
+const ADD_BTN_H: i32 = 27;
+const ADD_BOT_MARGIN: i32 = 15;
+
+fn compute_add_stock_layout(dpi: u32, work_area_h: i32) -> ClampedScrollDlgLayout {
+    compute_clamped_scroll_layout(
+        dpi,
+        work_area_h,
+        442,
+        ADD_LIST_Y,
+        ADD_DEFAULT_LIST_H,
+        ADD_MIN_LIST_H,
+        ADD_BTN_GAP,
+        ADD_BTN_H,
+        ADD_BOT_MARGIN,
+    )
+}
+
 struct AddStockState<'a> {
     lang: Lang,
     dark: bool,
@@ -29,6 +50,8 @@ struct AddStockState<'a> {
     search_rx: SearchRx,
     verify_rx: VerifyRx,
     status_is_error: Cell<bool>,
+    in_child_modal: Cell<bool>,
+    pending_verify_msg: Cell<bool>,
     done: AtomicBool,
     alive: Arc<AtomicBool>,
     save_fn: SaveItemFn<'a, StockItem>,
@@ -39,6 +62,36 @@ fn add_stock_has_unsaved_position(hwnd: HWND) -> bool {
         &get_ctrl_text(hwnd, ID_ADD_SHARES),
         &get_ctrl_text(hwnd, ID_ADD_COST),
     )
+}
+
+/// 關閉「新增自選股」前檢查未儲存的持股輸入；使用者取消捨棄時留存視窗並恢復焦點
+fn handle_add_stock_close_request(hwnd: HWND, st: &AddStockState<'_>) {
+    let prev_focus = unsafe { GetFocus() };
+    if add_stock_has_unsaved_position(hwnd) {
+        st.in_child_modal.set(true);
+        let confirmed = confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.add_title());
+        st.in_child_modal.set(false);
+        if !confirmed {
+            unsafe {
+                let sh = GetDlgItem(hwnd, ID_ADD_SHARES);
+                let co = GetDlgItem(hwnd, ID_ADD_COST);
+                let preferred = if prev_focus == co { co } else { sh };
+                if IsWindowEnabled(preferred) != 0 {
+                    SetFocus(preferred);
+                } else {
+                    SetFocus(GetDlgItem(hwnd, ID_ADD_CLOSE));
+                }
+                if st.pending_verify_msg.replace(false) {
+                    PostMessageW(hwnd, WM_APP_DLG_ASYNC, 1, 0);
+                }
+            }
+            return;
+        }
+    }
+    st.alive.store(false, Ordering::Release);
+    *st.verify_rx.borrow_mut() = None;
+    *st.search_rx.borrow_mut() = None;
+    st.done.store(true, Ordering::Release);
 }
 
 fn read_add_position(hwnd: HWND, st: &AddStockState<'_>) -> Option<(f64, f64)> {
@@ -160,6 +213,10 @@ unsafe extern "system" fn add_stock_wndproc(
         }
         WM_APP_DLG_ASYNC => {
             if wparam == 1 {
+                if st.in_child_modal.get() {
+                    st.pending_verify_msg.set(true);
+                    return 0;
+                }
                 let mut disconnected = false;
                 let recv_verify = {
                     let mut rx_opt = st.verify_rx.borrow_mut();
@@ -194,6 +251,9 @@ unsafe extern "system" fn add_stock_wndproc(
                         ID_ADD_STATUS,
                         &QuoteError::new(QuoteErrorKind::NetworkConnect).summary(st.lang),
                     );
+                    unsafe {
+                        SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
+                    }
                 }
                 if let Some((mut item, verify_res)) = recv_verify {
                     set_ctrl_enabled(hwnd, ID_ADD_DIRECT, true);
@@ -223,6 +283,9 @@ unsafe extern "system" fn add_stock_wndproc(
                                 );
                             } else {
                                 set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.symbol_not_found());
+                            }
+                            unsafe {
+                                SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
                             }
                         }
                     }
@@ -259,6 +322,9 @@ unsafe extern "system" fn add_stock_wndproc(
                     ID_ADD_STATUS,
                     &QuoteError::new(QuoteErrorKind::SearchConnect).summary(st.lang),
                 );
+                unsafe {
+                    SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
+                }
             }
             if let Some(res) = recv_res {
                 set_ctrl_enabled(hwnd, ID_ADD_SEARCH, true);
@@ -331,10 +397,20 @@ unsafe extern "system" fn add_stock_wndproc(
                                 st.lang.search_results_header()
                             },
                         );
+                        unsafe {
+                            SetFocus(if is_empty {
+                                GetDlgItem(hwnd, ID_ADD_SYM)
+                            } else {
+                                lb
+                            });
+                        }
                     }
                     Err(qe) => {
                         st.status_is_error.set(true);
                         set_ctrl_text(hwnd, ID_ADD_STATUS, &qe.summary(st.lang));
+                        unsafe {
+                            SetFocus(GetDlgItem(hwnd, ID_ADD_SYM));
+                        }
                     }
                 }
             }
@@ -511,22 +587,12 @@ unsafe extern "system" fn add_stock_wndproc(
                     }
                 }
             } else if id == ID_ADD_CLOSE || id == IDCANCEL {
-                if add_stock_has_unsaved_position(hwnd)
-                    && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.add_title())
-                {
-                    return 0;
-                }
-                st.done.store(true, Ordering::Release);
+                handle_add_stock_close_request(hwnd, st);
             }
             0
         }
         WM_CLOSE => {
-            if add_stock_has_unsaved_position(hwnd)
-                && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.add_title())
-            {
-                return 0;
-            }
-            st.done.store(true, Ordering::Release);
+            handle_add_stock_close_request(hwnd, st);
             0
         }
         WM_DESTROY => {
@@ -563,7 +629,9 @@ where
         RegisterClassW(&wc);
     }
 
-    let (dlg_w, dlg_h) = dlg_outer_size(dpi, 442, 346);
+    let (_, _, _, wa_h) = parent_work_area(parent);
+    let layout = compute_add_stock_layout(dpi, wa_h);
+    let (dlg_w, dlg_h) = (layout.outer_w, layout.outer_h);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(lang.add_title());
 
@@ -756,9 +824,9 @@ where
         "",
         WS_BORDER | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | LBS_NOTIFY as u32,
         18,
-        180,
+        ADD_LIST_Y,
         406,
-        112,
+        layout.scroll_h_l,
         ID_ADD_LIST,
         font,
     );
@@ -772,9 +840,9 @@ where
         lang.btn_add_direct(),
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         214,
-        304,
+        layout.btn_y_l,
         118,
-        27,
+        ADD_BTN_H,
         ID_ADD_DIRECT,
         font,
     );
@@ -786,9 +854,9 @@ where
         lang.btn_close(),
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         340,
-        304,
+        layout.btn_y_l,
         84,
-        27,
+        ADD_BTN_H,
         ID_ADD_CLOSE,
         font,
     );
@@ -805,6 +873,8 @@ where
         search_rx: RefCell::new(None),
         verify_rx: RefCell::new(None),
         status_is_error: Cell::new(false),
+        in_child_modal: Cell::new(false),
+        pending_verify_msg: Cell::new(false),
         done: AtomicBool::new(false),
         alive: Arc::new(AtomicBool::new(true)),
         save_fn: RefCell::new(Box::new(save_fn)),
@@ -826,4 +896,33 @@ where
         DeleteObject(small_font as _);
     }
     state.added.into_inner()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_stock_layout_fits_compact_and_high_dpi_work_areas() {
+        for &(dpi, wa_h) in &[
+            (96, 720),
+            (144, 720),
+            (192, 720),
+            (192, 984),
+            (240, 984),
+            (288, 984),
+            (288, 1340),
+        ] {
+            let l = compute_add_stock_layout(dpi, wa_h);
+            assert!(
+                l.outer_h <= wa_h - sc(dpi, 16),
+                "dpi={dpi} wa_h={wa_h}: outer_h ({}) > safe ({})",
+                l.outer_h,
+                wa_h - sc(dpi, 16)
+            );
+            assert!(l.scroll_h_l >= ADD_MIN_LIST_H);
+            assert!(ADD_LIST_Y + l.scroll_h_l < l.btn_y_l);
+            assert!(l.btn_y_l + ADD_BTN_H < l.client_h_l);
+        }
+    }
 }

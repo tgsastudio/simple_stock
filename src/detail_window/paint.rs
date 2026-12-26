@@ -517,7 +517,7 @@ impl DetailState {
             };
             let msg = format!(
                 "{}   {} {}   {} {} ({})   {} {}",
-                self.format_ts_hm(pt.ts),
+                chart_axis::format_ts_hm_for_market(self.item.market, pt.ts),
                 lang.crosshair_price(),
                 format_number(pt.price, dec),
                 lang.crosshair_change(),
@@ -612,7 +612,25 @@ impl DetailState {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
             } else {
-                self.paint_chart_data(dc, c, prev_close.unwrap_or(c.prev_close), &geom, &pal, dark);
+                unsafe {
+                    let saved_dc = SaveDC(dc);
+                    IntersectClipRect(
+                        dc,
+                        chart_rc.left,
+                        chart_rc.top,
+                        chart_rc.right,
+                        chart_rc.bottom,
+                    );
+                    self.paint_chart_data(
+                        dc,
+                        c,
+                        prev_close.unwrap_or(c.prev_close),
+                        &geom,
+                        &pal,
+                        dark,
+                    );
+                    RestoreDC(dc, saved_dc);
+                }
             }
         } else if self.loading {
             draw_text_rect(
@@ -912,27 +930,31 @@ impl DetailState {
 
         unsafe {
             // K/折線與成交量分隔線
-            let dpen = CreatePen(PS_SOLID, 1, div_col);
-            let old_pen = SelectObject(dc, dpen as _);
-            MoveToEx(dc, plot_l, line_b + sc(4), ptr::null_mut());
-            LineTo(dc, plot_r, line_b + sc(4));
-            let vol_lbl_rc = RECT {
-                left: plot_r + sc(6),
-                top: vol_t,
-                right: plot_r + axis_w,
-                bottom: vol_t + sc(16),
-            };
-            draw_text_rect(
-                dc,
-                lang.chart_volume(),
-                &vol_lbl_rc,
-                text_dim,
-                self.fonts.small,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            SelectObject(dc, old_pen);
-            DeleteObject(dpen as _);
+            if vol_t - line_b >= 2 {
+                let div_y = (line_b + vol_t) / 2;
+                let dpen = CreatePen(PS_SOLID, 1, div_col);
+                let old_pen = SelectObject(dc, dpen as _);
+                MoveToEx(dc, plot_l, div_y, ptr::null_mut());
+                LineTo(dc, plot_r, div_y);
+                SelectObject(dc, old_pen);
+                DeleteObject(dpen as _);
+            }
+            if vol_b - vol_t >= sc(10) {
+                let vol_lbl_rc = RECT {
+                    left: plot_r + sc(6),
+                    top: vol_t,
+                    right: plot_r + axis_w,
+                    bottom: (vol_t + sc(16)).min(vol_b),
+                };
+                draw_text_rect(
+                    dc,
+                    lang.chart_volume(),
+                    &vol_lbl_rc,
+                    text_dim,
+                    self.fonts.small,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
         }
 
         // 底部完整開市時間軸刻度（依語意時間點定位，附窄視窗防重疊保護）
@@ -1350,7 +1372,10 @@ impl DetailState {
         let max_vol = ctx.max_vol;
 
         // 成交量柱狀圖（依完整開市分鐘數計算固定柱寬，開盤初期不會過寬重疊）
-        let vol_h = (vol_b - vol_t).max(4);
+        let vol_h = vol_b - vol_t;
+        if vol_h <= 0 {
+            return;
+        }
         let expected_bars = ((axis.end_ts - axis.start_ts) / 60).max(1) as f32;
         let bar_w = ((plot_w as f32 / expected_bars) * 0.72).round().max(1.0) as i32;
         unsafe {

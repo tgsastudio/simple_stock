@@ -362,7 +362,7 @@ fn worker_status_and_error_transitions() {
     );
     assert_eq!(status, WorkerStatus::Updated);
     assert_eq!(
-        last_error.as_ref().map(|e| e.kind),
+        last_error.as_ref().and_then(|e| e.quote_kind()),
         Some(QuoteErrorKind::NetworkTimeout)
     );
 
@@ -376,16 +376,16 @@ fn worker_status_and_error_transitions() {
     );
     assert_eq!(status, WorkerStatus::Updated);
     assert_eq!(
-        last_error.as_ref().map(|e| e.kind),
+        last_error.as_ref().and_then(|e| e.quote_kind()),
         Some(QuoteErrorKind::TwConnectionFailed)
     );
 
-    // 3. Status(Updated) -> 清除 last_error
+    // 3. Status(Updated) -> 清除報價錯誤 last_error
     apply_worker_status_event(&mut status, &mut last_error, WorkerStatus::Updated);
     assert_eq!(status, WorkerStatus::Updated);
     assert!(last_error.is_none());
 
-    // 4. Status(Updating) 不會清除既有錯誤，Status(IdleClosed) 才清除 last_error
+    // 4. Status(Updating) 不會清除既有錯誤，Status(IdleClosed) 才清除報價錯誤 last_error
     apply_worker_error_event(
         &mut status,
         &mut last_error,
@@ -398,4 +398,359 @@ fn worker_status_and_error_transitions() {
     apply_worker_status_event(&mut status, &mut last_error, WorkerStatus::IdleClosed);
     assert_eq!(status, WorkerStatus::IdleClosed);
     assert!(last_error.is_none());
+
+    // 5. Status(Updated / IdleClosed) 不可清除未解決的 SaveError
+    last_error = Some(AppError::Save(SaveError::DpapiFailed));
+    apply_worker_status_event(&mut status, &mut last_error, WorkerStatus::Updated);
+    assert!(matches!(
+        last_error,
+        Some(AppError::Save(SaveError::DpapiFailed))
+    ));
+    apply_worker_status_event(&mut status, &mut last_error, WorkerStatus::IdleClosed);
+    assert!(matches!(
+        last_error,
+        Some(AppError::Save(SaveError::DpapiFailed))
+    ));
+}
+
+#[test]
+fn worker_error_and_refresh_preserve_unresolved_save_error() {
+    use crate::i18n::QuoteErrorKind;
+
+    // apply_worker_error_event 不可覆蓋未解決的 SaveError，但仍須將 Updating 轉為 Updated
+    let mut status = WorkerStatus::Updating;
+    let mut last_error = Some(AppError::Save(SaveError::DpapiFailed));
+    apply_worker_error_event(
+        &mut status,
+        &mut last_error,
+        QuoteError::new(QuoteErrorKind::NetworkTimeout),
+    );
+    assert_eq!(status, WorkerStatus::Updated);
+    assert!(matches!(
+        last_error,
+        Some(AppError::Save(SaveError::DpapiFailed))
+    ));
+
+    // clear_quote_error_on_refresh 僅清除 QuoteError，保留 SaveError 與 None
+    let mut quote_err = Some(AppError::Quote(QuoteError::new(
+        QuoteErrorKind::NetworkConnect,
+    )));
+    clear_quote_error_on_refresh(&mut quote_err);
+    assert!(quote_err.is_none());
+
+    let mut save_err = Some(AppError::Save(SaveError::DpapiFailed));
+    clear_quote_error_on_refresh(&mut save_err);
+    assert!(matches!(
+        save_err,
+        Some(AppError::Save(SaveError::DpapiFailed))
+    ));
+
+    let mut no_err = None;
+    clear_quote_error_on_refresh(&mut no_err);
+    assert!(no_err.is_none());
+}
+
+#[test]
+fn app_error_save_localizes_via_save_error_describe_across_all_langs() {
+    let err = AppError::Save(SaveError::RenameFailed("locked".to_string()));
+    for lang in [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
+        let expected = SaveError::RenameFailed("locked".to_string()).describe(lang);
+        assert!(!expected.is_empty());
+        assert_eq!(err.summary(lang), expected);
+        assert_eq!(err.diagnostic(lang), expected);
+    }
+}
+
+#[test]
+fn try_save_once_with_retry_retries_once_on_error() {
+    let mut attempts = 0;
+    let res = try_save_once_with_retry(|| {
+        attempts += 1;
+        Ok(())
+    });
+    assert_eq!(res, Ok(()));
+    assert_eq!(attempts, 1);
+
+    let mut attempts = 0;
+    let res = try_save_once_with_retry(|| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(SaveError::RenameFailed("transient".to_string()))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(res, Ok(()));
+    assert_eq!(attempts, 2);
+
+    let mut attempts = 0;
+    let res = try_save_once_with_retry(|| {
+        attempts += 1;
+        Err(SaveError::DpapiFailed)
+    });
+    assert_eq!(res, Err(SaveError::DpapiFailed));
+    assert_eq!(attempts, 2);
+}
+
+#[test]
+fn compute_list_bottom_clamps_to_list_top_and_respects_status_bar() {
+    // 正常視窗高度：清單下緣止於狀態列與邊距之上
+    assert_eq!(compute_list_bottom(560, 24, 4, 120), 532);
+    assert_eq!(compute_list_bottom(400, 0, 8, 96), 392);
+
+    // 最小高度且開啟大盤指數時，list_top 可能接近或高於視窗可用底線；
+    // list_bottom 須夾限於 list_top（不強推 +40px 覆蓋狀態列）
+    let bottom = compute_list_bottom(220, 24, 4, 210);
+    assert_eq!(bottom, 210);
+    assert!(bottom <= 210);
+
+    // 剛好貼齊狀態列邊界時
+    assert_eq!(compute_list_bottom(238, 24, 4, 210), 210);
+
+    // 極端極矮高度（height - bottom_bar_h - bottom_gap < 0）仍夾限為 list_top
+    assert_eq!(compute_list_bottom(20, 24, 4, 180), 180);
+}
+
+#[test]
+fn remap_fx_hit_rects_indices_swaps_fx_targets_only() {
+    let dummy_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 40,
+    };
+    let mut hits = vec![
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxCard(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxDragHandle(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxCard(2),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxDragHandle(2),
+        },
+        // 範圍外匯率索引與非匯率目標應保持不變
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxCard(5),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxConverterBar,
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::StockCard(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::DragHandle(2),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::Refresh,
+        },
+    ];
+
+    remap_fx_hit_rects_indices(&mut hits, &[0, 2], &[2, 0]);
+
+    let targets: Vec<HitTarget> = hits.into_iter().map(|h| h.target).collect();
+    assert_eq!(
+        targets,
+        vec![
+            HitTarget::FxCard(2),
+            HitTarget::FxDragHandle(2),
+            HitTarget::FxCard(0),
+            HitTarget::FxDragHandle(0),
+            HitTarget::FxCard(5),
+            HitTarget::FxConverterBar,
+            HitTarget::StockCard(0),
+            HitTarget::DragHandle(2),
+            HitTarget::Refresh,
+        ]
+    );
+}
+
+#[test]
+fn main_window_narrow_layouts_fit_across_dpi_and_langs() {
+    use crate::win32_util::price_change_sign;
+    use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC};
+
+    unsafe {
+        let screen_dc = GetDC(ptr::null_mut());
+        let dc = CreateCompatibleDC(screen_dc);
+        assert!(!dc.is_null());
+
+        let langs = [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja];
+        let dpis = [96u32, 120, 144, 168, 192, 240, 288];
+
+        for &dpi in &dpis {
+            let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+
+            for &lang in &langs {
+                let mut fonts = FontSet::new(dpi, lang);
+
+                // 1. 頂部刷新按鈕（btn_top_refresh，寬度 sc(22)，兩模式共用）
+                let refresh_lbl = lang.btn_top_refresh();
+                let refresh_w = measure_text_width_gdi(dc, refresh_lbl, fonts.small);
+                let refresh_avail = sc(22) - sc(2);
+                assert!(
+                    refresh_w > 0 && refresh_w <= refresh_avail,
+                    "btn_top_refresh '{refresh_lbl}' overflow @ {dpi}dpi {lang:?}: {refresh_w} > {refresh_avail}"
+                );
+
+                // 2. 篩選分頁文字（filter_tw / filter_us / filter_fx）於浮動 260px 與標準 300px
+                for (mode_name, win_w, base_tab_px) in
+                    [("Floating260", 260, 42), ("Standard300", 300, 48)]
+                {
+                    let pad = sc(10);
+                    let bar_right = sc(win_w) - pad;
+                    let mut fx = pad;
+                    let base_tab_w = sc(base_tab_px);
+
+                    for (tab_name, lbl, has_open_dot) in [
+                        ("filter_tw", lang.filter_tw(), true),
+                        ("filter_us", lang.filter_us(), true),
+                        ("filter_fx", lang.filter_fx(), false),
+                    ] {
+                        let tab_w = if has_open_dot {
+                            base_tab_w + sc(8)
+                        } else {
+                            base_tab_w
+                        };
+                        let txt_avail = if has_open_dot { tab_w - sc(10) } else { tab_w };
+                        let tw = measure_text_width_gdi(dc, lbl, fonts.small);
+                        assert!(
+                            tw <= txt_avail,
+                            "{mode_name} {tab_name} '{lbl}' overflow @ {dpi}dpi {lang:?}: {tw} > {txt_avail}"
+                        );
+                        if has_open_dot {
+                            // 開市綠點右緣約在 fr.left + sc(9) + sc(3).max(2) = sc(12)，置中文字不應覆蓋綠點
+                            let centered_left_offset = sc(10) + (txt_avail - tw) / 2;
+                            let dot_right_offset = sc(9) + sc(3).max(2);
+                            assert!(
+                                centered_left_offset >= dot_right_offset,
+                                "{mode_name} {tab_name} '{lbl}' collides with open dot @ {dpi}dpi {lang:?}: {centered_left_offset} < {dot_right_offset}"
+                            );
+                        }
+                        fx += tab_w + sc(4);
+                    }
+                    assert!(
+                        fx - sc(4) <= bar_right,
+                        "{mode_name} filter tabs exceed window width @ {dpi}dpi {lang:?}: {} > {bar_right}",
+                        fx - sc(4)
+                    );
+                }
+
+                // 3. 窄寬度（260px 浮動最小寬 / 300px 標準最小寬，含捲軸保留 sc(8)）卡片第 3 列大額損益與虧損警示膠囊
+                for (mode_name, win_w, allow_drag) in
+                    [("Floating260", 260, false), ("Standard300", 300, true)]
+                {
+                    let pad = sc(10);
+                    let sb_reserve = sc(8);
+                    let card_left = pad;
+                    let card_right = sc(win_w) - pad - sb_reserve;
+                    let lx = card_left + sc(10) + if allow_drag { sc(22) } else { 0 };
+                    let right_pad = card_right - sc(10);
+                    let mid_x = card_left + (card_right - card_left) / 2 + sc(8);
+                    let right_left = mid_x - sc(18);
+                    let gap = sc(6);
+                    let row3_w = (right_pad - lx).max(0);
+                    let min_hold_w = sc(64).min((row3_w - gap).max(0) * 35 / 100);
+                    let pnl_max_left = (right_left - sc(42))
+                        .max(lx + min_hold_w + gap)
+                        .min(right_pad);
+                    let pnl_avail_w = (right_pad - pnl_max_left).max(0);
+
+                    assert!(
+                        min_hold_w >= sc(48),
+                        "{mode_name} min_hold_w too narrow @ {dpi}dpi {lang:?}: {min_hold_w}"
+                    );
+
+                    for (case_name, profit, pct, is_loss_alert) in [
+                        ("large_gain", 12_345_678.0, 123.45, false),
+                        ("large_loss", -12_345_678.0, -45.67, false),
+                        ("loss_alert_pill", -12_345_678.0, -45.67, true),
+                    ] {
+                        let p_sign = price_change_sign(profit);
+                        let disp_pct = norm_zero_pct(pct);
+                        let format_pnl = |amt: String, with_label: bool| {
+                            let prefix = if is_loss_alert {
+                                if with_label {
+                                    format!("⚠ {} ", lang.label_pnl())
+                                } else {
+                                    "⚠ ".to_string()
+                                }
+                            } else if with_label {
+                                format!("{} ", lang.label_pnl())
+                            } else {
+                                String::new()
+                            };
+                            format!("{prefix}{p_sign}{amt} ({p_sign}{disp_pct:.2}%)")
+                        };
+                        let full_pnl_txt = format_pnl(format_number(profit, 0), true);
+                        let pill_pad = if is_loss_alert { sc(12) } else { 0 };
+                        let pnl_text_avail = (pnl_avail_w - pill_pad).max(0);
+                        let fits_pnl = |s: &str| {
+                            measure_text_width_gdi(dc, s, fonts.small_bold) <= pnl_text_avail
+                                || measure_text_width_gdi(dc, s, fonts.xs_bold) <= pnl_text_avail
+                        };
+                        let pnl_txt = if fits_pnl(&full_pnl_txt) {
+                            full_pnl_txt
+                        } else {
+                            let compact_amt = format_compact_amount(profit, lang);
+                            let compact_labeled = format_pnl(compact_amt.clone(), true);
+                            if fits_pnl(&compact_labeled) {
+                                compact_labeled
+                            } else {
+                                format_pnl(compact_amt, false)
+                            }
+                        };
+                        let pnl_font = if measure_text_width_gdi(dc, &pnl_txt, fonts.small_bold)
+                            <= pnl_text_avail
+                        {
+                            fonts.small_bold
+                        } else {
+                            fonts.xs_bold
+                        };
+                        let pnl_tw = measure_text_width_gdi(dc, &pnl_txt, pnl_font);
+
+                        assert!(
+                            pnl_tw <= pnl_text_avail,
+                            "{mode_name} {case_name} '{pnl_txt}' overflow @ {dpi}dpi {lang:?}: {pnl_tw} > {pnl_text_avail}"
+                        );
+
+                        let hold_right = if is_loss_alert {
+                            let pill_left = (right_pad - pnl_tw - sc(12)).max(pnl_max_left);
+                            assert!(
+                                pill_left >= pnl_max_left,
+                                "{mode_name} {case_name} pill_left < pnl_max_left @ {dpi}dpi {lang:?}"
+                            );
+                            (pill_left - gap).max(lx)
+                        } else {
+                            let pnl_actual_left = (right_pad - pnl_tw).max(pnl_max_left);
+                            (pnl_actual_left - gap).max(lx)
+                        };
+                        let hold_avail = hold_right - lx;
+                        assert!(
+                            hold_avail >= min_hold_w,
+                            "{mode_name} {case_name} hold_avail crushed @ {dpi}dpi {lang:?}: {hold_avail} < {min_hold_w}"
+                        );
+                    }
+                }
+
+                fonts.destroy();
+            }
+        }
+
+        DeleteDC(dc);
+        ReleaseDC(ptr::null_mut(), screen_dc);
+    }
 }

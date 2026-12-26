@@ -2,7 +2,9 @@
 //! - 台股：優先透過證交所/櫃買中心公開即時 API 單次批次查詢，查無資料時自動切換 Yahoo Finance 備援。
 //! - 美股：透過 Yahoo Finance v8 chart 公開端點查詢（無需登入或 crumb）。
 
-use crate::config::{FxPair, Market, StockItem, TW_MARKET_INDICES, US_MARKET_INDICES};
+use crate::config::{
+    FxPair, Market, MarketIndexSpec, StockItem, TW_MARKET_INDICES, US_MARKET_INDICES,
+};
 use crate::i18n::{QuoteError, QuoteErrorKind};
 use crate::market_hours::TradingPeriod;
 use chrono::{Local, Utc};
@@ -231,6 +233,22 @@ fn should_short_circuit_batch(err: &QuoteError) -> bool {
     )
 }
 
+/// 空白自選股僅抓取大盤指數時，若未取消且指數全部失敗，回傳最後錯誤或預設連線錯誤
+fn finalize_empty_watchlist_indices_error(
+    include_indices: bool,
+    indices_empty: bool,
+    cancelled: bool,
+    last_err: Option<QuoteError>,
+    fallback_kind: QuoteErrorKind,
+    source: &'static str,
+) -> Option<QuoteError> {
+    if include_indices && indices_empty && !cancelled {
+        Some(last_err.unwrap_or_else(|| QuoteError::new(fallback_kind).with_source(source)))
+    } else {
+        None
+    }
+}
+
 /// 將 `ureq::Error` 轉為結構化 `QuoteError`（完整技術錯誤僅存於 `detail` 供診斷複製，不放入 `summary`）
 fn ureq_err_to_quote_error(
     err: ureq::Error,
@@ -261,9 +279,323 @@ fn ureq_err_to_quote_error(
     qe
 }
 
+fn quote_err_detail(err: &QuoteError) -> String {
+    err.detail
+        .clone()
+        .unwrap_or_else(|| format!("{:?}", err.kind))
+}
+
+struct TwBatchAcc<'a> {
+    result: HashMap<String, QuoteData>,
+    indices_result: HashMap<String, QuoteData>,
+    details: Vec<String>,
+    any_source_responded: bool,
+    last_err: Option<QuoteError>,
+    by_code: HashMap<String, Vec<&'a StockItem>>,
+}
+
+impl<'a> TwBatchAcc<'a> {
+    fn new(items: &[&'a StockItem]) -> Self {
+        let mut by_code: HashMap<String, Vec<&'a StockItem>> = HashMap::new();
+        for &item in items {
+            let clean = sanitize_symbol(&item.symbol);
+            let code = normalize_tw_code(&clean);
+            if !code.is_empty() {
+                by_code.entry(code.to_string()).or_default().push(item);
+            }
+        }
+        Self {
+            result: HashMap::new(),
+            indices_result: HashMap::new(),
+            details: Vec::new(),
+            any_source_responded: false,
+            last_err: None,
+            by_code,
+        }
+    }
+
+    fn merge_cnyes(
+        &mut self,
+        cnyes_map: HashMap<String, QuoteData>,
+        cnyes_indices: HashMap<String, QuoteData>,
+        cnyes_err: Option<QuoteError>,
+    ) {
+        if !cnyes_map.is_empty() {
+            self.any_source_responded = true;
+            self.result.extend(cnyes_map);
+        }
+        self.indices_result.extend(cnyes_indices);
+        if let Some(e) = cnyes_err {
+            self.details
+                .push(format!("Cnyes: {}", quote_err_detail(&e)));
+            self.last_err = Some(e);
+        }
+    }
+
+    fn into_results(
+        self,
+        items_empty: bool,
+    ) -> (
+        Result<HashMap<String, QuoteData>, QuoteError>,
+        HashMap<String, QuoteData>,
+    ) {
+        let stock_res = if self.result.is_empty() && !items_empty {
+            let mut err = self.last_err.unwrap_or_else(|| {
+                let kind = if self.any_source_responded {
+                    QuoteErrorKind::QuoteNotFound
+                } else {
+                    QuoteErrorKind::TwConnectionFailed
+                };
+                QuoteError::new(kind).with_source("TW")
+            });
+            if !self.details.is_empty() {
+                err = err.with_detail(self.details.join("\n"));
+            }
+            Err(err)
+        } else {
+            Ok(self.result)
+        };
+        (stock_res, self.indices_result)
+    }
+}
+
+fn insert_tw_quote_for_code(
+    code: &str,
+    parsed: QuoteData,
+    raw_quote_name: Option<&str>,
+    by_code: &HashMap<String, Vec<&StockItem>>,
+    stock_result: &mut HashMap<String, QuoteData>,
+) {
+    if let Some(matched) = by_code.get(code) {
+        for &matched_item in matched {
+            let mut q = parsed.clone();
+            q.symbol = matched_item.symbol.to_uppercase();
+            q.display_name = matched_item.resolve_quote_display_name(raw_quote_name);
+            stock_result.insert(matched_item.key(), q);
+        }
+    } else {
+        let key = format!("{:?}:{}", Market::Tw, code);
+        stock_result.insert(key, parsed);
+    }
+}
+
+fn fetch_mis_json(agent: &ureq::Agent, channels: &[String]) -> Result<Value, QuoteError> {
+    let ts = Utc::now().timestamp_millis();
+    let url = format!(
+        "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={}&json=1&delay=0&_={ts}",
+        channels.join("|")
+    );
+    let resp = agent
+        .get(&url)
+        .set("Referer", "https://mis.twse.com.tw/")
+        .set("Cache-Control", "no-cache")
+        .call()
+        .map_err(|e| ureq_err_to_quote_error(e, Some("TWSE"), None, false))?;
+    read_json_limited(resp, MAX_JSON_RESPONSE_BYTES).map_err(|e| {
+        QuoteError::new(QuoteErrorKind::InvalidResponse)
+            .with_source("TWSE")
+            .with_detail(e.to_string())
+    })
+}
+
+fn parse_mis_tw_stock_response(body: &Value, acc: &mut TwBatchAcc<'_>) {
+    let rt_ok = body.get("rtcode").and_then(|v| v.as_str()) == Some("0000");
+    if !rt_ok {
+        let rt = body
+            .get("rtcode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("missing");
+        acc.details.push(format!("TWSE: rtcode={rt}"));
+        acc.last_err.get_or_insert_with(|| {
+            QuoteError::new(QuoteErrorKind::InvalidResponse).with_source("TWSE")
+        });
+        return;
+    }
+    acc.any_source_responded = true;
+    let Some(arr) = body.get("msgArray").and_then(|v| v.as_array()) else {
+        acc.details.push("TWSE: missing msgArray".to_string());
+        acc.last_err.get_or_insert_with(|| {
+            QuoteError::new(QuoteErrorKind::InvalidResponse).with_source("TWSE")
+        });
+        return;
+    };
+    let updated_at = now_hms();
+    for entry in arr {
+        let Some(raw_code) = entry
+            .get("c")
+            .and_then(|v| v.as_str())
+            .filter(|c| !c.is_empty())
+        else {
+            continue;
+        };
+        let norm_code = normalize_tw_code(&raw_code.to_uppercase()).to_string();
+        let Some(parsed) = parse_mis_quote_entry(
+            entry,
+            norm_code.clone(),
+            &norm_code,
+            Market::Tw,
+            &updated_at,
+        ) else {
+            continue;
+        };
+        let raw_quote_name = entry.get("n").and_then(|v| v.as_str());
+        insert_tw_quote_for_code(
+            &norm_code,
+            parsed,
+            raw_quote_name,
+            &acc.by_code,
+            &mut acc.result,
+        );
+    }
+}
+
+/// Returns `true` if cancelled mid-flight.
+fn fetch_mis_tw_missing_into(
+    agent: &ureq::Agent,
+    missing: &[&StockItem],
+    acc: &mut TwBatchAcc<'_>,
+    cancel: &AtomicBool,
+) -> bool {
+    for chunk in missing.chunks(25) {
+        if cancel.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut channels = Vec::with_capacity(chunk.len() * 2);
+        for item in chunk {
+            let clean = sanitize_symbol(&item.symbol);
+            let code = normalize_tw_code(&clean);
+            if code.is_empty() {
+                continue;
+            }
+            let encoded = url_encode_component(code);
+            channels.push(format!("tse_{encoded}.tw"));
+            channels.push(format!("otc_{encoded}.tw"));
+        }
+        if channels.is_empty() {
+            continue;
+        }
+        match fetch_mis_json(agent, &channels) {
+            Ok(body) => parse_mis_tw_stock_response(&body, acc),
+            Err(qe) => {
+                let prefix = if qe.kind == QuoteErrorKind::InvalidResponse {
+                    "TWSE JSON"
+                } else {
+                    "TWSE"
+                };
+                acc.details
+                    .push(format!("{prefix}: {}", quote_err_detail(&qe)));
+                let stop = should_short_circuit_batch(&qe);
+                acc.last_err = Some(qe);
+                if stop {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+enum TwYahooOutcome {
+    Found(QuoteData),
+    Cancelled,
+    Failed {
+        err: QuoteError,
+        detail: String,
+        any_responded: bool,
+        stop: bool,
+    },
+}
+
+fn fetch_yahoo_tw_symbol(
+    agent: &ureq::Agent,
+    code: &str,
+    item: &StockItem,
+    cancel: &AtomicBool,
+) -> TwYahooOutcome {
+    let e_tw = match fetch_yahoo_single(agent, &format!("{code}.TW"), item, false) {
+        Ok(q) => return TwYahooOutcome::Found(q),
+        Err(e) => e,
+    };
+    if should_short_circuit_batch(&e_tw) {
+        return TwYahooOutcome::Failed {
+            detail: format!("Yahoo ({code}.TW): {}", quote_err_detail(&e_tw)),
+            err: e_tw,
+            any_responded: false,
+            stop: true,
+        };
+    }
+    if cancel.load(Ordering::Acquire) {
+        return TwYahooOutcome::Cancelled;
+    }
+    match fetch_yahoo_single(agent, &format!("{code}.TWO"), item, false) {
+        Ok(q) => TwYahooOutcome::Found(q),
+        Err(e_two) => {
+            let detail = format!(
+                "Yahoo ({code}.TW): {}; ({code}.TWO): {}",
+                quote_err_detail(&e_tw),
+                quote_err_detail(&e_two)
+            );
+            let any_responded = !e_tw.is_network_error() || !e_two.is_network_error();
+            let stop = should_short_circuit_batch(&e_two);
+            TwYahooOutcome::Failed {
+                err: e_two,
+                detail,
+                any_responded,
+                stop,
+            }
+        }
+    }
+}
+
+/// Returns `true` if cancelled mid-flight.
+fn fetch_yahoo_tw_missing_into(
+    agent: &ureq::Agent,
+    items: &[&StockItem],
+    acc: &mut TwBatchAcc<'_>,
+    cancel: &AtomicBool,
+) -> bool {
+    for item in items {
+        if cancel.load(Ordering::Acquire) {
+            return true;
+        }
+        let key = item.key();
+        if acc.result.contains_key(&key) {
+            continue;
+        }
+        let clean = sanitize_symbol(&item.symbol);
+        let code = normalize_tw_code(&clean);
+        if code.is_empty() {
+            continue;
+        }
+        match fetch_yahoo_tw_symbol(agent, code, item, cancel) {
+            TwYahooOutcome::Found(q) => {
+                acc.any_source_responded = true;
+                acc.result.insert(key, q);
+            }
+            TwYahooOutcome::Cancelled => return true,
+            TwYahooOutcome::Failed {
+                err,
+                detail,
+                any_responded,
+                stop,
+            } => {
+                if any_responded {
+                    acc.any_source_responded = true;
+                }
+                acc.details.push(detail);
+                acc.last_err = Some(err);
+                if stop {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Fetch Taiwan stock quotes in a single batch from Cnyes real-time API,
 /// falling back to TWSE/TPEx MIS and Yahoo Finance for any missing symbols.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn fetch_tw_batch(
     agent: &ureq::Agent,
     items: &[&StockItem],
@@ -271,7 +603,7 @@ pub fn fetch_tw_batch(
     fetch_tw_batch_with_cancel(agent, items, &AtomicBool::new(false))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn fetch_tw_batch_with_cancel(
     agent: &ureq::Agent,
     items: &[&StockItem],
@@ -280,7 +612,6 @@ pub fn fetch_tw_batch_with_cancel(
     fetch_tw_batch_with_indices_and_cancel(agent, items, false, cancel).0
 }
 
-#[allow(dead_code)]
 pub fn fetch_tw_batch_with_indices_and_cancel(
     agent: &ureq::Agent,
     items: &[&StockItem],
@@ -290,251 +621,64 @@ pub fn fetch_tw_batch_with_indices_and_cancel(
     Result<HashMap<String, QuoteData>, QuoteError>,
     HashMap<String, QuoteData>,
 ) {
-    let mut result = HashMap::new();
-    let mut indices_result = HashMap::new();
     if cancel.load(Ordering::Acquire) || (items.is_empty() && !include_indices) {
-        return (Ok(result), indices_result);
+        return (Ok(HashMap::new()), HashMap::new());
     }
 
-    let mut details: Vec<String> = Vec::new();
-    let mut any_source_responded = false;
-    let mut last_err: Option<QuoteError> = None;
-
-    let mut by_code: HashMap<String, Vec<&StockItem>> = HashMap::new();
-    for &item in items {
-        let clean = sanitize_symbol(&item.symbol);
-        let code = normalize_tw_code(&clean);
-        if !code.is_empty() {
-            by_code.entry(code.to_string()).or_default().push(item);
-        }
-    }
+    let mut acc = TwBatchAcc::new(items);
 
     // 1. Primary: Cnyes batch real-time quote API (supports both TWSE & TPEx in real time,
     //    and bundles TW market indices in the first request with zero extra HTTP overhead).
     let (cnyes_map, cnyes_indices, cnyes_err) =
         fetch_cnyes_tw_batch(agent, items, include_indices, cancel);
-    if !cnyes_map.is_empty() {
-        any_source_responded = true;
-        result.extend(cnyes_map);
-    }
-    indices_result.extend(cnyes_indices);
-    if let Some(e) = cnyes_err {
-        let det = e.detail.clone().unwrap_or_else(|| format!("{:?}", e.kind));
-        details.push(format!("Cnyes: {det}"));
-        last_err = Some(e);
-    }
+    acc.merge_cnyes(cnyes_map, cnyes_indices, cnyes_err);
 
     if cancel.load(Ordering::Acquire) {
-        return (Ok(result), indices_result);
+        return (Ok(acc.result), acc.indices_result);
     }
 
     if items.is_empty() {
-        if include_indices {
-            fetch_tw_indices_fallbacks(agent, &mut indices_result, cancel);
+        if include_indices
+            && let Some(fb_err) = fetch_tw_indices_fallbacks(agent, &mut acc.indices_result, cancel)
+        {
+            acc.last_err = Some(fb_err);
         }
-        return (Ok(result), indices_result);
+        let stock_res = match finalize_empty_watchlist_indices_error(
+            include_indices,
+            acc.indices_result.is_empty(),
+            cancel.load(Ordering::Acquire),
+            acc.last_err,
+            QuoteErrorKind::TwConnectionFailed,
+            "TW",
+        ) {
+            Some(err) => Err(err),
+            None => Ok(acc.result),
+        };
+        return (stock_res, acc.indices_result);
     }
 
     let missing: Vec<&StockItem> = items
         .iter()
         .copied()
-        .filter(|i| !result.contains_key(&i.key()))
+        .filter(|i| !acc.result.contains_key(&i.key()))
         .collect();
 
     if !missing.is_empty() {
         // 2. Fallback: TWSE/TPEx MIS public API for any missing symbols (25 symbols per batch)
-        for chunk in missing.chunks(25) {
-            if cancel.load(Ordering::Acquire) {
-                return (Ok(result), indices_result);
-            }
-            let mut channels = Vec::with_capacity(chunk.len() * 2);
-            for item in chunk {
-                let clean = sanitize_symbol(&item.symbol);
-                let code = normalize_tw_code(&clean);
-                if code.is_empty() {
-                    continue;
-                }
-                let encoded = url_encode_component(code);
-                channels.push(format!("tse_{encoded}.tw"));
-                channels.push(format!("otc_{encoded}.tw"));
-            }
-            if channels.is_empty() {
-                continue;
-            }
-            let ts = Utc::now().timestamp_millis();
-            let url = format!(
-                "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={}&json=1&delay=0&_={ts}",
-                channels.join("|")
-            );
-
-            match agent
-                .get(&url)
-                .set("Referer", "https://mis.twse.com.tw/")
-                .set("Cache-Control", "no-cache")
-                .call()
-            {
-                Ok(resp) => match read_json_limited(resp, MAX_JSON_RESPONSE_BYTES) {
-                    Ok(body) => {
-                        let updated_at = now_hms();
-                        let rt_ok = body.get("rtcode").and_then(|v| v.as_str()) == Some("0000");
-                        if rt_ok {
-                            any_source_responded = true;
-                        }
-                        if rt_ok && let Some(arr) = body.get("msgArray").and_then(|v| v.as_array())
-                        {
-                            for entry in arr {
-                                let raw_code = match entry.get("c").and_then(|v| v.as_str()) {
-                                    Some(c) if !c.is_empty() => c.to_uppercase(),
-                                    _ => continue,
-                                };
-                                let norm_code = normalize_tw_code(&raw_code).to_string();
-                                let Some(parsed) = parse_mis_quote_entry(
-                                    entry,
-                                    norm_code.clone(),
-                                    &norm_code,
-                                    Market::Tw,
-                                    &updated_at,
-                                ) else {
-                                    continue;
-                                };
-
-                                if let Some(matched) = by_code.get(&norm_code) {
-                                    for &matched_item in matched {
-                                        let mut q = parsed.clone();
-                                        q.symbol = matched_item.symbol.to_uppercase();
-                                        result.insert(matched_item.key(), q);
-                                    }
-                                } else {
-                                    let key = format!("{:?}:{}", Market::Tw, norm_code);
-                                    result.insert(key, parsed);
-                                }
-                            }
-                        } else if !rt_ok {
-                            let rt = body
-                                .get("rtcode")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("missing");
-                            details.push(format!("TWSE: rtcode={rt}"));
-                            last_err.get_or_insert_with(|| {
-                                QuoteError::new(QuoteErrorKind::InvalidResponse).with_source("TWSE")
-                            });
-                        } else {
-                            details.push("TWSE: missing msgArray".to_string());
-                            last_err.get_or_insert_with(|| {
-                                QuoteError::new(QuoteErrorKind::InvalidResponse).with_source("TWSE")
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        details.push(format!("TWSE JSON: {e}"));
-                        last_err = Some(
-                            QuoteError::new(QuoteErrorKind::InvalidResponse)
-                                .with_source("TWSE")
-                                .with_detail(e.to_string()),
-                        );
-                    }
-                },
-                Err(e) => {
-                    let qe = ureq_err_to_quote_error(e, Some("TWSE"), None, false);
-                    let det = qe
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| format!("{:?}", qe.kind));
-                    details.push(format!("TWSE: {det}"));
-                    let stop = should_short_circuit_batch(&qe);
-                    last_err = Some(qe);
-                    if stop {
-                        break;
-                    }
-                }
-            }
+        if fetch_mis_tw_missing_into(agent, &missing, &mut acc, cancel) {
+            return (Ok(acc.result), acc.indices_result);
         }
-
         // 3. Fallback: Yahoo Finance for any still-missing TW symbols
-        for item in items {
-            if cancel.load(Ordering::Acquire) {
-                return (Ok(result), indices_result);
-            }
-            let key = item.key();
-            if let std::collections::hash_map::Entry::Vacant(e) = result.entry(key) {
-                let clean = sanitize_symbol(&item.symbol);
-                let code = normalize_tw_code(&clean);
-                if code.is_empty() {
-                    continue;
-                }
-                match fetch_yahoo_single(agent, &format!("{code}.TW"), item, false) {
-                    Ok(q) => {
-                        any_source_responded = true;
-                        e.insert(q);
-                    }
-                    Err(e_tw) => {
-                        if should_short_circuit_batch(&e_tw) {
-                            let d_tw = e_tw
-                                .detail
-                                .clone()
-                                .unwrap_or_else(|| format!("{:?}", e_tw.kind));
-                            details.push(format!("Yahoo ({code}.TW): {d_tw}"));
-                            last_err = Some(e_tw);
-                            break;
-                        }
-                        if cancel.load(Ordering::Acquire) {
-                            return (Ok(result), indices_result);
-                        }
-                        match fetch_yahoo_single(agent, &format!("{code}.TWO"), item, false) {
-                            Ok(q) => {
-                                any_source_responded = true;
-                                e.insert(q);
-                            }
-                            Err(e_two) => {
-                                if !e_tw.is_network_error() || !e_two.is_network_error() {
-                                    any_source_responded = true;
-                                }
-                                let d_tw = e_tw
-                                    .detail
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{:?}", e_tw.kind));
-                                let d_two = e_two
-                                    .detail
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{:?}", e_two.kind));
-                                details.push(format!(
-                                    "Yahoo ({code}.TW): {d_tw}; ({code}.TWO): {d_two}"
-                                ));
-                                let stop = should_short_circuit_batch(&e_two);
-                                last_err = Some(e_two);
-                                if stop {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if fetch_yahoo_tw_missing_into(agent, items, &mut acc, cancel) {
+            return (Ok(acc.result), acc.indices_result);
         }
     }
 
     if include_indices && !cancel.load(Ordering::Acquire) {
-        fetch_tw_indices_fallbacks(agent, &mut indices_result, cancel);
+        let _ = fetch_tw_indices_fallbacks(agent, &mut acc.indices_result, cancel);
     }
 
-    let stock_res = if result.is_empty() && !items.is_empty() {
-        let mut err = last_err.unwrap_or_else(|| {
-            let kind = if any_source_responded {
-                QuoteErrorKind::QuoteNotFound
-            } else {
-                QuoteErrorKind::TwConnectionFailed
-            };
-            QuoteError::new(kind).with_source("TW")
-        });
-        if !details.is_empty() {
-            err = err.with_detail(details.join("\n"));
-        }
-        Err(err)
-    } else {
-        Ok(result)
-    };
-
-    (stock_res, indices_result)
+    acc.into_results(items.is_empty())
 }
 
 fn parse_mis_quote_entry(
@@ -625,54 +769,65 @@ fn parse_mis_tw_indices_response(body: &Value, indices_result: &mut HashMap<Stri
     }
 }
 
-fn fetch_tw_indices_fallbacks(
+fn fetch_yahoo_missing_indices(
     agent: &ureq::Agent,
-    indices_result: &mut HashMap<String, QuoteData>,
+    specs: &[MarketIndexSpec],
+    indices_map: &mut HashMap<String, QuoteData>,
     cancel: &AtomicBool,
-) {
-    // Step 2: Single TWSE/TPEx MIS fallback request for any missing TW market indices
-    let channels: Vec<&str> = TW_MARKET_INDICES
-        .iter()
-        .filter(|spec| !indices_result.contains_key(spec.id))
-        .filter_map(|spec| spec.mis_channel)
-        .collect();
-    if !channels.is_empty() && !cancel.load(Ordering::Acquire) {
-        let ts = Utc::now().timestamp_millis();
-        let url = format!(
-            "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={}&json=1&delay=0&_={ts}",
-            channels.join("|")
-        );
-        if let Ok(resp) = agent
-            .get(&url)
-            .set("Referer", "https://mis.twse.com.tw/")
-            .set("Cache-Control", "no-cache")
-            .call()
-            && let Ok(body) = read_json_limited(resp, MAX_JSON_RESPONSE_BYTES)
-        {
-            parse_mis_tw_indices_response(&body, indices_result);
-        }
-    }
-
-    // Step 3: Yahoo Finance fallback for any still-missing TW market indices
-    for spec in TW_MARKET_INDICES {
+) -> Option<QuoteError> {
+    let mut last_err: Option<QuoteError> = None;
+    for spec in specs {
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        if indices_result.contains_key(spec.id) {
+        if indices_map.contains_key(spec.id) {
             continue;
         }
         let dummy_item = spec.to_stock_item(spec.id);
         match fetch_yahoo_single(agent, spec.yahoo_symbol, &dummy_item, false) {
             Ok(q) => {
-                indices_result.insert(spec.id.to_string(), q);
+                indices_map.insert(spec.id.to_string(), q);
             }
             Err(e) => {
-                if should_short_circuit_batch(&e) {
+                let stop = should_short_circuit_batch(&e);
+                last_err = Some(e);
+                if stop {
                     break;
                 }
             }
         }
     }
+    last_err
+}
+
+fn fetch_tw_indices_fallbacks(
+    agent: &ureq::Agent,
+    indices_result: &mut HashMap<String, QuoteData>,
+    cancel: &AtomicBool,
+) -> Option<QuoteError> {
+    let mut last_err: Option<QuoteError> = None;
+
+    // Step 2: Single TWSE/TPEx MIS fallback request for any missing TW market indices
+    let channels: Vec<String> = TW_MARKET_INDICES
+        .iter()
+        .filter(|spec| !indices_result.contains_key(spec.id))
+        .filter_map(|spec| spec.mis_channel.map(str::to_string))
+        .collect();
+    if !channels.is_empty() && !cancel.load(Ordering::Acquire) {
+        match fetch_mis_json(agent, &channels) {
+            Ok(body) => parse_mis_tw_indices_response(&body, indices_result),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    // Step 3: Yahoo Finance fallback for any still-missing TW market indices
+    if let Some(yahoo_err) =
+        fetch_yahoo_missing_indices(agent, TW_MARKET_INDICES, indices_result, cancel)
+    {
+        last_err = Some(yahoo_err);
+    }
+
+    last_err
 }
 
 fn parse_raw_shares(v: Option<&Value>) -> Option<u64> {
@@ -682,6 +837,16 @@ fn parse_raw_shares(v: Option<&Value>) -> Option<u64> {
         Some(shares as u64)
     } else {
         None
+    }
+}
+
+fn cnyes_volume_from_quote(quote: &Value, market: Market) -> Option<u64> {
+    match market {
+        Market::Tw => parse_tw_lots_to_shares(quote.get("800001"))
+            .or_else(|| parse_tw_lots_to_shares(quote.get("200013"))),
+        Market::Us => {
+            parse_raw_shares(quote.get("200013")).or_else(|| parse_raw_shares(quote.get("800001")))
+        }
     }
 }
 
@@ -706,13 +871,7 @@ fn parse_cnyes_quote_entry(
     let open = parse_f64_opt(entry.get("19")).filter(|&v| v > 0.0);
     let high = parse_f64_opt(entry.get("12")).filter(|&v| v > 0.0);
     let low = parse_f64_opt(entry.get("13")).filter(|&v| v > 0.0);
-    let volume = match market {
-        Market::Tw => parse_tw_lots_to_shares(entry.get("800001"))
-            .or_else(|| parse_tw_lots_to_shares(entry.get("200013"))),
-        Market::Us => {
-            parse_raw_shares(entry.get("200013")).or_else(|| parse_raw_shares(entry.get("800001")))
-        }
-    };
+    let volume = cnyes_volume_from_quote(entry, market);
 
     let change = price - prev_close;
     let change_percent = if prev_close > 0.0 {
@@ -740,6 +899,27 @@ fn parse_cnyes_quote_entry(
     })
 }
 
+fn try_insert_cnyes_index(
+    entry: &Value,
+    raw_sym: &str,
+    specs: &[MarketIndexSpec],
+    updated_at: &str,
+    indices_result: &mut HashMap<String, QuoteData>,
+) -> bool {
+    let Some(spec) = specs.iter().find(|s| {
+        s.cnyes_symbol
+            .is_some_and(|cs| cs.eq_ignore_ascii_case(raw_sym))
+    }) else {
+        return false;
+    };
+    if let Some(q) =
+        parse_cnyes_quote_entry(entry, spec.id.to_string(), spec.id, spec.market, updated_at)
+    {
+        indices_result.insert(spec.id.to_string(), q);
+    }
+    true
+}
+
 fn parse_cnyes_tw_response(
     body: &Value,
     by_code: &HashMap<String, Vec<&StockItem>>,
@@ -753,25 +933,18 @@ fn parse_cnyes_tw_response(
 
     let updated_at = now_hms();
     for entry in arr {
-        let raw_sym = match entry.get("0").and_then(|v| v.as_str()) {
-            Some(s) => s,
-            None => continue,
+        let Some(raw_sym) = entry.get("0").and_then(|v| v.as_str()) else {
+            continue;
         };
         if include_indices
-            && let Some(spec) = TW_MARKET_INDICES.iter().find(|s| {
-                s.cnyes_symbol
-                    .is_some_and(|cs| cs.eq_ignore_ascii_case(raw_sym))
-            })
-        {
-            if let Some(q) = parse_cnyes_quote_entry(
+            && try_insert_cnyes_index(
                 entry,
-                spec.id.to_string(),
-                spec.id,
-                spec.market,
+                raw_sym,
+                TW_MARKET_INDICES,
                 &updated_at,
-            ) {
-                indices_result.insert(spec.id.to_string(), q);
-            }
+                indices_result,
+            )
+        {
             continue;
         }
 
@@ -790,17 +963,8 @@ fn parse_cnyes_tw_response(
         else {
             continue;
         };
-
-        if let Some(matched) = by_code.get(&code) {
-            for &matched_item in matched {
-                let mut q = parsed.clone();
-                q.symbol = matched_item.symbol.to_uppercase();
-                stock_result.insert(matched_item.key(), q);
-            }
-        } else {
-            let key = format!("{:?}:{}", Market::Tw, code);
-            stock_result.insert(key, parsed);
-        }
+        let raw_quote_name = entry.get("200009").and_then(|v| v.as_str());
+        insert_tw_quote_for_code(&code, parsed, raw_quote_name, by_code, stock_result);
     }
     Ok(())
 }
@@ -811,9 +975,40 @@ type CnyesBatchOutput = (
     Option<QuoteError>,
 );
 
-fn fetch_cnyes_tw_batch(
+fn cnyes_chunks<'a>(items: &'a [&'a StockItem], include_indices: bool) -> Vec<&'a [&'a StockItem]> {
+    if items.is_empty() {
+        if include_indices {
+            vec![&[][..]]
+        } else {
+            Vec::new()
+        }
+    } else {
+        items.chunks(50).collect()
+    }
+}
+
+fn fetch_cnyes_quotes_json(agent: &ureq::Agent, syms: &[String]) -> Result<Value, QuoteError> {
+    let ts = Utc::now().timestamp_millis();
+    let url = format!(
+        "https://ws.api.cnyes.com/ws/api/v1/quote/quotes/{}?_={ts}",
+        syms.join(",")
+    );
+    let resp = agent
+        .get(&url)
+        .set("Cache-Control", "no-cache")
+        .call()
+        .map_err(|e| ureq_err_to_quote_error(e, Some("Cnyes"), None, false))?;
+    read_json_limited(resp, MAX_JSON_RESPONSE_BYTES).map_err(|e| {
+        QuoteError::new(QuoteErrorKind::InvalidResponse)
+            .with_source("Cnyes")
+            .with_detail(e.to_string())
+    })
+}
+
+fn fetch_cnyes_batch_inner(
     agent: &ureq::Agent,
     items: &[&StockItem],
+    market: Market,
     include_indices: bool,
     cancel: &AtomicBool,
 ) -> CnyesBatchOutput {
@@ -821,37 +1016,35 @@ fn fetch_cnyes_tw_batch(
     let mut indices_result = HashMap::new();
     let mut last_err = None;
 
-    let chunks: Vec<&[&StockItem]> = if items.is_empty() {
-        if include_indices {
-            vec![&[]]
-        } else {
-            Vec::new()
-        }
-    } else {
-        items.chunks(50).collect()
+    let (prefix, specs) = match market {
+        Market::Tw => ("TWS", TW_MARKET_INDICES),
+        Market::Us => ("USS", US_MARKET_INDICES),
     };
 
-    for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+    for (chunk_idx, chunk) in cnyes_chunks(items, include_indices).into_iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             break;
         }
         let mut by_code: HashMap<String, Vec<&StockItem>> = HashMap::new();
-        let mut syms: Vec<String> = Vec::with_capacity(chunk.len() + TW_MARKET_INDICES.len());
+        let mut syms: Vec<String> = Vec::with_capacity(chunk.len() + specs.len());
         for &item in chunk {
             let clean = sanitize_symbol(&item.symbol);
-            let code = normalize_tw_code(&clean);
+            let code = match market {
+                Market::Tw => normalize_tw_code(&clean),
+                Market::Us => clean.as_str(),
+            };
             if code.is_empty() {
                 continue;
             }
             let entry = by_code.entry(code.to_string()).or_default();
             if entry.is_empty() {
                 let encoded = url_encode_component(code);
-                syms.push(format!("TWS:{encoded}:STOCK"));
+                syms.push(format!("{prefix}:{encoded}:STOCK"));
             }
             entry.push(item);
         }
         if include_indices && chunk_idx == 0 {
-            for spec in TW_MARKET_INDICES {
+            for spec in specs {
                 if let Some(cnyes_sym) = spec.cnyes_symbol {
                     syms.push(cnyes_sym.to_string());
                 }
@@ -860,16 +1053,10 @@ fn fetch_cnyes_tw_batch(
         if syms.is_empty() {
             continue;
         }
-        let ts = Utc::now().timestamp_millis();
-        let url = format!(
-            "https://ws.api.cnyes.com/ws/api/v1/quote/quotes/{}?_={ts}",
-            syms.join(",")
-        );
 
-        let resp = match agent.get(&url).set("Cache-Control", "no-cache").call() {
-            Ok(r) => r,
-            Err(e) => {
-                let qe = ureq_err_to_quote_error(e, Some("Cnyes"), None, false);
+        let body = match fetch_cnyes_quotes_json(agent, &syms) {
+            Ok(b) => b,
+            Err(qe) => {
                 let stop = should_short_circuit_batch(&qe);
                 last_err = Some(qe);
                 if stop {
@@ -879,30 +1066,37 @@ fn fetch_cnyes_tw_batch(
             }
         };
 
-        let body: Value = match read_json_limited(resp, MAX_JSON_RESPONSE_BYTES) {
-            Ok(b) => b,
-            Err(e) => {
-                last_err = Some(
-                    QuoteError::new(QuoteErrorKind::InvalidResponse)
-                        .with_source("Cnyes")
-                        .with_detail(e.to_string()),
-                );
-                continue;
-            }
+        let parse_res = match market {
+            Market::Tw => parse_cnyes_tw_response(
+                &body,
+                &by_code,
+                include_indices,
+                &mut stock_result,
+                &mut indices_result,
+            ),
+            Market::Us => parse_cnyes_us_response(
+                &body,
+                &by_code,
+                include_indices && chunk_idx == 0,
+                &mut stock_result,
+                &mut indices_result,
+            ),
         };
-
-        if let Err(e) = parse_cnyes_tw_response(
-            &body,
-            &by_code,
-            include_indices,
-            &mut stock_result,
-            &mut indices_result,
-        ) {
+        if let Err(e) = parse_res {
             last_err = Some(e);
         }
     }
 
     (stock_result, indices_result, last_err)
+}
+
+fn fetch_cnyes_tw_batch(
+    agent: &ureq::Agent,
+    items: &[&StockItem],
+    include_indices: bool,
+    cancel: &AtomicBool,
+) -> CnyesBatchOutput {
+    fetch_cnyes_batch_inner(agent, items, Market::Tw, include_indices, cancel)
 }
 
 /// Fetch raw Yahoo Finance v8 chart JSON and parse `QuoteData`.
@@ -911,6 +1105,7 @@ fn fetch_yahoo_raw_and_quote(
     yahoo_symbol: &str,
     item: &StockItem,
     include_extended: bool,
+    parse_points: bool,
 ) -> Result<(QuoteData, Value), QuoteError> {
     let encoded = url_encode_component(yahoo_symbol);
     let ext_param = if include_extended {
@@ -938,7 +1133,8 @@ fn fetch_yahoo_raw_and_quote(
             .with_detail(e.to_string())
     })?;
 
-    let quote = parse_yahoo_quote_from_body(yahoo_symbol, item, include_extended, &body)?;
+    let quote =
+        parse_yahoo_quote_from_body(yahoo_symbol, item, include_extended, parse_points, &body)?;
     Ok((quote, body))
 }
 
@@ -946,6 +1142,7 @@ fn parse_yahoo_quote_from_body(
     yahoo_symbol: &str,
     item: &StockItem,
     include_extended: bool,
+    parse_points: bool,
     body: &Value,
 ) -> Result<QuoteData, QuoteError> {
     let meta = body.pointer("/chart/result/0/meta").ok_or_else(|| {
@@ -1001,7 +1198,11 @@ fn parse_yahoo_quote_from_body(
     let volume = meta.get("regularMarketVolume").and_then(|v| v.as_u64());
 
     let trading_period = parse_trading_period(meta);
-    let intraday_points = parse_intraday_points(body, trading_period, include_extended);
+    let intraday_points = if parse_points {
+        parse_intraday_points(body, trading_period, include_extended)
+    } else {
+        Vec::new()
+    };
 
     Ok(QuoteData {
         symbol: item.symbol.to_uppercase(),
@@ -1031,7 +1232,7 @@ pub fn fetch_yahoo_single(
     item: &StockItem,
     include_extended: bool,
 ) -> Result<QuoteData, QuoteError> {
-    fetch_yahoo_raw_and_quote(agent, yahoo_symbol, item, include_extended).map(|(q, _)| q)
+    fetch_yahoo_raw_and_quote(agent, yahoo_symbol, item, include_extended, false).map(|(q, _)| q)
 }
 
 /// Parse 1-minute intraday points `(timestamp, close, volume)` from Yahoo v8 chart JSON.
@@ -1150,6 +1351,92 @@ fn intraday_chart_from_quote(quote: QuoteData) -> IntradayChartData {
     }
 }
 
+fn parse_cnyes_session_period(data: &Value, market: Market) -> Option<TradingPeriod> {
+    let pair = data
+        .get("session")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|pair| pair.as_array())?;
+    let start = pair.first()?.as_i64()?;
+    let raw_end = pair.get(1)?.as_i64()?;
+    if start <= 0 || raw_end <= start {
+        return None;
+    }
+    // Cnyes 結束時間含收盤後緩衝（台股 13:35、美股 16:20）且未反映美股半日市，統一依市場正規時長對齊
+    let reg_end = raw_end.min(start + crate::market_hours::regular_session_secs(market, start));
+    Some(TradingPeriod {
+        pre_start: start,
+        pre_end: start,
+        reg_start: start,
+        reg_end,
+        post_start: reg_end,
+        post_end: reg_end,
+    })
+}
+
+fn parse_cnyes_intraday_points(
+    data: &Value,
+    item: &StockItem,
+) -> Result<(Vec<IntradayPoint>, Option<f64>), QuoteError> {
+    let timestamps = data.get("t").and_then(|v| v.as_array()).ok_or_else(|| {
+        QuoteError::new(QuoteErrorKind::NoIntradayData)
+            .with_source("Cnyes")
+            .with_target(&item.symbol)
+    })?;
+    let closes = data.get("c").and_then(|v| v.as_array()).ok_or_else(|| {
+        QuoteError::new(QuoteErrorKind::NoIntradayData)
+            .with_source("Cnyes")
+            .with_target(&item.symbol)
+    })?;
+    let opens = data.get("o").and_then(|v| v.as_array());
+    let volumes = data.get("v").and_then(|v| v.as_array());
+
+    let n = timestamps.len().min(closes.len());
+    let mut points = Vec::with_capacity(n);
+    let mut earliest_open: Option<(i64, f64)> = None;
+    for (i, ts_val) in timestamps.iter().enumerate().take(n) {
+        let Some(ts) = ts_val.as_i64().filter(|&t| t > 0) else {
+            continue;
+        };
+        let Some(p) = parse_f64_opt(closes.get(i)).filter(|&v| v > 0.0) else {
+            continue;
+        };
+        let vol = volumes
+            .and_then(|vs| match item.market {
+                Market::Tw => parse_tw_lots_to_shares(vs.get(i)),
+                Market::Us => parse_raw_shares(vs.get(i)),
+            })
+            .unwrap_or(0);
+        if let Some(o_val) = opens
+            .and_then(|os| parse_f64_opt(os.get(i)))
+            .filter(|&v| v > 0.0)
+            && earliest_open.is_none_or(|(min_ts, _)| ts < min_ts)
+        {
+            earliest_open = Some((ts, o_val));
+        }
+        points.push(IntradayPoint {
+            ts,
+            price: p,
+            volume: vol,
+        });
+    }
+
+    if points.is_empty() {
+        return Err(QuoteError::new(QuoteErrorKind::NoIntradayData)
+            .with_source("Cnyes")
+            .with_target(&item.symbol));
+    }
+
+    // Cnyes 回傳順序為由新到舊，統一按時間戳由舊到新排序
+    points.sort_by_key(|p| p.ts);
+
+    let open = earliest_open
+        .map(|(_, o)| o)
+        .or_else(|| points.first().map(|p| p.price));
+
+    Ok((points, open))
+}
+
 fn parse_cnyes_intraday_from_body(
     item: &StockItem,
     body: &Value,
@@ -1192,95 +1479,9 @@ fn parse_cnyes_intraday_from_body(
 
     let high = parse_f64_opt(quote.get("12")).filter(|&v| v > 0.0);
     let low = parse_f64_opt(quote.get("13")).filter(|&v| v > 0.0);
-    let volume = match item.market {
-        Market::Tw => parse_tw_lots_to_shares(quote.get("800001"))
-            .or_else(|| parse_tw_lots_to_shares(quote.get("200013"))),
-        Market::Us => {
-            parse_raw_shares(quote.get("200013")).or_else(|| parse_raw_shares(quote.get("800001")))
-        }
-    };
-
-    let trading_period = data
-        .get("session")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|pair| pair.as_array())
-        .and_then(|pair| {
-            let start = pair.first()?.as_i64()?;
-            let raw_end = pair.get(1)?.as_i64()?;
-            if start <= 0 || raw_end <= start {
-                return None;
-            }
-            // Cnyes 結束時間含收盤後緩衝（台股 13:35、美股 16:20）且未反映美股半日市，統一依市場正規時長對齊
-            let reg_end =
-                raw_end.min(start + crate::market_hours::regular_session_secs(item.market, start));
-            Some(TradingPeriod {
-                pre_start: start,
-                pre_end: start,
-                reg_start: start,
-                reg_end,
-                post_start: reg_end,
-                post_end: reg_end,
-            })
-        });
-
-    let timestamps = data.get("t").and_then(|v| v.as_array()).ok_or_else(|| {
-        QuoteError::new(QuoteErrorKind::NoIntradayData)
-            .with_source("Cnyes")
-            .with_target(&item.symbol)
-    })?;
-    let closes = data.get("c").and_then(|v| v.as_array()).ok_or_else(|| {
-        QuoteError::new(QuoteErrorKind::NoIntradayData)
-            .with_source("Cnyes")
-            .with_target(&item.symbol)
-    })?;
-    let opens = data.get("o").and_then(|v| v.as_array());
-    let volumes = data.get("v").and_then(|v| v.as_array());
-
-    let n = timestamps.len().min(closes.len());
-    let mut points = Vec::with_capacity(n);
-    let mut earliest_open: Option<(i64, f64)> = None;
-    for (i, ts_val) in timestamps.iter().enumerate().take(n) {
-        let ts = match ts_val.as_i64() {
-            Some(t) if t > 0 => t,
-            _ => continue,
-        };
-        let p = match parse_f64_opt(closes.get(i)).filter(|&v| v > 0.0) {
-            Some(v) => v,
-            None => continue,
-        };
-        let vol = volumes
-            .and_then(|vs| match item.market {
-                Market::Tw => parse_tw_lots_to_shares(vs.get(i)),
-                Market::Us => parse_raw_shares(vs.get(i)),
-            })
-            .unwrap_or(0);
-        if let Some(o_val) = opens
-            .and_then(|os| parse_f64_opt(os.get(i)))
-            .filter(|&v| v > 0.0)
-            && earliest_open.is_none_or(|(min_ts, _)| ts < min_ts)
-        {
-            earliest_open = Some((ts, o_val));
-        }
-        points.push(IntradayPoint {
-            ts,
-            price: p,
-            volume: vol,
-        });
-    }
-
-    if points.is_empty() {
-        return Err(QuoteError::new(QuoteErrorKind::NoIntradayData)
-            .with_source("Cnyes")
-            .with_target(&item.symbol));
-    }
-
-    // Cnyes 回傳順序為由新到舊，統一按時間戳由舊到新排序
-    points.sort_by_key(|p| p.ts);
-
-    let open = earliest_open
-        .map(|(_, o)| o)
-        .or_else(|| points.first().map(|p| p.price));
+    let volume = cnyes_volume_from_quote(quote, item.market);
+    let trading_period = parse_cnyes_session_period(data, item.market);
+    let (points, open) = parse_cnyes_intraday_points(data, item)?;
 
     Ok(IntradayChartData {
         symbol: item.symbol.to_uppercase(),
@@ -1319,7 +1520,7 @@ pub fn fetch_intraday_chart(
                 }
             }
         }
-        let (quote, _body) = fetch_yahoo_raw_and_quote(agent, spec.yahoo_symbol, item, false)
+        let (quote, _body) = fetch_yahoo_raw_and_quote(agent, spec.yahoo_symbol, item, false, true)
             .map_err(|mut e| {
                 if let Some(cd) = cnyes_err_detail {
                     let yd = e.detail.clone().unwrap_or_else(|| format!("{:?}", e.kind));
@@ -1341,11 +1542,15 @@ pub fn fetch_intraday_chart(
         return Ok(cnyes_chart);
     }
     let (quote, _body) = match item.market {
-        Market::Tw => match fetch_yahoo_raw_and_quote(agent, &format!("{code}.TW"), item, false) {
-            Ok(res) => res,
-            Err(_) => fetch_yahoo_raw_and_quote(agent, &format!("{code}.TWO"), item, false)?,
-        },
-        Market::Us => fetch_yahoo_raw_and_quote(agent, &clean, item, include_us_extended)?,
+        Market::Tw => {
+            match fetch_yahoo_raw_and_quote(agent, &format!("{code}.TW"), item, false, true) {
+                Ok(res) => res,
+                Err(_) => {
+                    fetch_yahoo_raw_and_quote(agent, &format!("{code}.TWO"), item, false, true)?
+                }
+            }
+        }
+        Market::Us => fetch_yahoo_raw_and_quote(agent, &clean, item, include_us_extended, true)?,
     };
 
     Ok(intraday_chart_from_quote(quote))
@@ -1418,7 +1623,7 @@ fn latest_extended_price(body: &Value, reg_time: i64) -> Option<f64> {
 }
 
 /// Fetch US stock quotes via Yahoo Finance.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn fetch_us_quotes(
     agent: &ureq::Agent,
     items: &[&StockItem],
@@ -1481,20 +1686,14 @@ fn parse_cnyes_us_response(
             continue;
         };
         if include_indices
-            && let Some(spec) = US_MARKET_INDICES.iter().find(|s| {
-                s.cnyes_symbol
-                    .is_some_and(|cs| cs.eq_ignore_ascii_case(raw_sym))
-            })
-        {
-            if let Some(q) = parse_cnyes_quote_entry(
+            && try_insert_cnyes_index(
                 entry,
-                spec.id.to_string(),
-                spec.id,
-                Market::Us,
+                raw_sym,
+                US_MARKET_INDICES,
                 &updated_at,
-            ) {
-                indices_result.insert(spec.id.to_string(), q);
-            }
+                indices_result,
+            )
+        {
             continue;
         }
         let code = raw_sym
@@ -1505,24 +1704,26 @@ fn parse_cnyes_us_response(
         if code.is_empty() {
             continue;
         }
-        if let Some(matched) = by_sym.get(&code) {
-            for &matched_item in matched {
-                let fallback = if !matched_item.name.is_empty() {
-                    matched_item.name.as_str()
-                } else {
-                    matched_item.symbol.as_str()
-                };
-                if let Some(mut q) = parse_cnyes_quote_entry(
-                    entry,
-                    matched_item.symbol.to_uppercase(),
-                    fallback,
-                    Market::Us,
-                    &updated_at,
-                ) {
-                    q.display_name = matched_item.resolve_quote_display_name(Some(&q.display_name));
-                    stock_result.insert(matched_item.key(), q);
-                }
-            }
+        let Some(matched) = by_sym.get(&code) else {
+            continue;
+        };
+        for &matched_item in matched {
+            let fallback = if !matched_item.name.is_empty() {
+                matched_item.name.as_str()
+            } else {
+                matched_item.symbol.as_str()
+            };
+            let Some(mut q) = parse_cnyes_quote_entry(
+                entry,
+                matched_item.symbol.to_uppercase(),
+                fallback,
+                Market::Us,
+                &updated_at,
+            ) else {
+                continue;
+            };
+            q.display_name = matched_item.resolve_quote_display_name(Some(&q.display_name));
+            stock_result.insert(matched_item.key(), q);
         }
     }
     Ok(())
@@ -1533,96 +1734,46 @@ fn fetch_cnyes_us_batch(
     items: &[&StockItem],
     include_indices: bool,
     cancel: &AtomicBool,
+) -> CnyesBatchOutput {
+    fetch_cnyes_batch_inner(agent, items, Market::Us, include_indices, cancel)
+}
+
+fn fetch_us_extended_batch(
+    agent: &ureq::Agent,
+    items: &[&StockItem],
+    include_indices: bool,
+    cancel: &AtomicBool,
 ) -> (
     HashMap<String, QuoteData>,
     HashMap<String, QuoteData>,
     Option<QuoteError>,
 ) {
-    let mut stock_result = HashMap::new();
-    let mut indices_result = HashMap::new();
-    let mut last_err = None;
-
-    let chunks: Vec<&[&StockItem]> = if items.is_empty() {
-        if include_indices {
-            vec![&[][..]]
-        } else {
-            Vec::new()
-        }
+    let (indices_map, idx_err) = if include_indices {
+        let (_, idx_map, idx_err) =
+            fetch_us_batch_with_indices_and_cancel(agent, &[], false, true, cancel);
+        (idx_map, idx_err)
     } else {
-        items.chunks(50).collect()
+        (HashMap::new(), None)
     };
-
-    for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
-        if cancel.load(Ordering::Acquire) {
-            break;
-        }
-        let mut by_sym: HashMap<String, Vec<&StockItem>> = HashMap::new();
-        let mut syms: Vec<String> = Vec::with_capacity(chunk.len() + US_MARKET_INDICES.len());
-        for &item in chunk {
-            let clean = sanitize_symbol(&item.symbol);
-            if clean.is_empty() {
-                continue;
-            }
-            let entry = by_sym.entry(clean.clone()).or_default();
-            if entry.is_empty() {
-                let encoded = url_encode_component(&clean);
-                syms.push(format!("USS:{encoded}:STOCK"));
-            }
-            entry.push(item);
-        }
-        if include_indices && chunk_idx == 0 {
-            for spec in US_MARKET_INDICES {
-                if let Some(cnyes_sym) = spec.cnyes_symbol {
-                    syms.push(cnyes_sym.to_string());
-                }
-            }
-        }
-        if syms.is_empty() {
-            continue;
-        }
-        let ts = Utc::now().timestamp_millis();
-        let url = format!(
-            "https://ws.api.cnyes.com/ws/api/v1/quote/quotes/{}?_={ts}",
-            syms.join(",")
-        );
-
-        let resp = match agent.get(&url).set("Cache-Control", "no-cache").call() {
-            Ok(r) => r,
-            Err(e) => {
-                let qe = ureq_err_to_quote_error(e, Some("Cnyes"), None, false);
-                let stop = should_short_circuit_batch(&qe);
-                last_err = Some(qe);
-                if stop {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        let body: Value = match read_json_limited(resp, MAX_JSON_RESPONSE_BYTES) {
-            Ok(b) => b,
-            Err(e) => {
-                last_err = Some(
-                    QuoteError::new(QuoteErrorKind::InvalidResponse)
-                        .with_source("Cnyes")
-                        .with_detail(e.to_string()),
-                );
-                continue;
-            }
-        };
-
-        if let Err(e) = parse_cnyes_us_response(
-            &body,
-            &by_sym,
-            include_indices && chunk_idx == 0,
-            &mut stock_result,
-            &mut indices_result,
-        ) {
-            last_err = Some(e);
-        }
+    if cancel.load(Ordering::Acquire) {
+        return (HashMap::new(), indices_map, None);
     }
-
-    (stock_result, indices_result, last_err)
+    let (stock_map, err) = if items.is_empty() {
+        (
+            HashMap::new(),
+            finalize_empty_watchlist_indices_error(
+                include_indices,
+                indices_map.is_empty(),
+                cancel.load(Ordering::Acquire),
+                idx_err,
+                QuoteErrorKind::NetworkConnect,
+                "US",
+            ),
+        )
+    } else {
+        fetch_us_quotes_with_cancel(agent, items, true, cancel)
+    };
+    (stock_map, indices_map, err)
 }
 
 /// 抓取美股自選股與大盤指數：
@@ -1644,20 +1795,7 @@ pub fn fetch_us_batch_with_indices_and_cancel(
     }
 
     if include_extended_stocks {
-        let indices_map = if include_indices {
-            fetch_us_indices_with_cancel(agent, cancel)
-        } else {
-            HashMap::new()
-        };
-        if cancel.load(Ordering::Acquire) {
-            return (HashMap::new(), indices_map, None);
-        }
-        let (stock_map, err) = if items.is_empty() {
-            (HashMap::new(), None)
-        } else {
-            fetch_us_quotes_with_cancel(agent, items, true, cancel)
-        };
-        return (stock_map, indices_map, err);
+        return fetch_us_extended_batch(agent, items, include_indices, cancel);
     }
 
     // 正規盤／休市：Cnyes 單次合併請求同時拿回美股個股 + 四大指數
@@ -1683,29 +1821,23 @@ pub fn fetch_us_batch_with_indices_and_cancel(
     }
 
     // 缺漏的美股大盤指數退回 Yahoo Finance v8 chart 備援
-    if include_indices {
-        for spec in US_MARKET_INDICES {
-            if cancel.load(Ordering::Acquire) {
-                break;
-            }
-            if indices_map.contains_key(spec.id) {
-                continue;
-            }
-            let dummy_item = spec.to_stock_item(spec.id);
-            match fetch_yahoo_single(agent, spec.yahoo_symbol, &dummy_item, false) {
-                Ok(q) => {
-                    indices_map.insert(spec.id.to_string(), q);
-                }
-                Err(e) => {
-                    if should_short_circuit_batch(&e) {
-                        break;
-                    }
-                }
-            }
-        }
+    if include_indices
+        && let Some(idx_fb_err) =
+            fetch_yahoo_missing_indices(agent, US_MARKET_INDICES, &mut indices_map, cancel)
+    {
+        last_err = Some(idx_fb_err);
     }
 
-    if !stock_map.is_empty() && stock_map.len() >= items.len() {
+    if items.is_empty() {
+        last_err = finalize_empty_watchlist_indices_error(
+            include_indices,
+            indices_map.is_empty(),
+            cancel.load(Ordering::Acquire),
+            last_err,
+            QuoteErrorKind::NetworkConnect,
+            "US",
+        );
+    } else if !stock_map.is_empty() && stock_map.len() >= items.len() {
         last_err = None;
     }
     (stock_map, indices_map, last_err)
@@ -1713,6 +1845,7 @@ pub fn fetch_us_batch_with_indices_and_cancel(
 
 /// 抓取美股四大指數：優先透過 Cnyes 單次批次 API 取得全部 4 檔（1 次請求），
 /// 若有缺漏再針對缺漏項目以 Yahoo Finance v8 chart 備援。
+#[cfg(test)]
 pub fn fetch_us_indices_with_cancel(
     agent: &ureq::Agent,
     cancel: &AtomicBool,
@@ -1735,12 +1868,15 @@ pub fn verify_stock_symbol(symbol: &str, market: Market) -> Result<String, Quote
     };
     let key = item.key();
     let agent = build_agent();
+    let cancel = AtomicBool::new(false);
     let (map, err) = match market {
-        Market::Tw => match fetch_tw_batch(&agent, &[&item]) {
-            Ok(m) => (m, None),
-            Err(e) => (HashMap::new(), Some(e)),
-        },
-        Market::Us => fetch_us_quotes(&agent, &[&item], false),
+        Market::Tw => {
+            match fetch_tw_batch_with_indices_and_cancel(&agent, &[&item], false, &cancel).0 {
+                Ok(m) => (m, None),
+                Err(e) => (HashMap::new(), Some(e)),
+            }
+        }
+        Market::Us => fetch_us_quotes_with_cancel(&agent, &[&item], false, &cancel),
     };
     if let Some(q) = map.get(&key)
         && q.price.is_finite()
@@ -1968,15 +2104,6 @@ fn fetch_fx_single(agent: &ureq::Agent, pair: &FxPair) -> Result<FxQuoteData, Qu
     parse_fx_quote_from_body(pair, &body)
 }
 
-/// 批次抓取外匯清單（單一貨幣對失敗不影響其他貨幣對）
-#[allow(dead_code)]
-pub fn fetch_fx_quotes(
-    agent: &ureq::Agent,
-    pairs: &[FxPair],
-) -> (HashMap<String, FxQuoteData>, Option<QuoteError>) {
-    fetch_fx_quotes_with_cancel(agent, pairs, &AtomicBool::new(false))
-}
-
 pub fn fetch_fx_quotes_with_cancel(
     agent: &ureq::Agent,
     pairs: &[FxPair],
@@ -2192,7 +2319,7 @@ mod tests {
                 "indicators": { "quote": [{ "open": [137.0] }] }
             }]}
         });
-        let q1 = parse_yahoo_quote_from_body("NVDA", &item, false, &body_meta_open).unwrap();
+        let q1 = parse_yahoo_quote_from_body("NVDA", &item, false, false, &body_meta_open).unwrap();
         assert_eq!(q1.open, Some(138.5));
 
         let body_fallback_open = serde_json::json!({
@@ -2204,7 +2331,8 @@ mod tests {
                 "indicators": { "quote": [{ "open": [137.0] }] }
             }]}
         });
-        let q2 = parse_yahoo_quote_from_body("NVDA", &item, false, &body_fallback_open).unwrap();
+        let q2 =
+            parse_yahoo_quote_from_body("NVDA", &item, false, false, &body_fallback_open).unwrap();
         assert_eq!(q2.open, Some(137.0));
 
         let body_bad_price = serde_json::json!({
@@ -2214,7 +2342,7 @@ mod tests {
                 }
             }]}
         });
-        assert!(parse_yahoo_quote_from_body("NVDA", &item, false, &body_bad_price).is_err());
+        assert!(parse_yahoo_quote_from_body("NVDA", &item, false, false, &body_bad_price).is_err());
     }
 
     #[test]
@@ -2241,14 +2369,16 @@ mod tests {
             }]}
         });
 
-        let q_ext = parse_yahoo_quote_from_body("VOO", &item, true, &body).unwrap();
+        let q_ext = parse_yahoo_quote_from_body("VOO", &item, true, false, &body).unwrap();
         assert!((q_ext.price - 663.83).abs() < 1e-9);
         assert!((q_ext.prev_close - 662.89).abs() < 1e-9);
         assert!(q_ext.change > 0.0);
+        assert!(q_ext.intraday_points.is_empty());
 
-        let q_reg = parse_yahoo_quote_from_body("VOO", &item, false, &body).unwrap();
+        let q_reg = parse_yahoo_quote_from_body("VOO", &item, false, true, &body).unwrap();
         assert!((q_reg.price - 665.88).abs() < 1e-9);
         assert!((q_reg.prev_close - 662.89).abs() < 1e-9);
+        assert_eq!(q_reg.intraday_points.len(), 2);
 
         // 末筆時間戳為 null 或 <= 0 時應略過而非提前中斷，且 chartPreviousClose=0 應退回 previousClose
         let body_edge = serde_json::json!({
@@ -2263,7 +2393,7 @@ mod tests {
                 "indicators": { "quote": [{ "close": [665.88, 663.83, 660.00, 659.00] }] }
             }]}
         });
-        let q_edge = parse_yahoo_quote_from_body("VOO", &item, true, &body_edge).unwrap();
+        let q_edge = parse_yahoo_quote_from_body("VOO", &item, true, false, &body_edge).unwrap();
         assert!((q_edge.price - 663.83).abs() < 1e-9);
         assert!((q_edge.prev_close - 662.89).abs() < 1e-9);
     }
@@ -2424,7 +2554,7 @@ mod tests {
                 }
             }]}
         });
-        let q = parse_yahoo_quote_from_body("AAPL", &item, false, &quote_json).unwrap();
+        let q = parse_yahoo_quote_from_body("AAPL", &item, false, false, &quote_json).unwrap();
         assert_eq!(q.display_name, "Apple Inc.");
 
         assert_eq!(url_encode_component("^TWII"), "%5ETWII");
@@ -2916,5 +3046,145 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn test_parse_cnyes_tw_response_resolves_display_name_via_stock_item() {
+        let legacy_ascii = StockItem {
+            symbol: "00406A".into(),
+            name: "CTBC INVESTMENTS".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        let saved_zh = StockItem {
+            symbol: "2330".into(),
+            name: "台積電".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        let mut by_code: HashMap<String, Vec<&StockItem>> = HashMap::new();
+        by_code.insert("00406A".to_string(), vec![&legacy_ascii]);
+        by_code.insert("2330".to_string(), vec![&saved_zh]);
+
+        let body = serde_json::json!({
+            "data": [
+                {
+                    "0": "TWS:00406A:STOCK",
+                    "6": 6.50,
+                    "21": 6.45,
+                    "200009": "主動中信台灣收益"
+                },
+                {
+                    "0": "TWS:2330:STOCK",
+                    "6": 1050.0,
+                    "21": 1040.0,
+                    "200009": "TSMC"
+                }
+            ]
+        });
+
+        let mut stock_result = HashMap::new();
+        let mut indices_result = HashMap::new();
+        parse_cnyes_tw_response(
+            &body,
+            &by_code,
+            false,
+            &mut stock_result,
+            &mut indices_result,
+        )
+        .expect("parse should succeed");
+
+        assert_eq!(
+            stock_result.get(&legacy_ascii.key()).unwrap().display_name,
+            "主動中信台灣收益"
+        );
+        assert_eq!(
+            stock_result.get(&saved_zh.key()).unwrap().display_name,
+            "台積電"
+        );
+    }
+
+    #[test]
+    fn test_finalize_empty_watchlist_indices_error_all_cases() {
+        let captured = QuoteError::new(QuoteErrorKind::NetworkTimeout).with_source("Yahoo");
+
+        // 1. With captured error -> preserves captured error
+        let res = finalize_empty_watchlist_indices_error(
+            true,
+            true,
+            false,
+            Some(captured.clone()),
+            QuoteErrorKind::TwConnectionFailed,
+            "TW",
+        )
+        .expect("should preserve captured error");
+        assert_eq!(res.kind, QuoteErrorKind::NetworkTimeout);
+        assert_eq!(res.source, Some("Yahoo"));
+
+        // 2. Without captured error -> falls back to default kind & source (TW and US)
+        let tw_fb = finalize_empty_watchlist_indices_error(
+            true,
+            true,
+            false,
+            None,
+            QuoteErrorKind::TwConnectionFailed,
+            "TW",
+        )
+        .expect("should fall back when no error was captured");
+        assert_eq!(tw_fb.kind, QuoteErrorKind::TwConnectionFailed);
+        assert_eq!(tw_fb.source, Some("TW"));
+
+        let us_fb = finalize_empty_watchlist_indices_error(
+            true,
+            true,
+            false,
+            None,
+            QuoteErrorKind::NetworkConnect,
+            "US",
+        )
+        .expect("should fall back when no error was captured");
+        assert_eq!(us_fb.kind, QuoteErrorKind::NetworkConnect);
+        assert_eq!(us_fb.source, Some("US"));
+
+        // 3. Cancelled -> None (even if indices are empty and last_err is Some)
+        assert!(
+            finalize_empty_watchlist_indices_error(
+                true,
+                true,
+                true,
+                Some(captured.clone()),
+                QuoteErrorKind::TwConnectionFailed,
+                "TW",
+            )
+            .is_none()
+        );
+
+        // 4. Non-empty indices -> None (even if last_err is Some from an earlier source)
+        assert!(
+            finalize_empty_watchlist_indices_error(
+                true,
+                false,
+                false,
+                Some(captured.clone()),
+                QuoteErrorKind::NetworkConnect,
+                "US",
+            )
+            .is_none()
+        );
+
+        // 5. include_indices == false -> None
+        assert!(
+            finalize_empty_watchlist_indices_error(
+                false,
+                true,
+                false,
+                Some(captured),
+                QuoteErrorKind::TwConnectionFailed,
+                "TW",
+            )
+            .is_none()
+        );
     }
 }

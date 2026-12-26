@@ -98,27 +98,6 @@ pub fn font_bold_for_lang(lang: crate::i18n::Lang, height_px: i32) -> HFONT {
     create_ui_font_for_lang(lang, height_px, FW_BOLD)
 }
 
-/// 建立微軟正黑體 UI 字型（向下相容預設繁中呼叫點）
-#[allow(dead_code)]
-pub fn create_ui_font(height_px: i32, weight: u32) -> HFONT {
-    create_ui_font_for_lang(crate::i18n::Lang::ZhTw, height_px, weight)
-}
-
-#[allow(dead_code)]
-pub fn font_regular(height_px: i32) -> HFONT {
-    create_ui_font(height_px, FW_NORMAL)
-}
-
-#[allow(dead_code)]
-pub fn font_semibold(height_px: i32) -> HFONT {
-    create_ui_font(height_px, FW_SEMIBOLD)
-}
-
-#[allow(dead_code)]
-pub fn font_bold(height_px: i32) -> HFONT {
-    create_ui_font(height_px, FW_BOLD)
-}
-
 /// 透過 Windows DWM API 設定深色或淺色視窗標題列（Windows 10/11 支援）
 pub fn apply_dark_title_bar(hwnd: HWND, dark: bool) {
     #[link(name = "dwmapi")]

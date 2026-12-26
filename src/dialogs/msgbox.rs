@@ -206,6 +206,27 @@ const ID_ED_COPY: i32 = 601;
 const ID_ED_REFRESH: i32 = 602;
 const ID_ED_CLOSE: i32 = 603;
 
+const ED_EDIT_Y: i32 = 96;
+const ED_DEFAULT_EDIT_H: i32 = 160;
+const ED_MIN_EDIT_H: i32 = 36;
+const ED_BTN_GAP: i32 = 16;
+const ED_BTN_H: i32 = 28;
+const ED_BOT_MARGIN: i32 = 16;
+
+fn compute_error_detail_layout(dpi: u32, work_area_h: i32) -> ClampedScrollDlgLayout {
+    compute_clamped_scroll_layout(
+        dpi,
+        work_area_h,
+        420,
+        ED_EDIT_Y,
+        ED_DEFAULT_EDIT_H,
+        ED_MIN_EDIT_H,
+        ED_BTN_GAP,
+        ED_BTN_H,
+        ED_BOT_MARGIN,
+    )
+}
+
 struct ErrorDetailState {
     theme: DlgTheme,
     lang: Lang,
@@ -307,7 +328,9 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         RegisterClassW(&wc);
     }
 
-    let (dlg_w, dlg_h) = dlg_outer_size(dpi, 420, 316);
+    let (_, _, _, wa_h) = parent_work_area(parent);
+    let layout = compute_error_detail_layout(dpi, wa_h);
+    let (dlg_w, dlg_h) = (layout.outer_w, layout.outer_h);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title = to_wide(lang.error_detail_title());
 
@@ -361,9 +384,9 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         err,
         WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_READONLY_STYLE | WS_TABSTOP,
         18,
-        96,
+        ED_EDIT_Y,
         384,
-        160,
+        layout.scroll_h_l,
         0,
         font_sm,
     );
@@ -378,9 +401,9 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         lang.btn_copy_error(),
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         18,
-        272,
+        layout.btn_y_l,
         110,
-        28,
+        ED_BTN_H,
         ID_ED_COPY,
         font,
     );
@@ -392,9 +415,9 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         lang.btn_refresh(),
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         140,
-        272,
+        layout.btn_y_l,
         110,
-        28,
+        ED_BTN_H,
         ID_ED_REFRESH,
         font,
     );
@@ -406,9 +429,9 @@ pub fn open_error_detail_dialog(parent: HWND, err: &str, cfg: &AppConfig) -> boo
         lang.btn_close(),
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         292,
-        272,
+        layout.btn_y_l,
         110,
-        28,
+        ED_BTN_H,
         ID_ED_CLOSE,
         font,
     );
@@ -1806,6 +1829,30 @@ mod tests {
                 btn_bottom_px,
                 client_h_px
             );
+        }
+    }
+
+    #[test]
+    fn error_detail_layout_fits_compact_and_high_dpi_work_areas() {
+        for &(dpi, wa_h) in &[
+            (96, 720),
+            (144, 720),
+            (192, 720),
+            (192, 984),
+            (240, 984),
+            (288, 984),
+            (288, 1340),
+        ] {
+            let l = compute_error_detail_layout(dpi, wa_h);
+            assert!(
+                l.outer_h <= wa_h - sc(dpi, 16),
+                "dpi={dpi} wa_h={wa_h}: outer_h ({}) > safe ({})",
+                l.outer_h,
+                wa_h - sc(dpi, 16)
+            );
+            assert!(l.scroll_h_l >= ED_MIN_EDIT_H);
+            assert!(ED_EDIT_Y + l.scroll_h_l < l.btn_y_l);
+            assert!(l.btn_y_l + ED_BTN_H < l.client_h_l);
         }
     }
 }

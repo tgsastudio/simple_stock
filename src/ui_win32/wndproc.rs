@@ -46,7 +46,9 @@ pub(super) unsafe extern "system" fn main_wndproc(
                     st.update_rx.take().and_then(|rx| {
                         if let Ok(Ok(info)) = rx.try_recv() {
                             st.config.last_update_check = Utc::now().timestamp();
-                            st.config.save();
+                            if st.try_save_best_effort() {
+                                st.repaint();
+                            }
                             if info.has_update {
                                 Some((info.latest_version, info.download_url, st.config.clone()))
                             } else {
@@ -352,7 +354,9 @@ pub(super) unsafe extern "system" fn main_wndproc(
         WM_EXITSIZEMOVE => {
             let mut st = cell.borrow_mut();
             st.capture_geometry();
-            st.config.save();
+            if st.try_save_best_effort() {
+                st.repaint();
+            }
             0
         }
         WM_MOUSEWHEEL => {
@@ -396,9 +400,13 @@ pub(super) unsafe extern "system" fn main_wndproc(
                         && from_idx < st.config.fx_watchlist.len()
                         && to_idx < st.config.fx_watchlist.len()
                     {
+                        let old_visible = st.visible_fx_indices();
                         let item = st.config.fx_watchlist.remove(from_idx);
                         st.config.fx_watchlist.insert(to_idx, item);
+                        let new_visible = st.visible_fx_indices();
+                        st.remap_fx_hit_indices(&old_visible, &new_visible);
                         st.dragging_fx_idx = Some(to_idx);
+                        st.hover_card = None;
                         st.drag_dirty = true;
                         st.repaint();
                         true
@@ -422,6 +430,7 @@ pub(super) unsafe extern "system" fn main_wndproc(
                         let new_visible = st.visible_indices();
                         st.remap_stock_hit_indices(&old_visible, &new_visible);
                         st.dragging_idx = Some(to_idx);
+                        st.hover_card = None;
                         st.drag_dirty = true;
                         st.repaint();
                         true
@@ -613,7 +622,9 @@ pub(super) unsafe extern "system" fn main_wndproc(
                     {
                         let mut st = cell.borrow_mut();
                         st.config.last_update_check = cfg_copy.last_update_check;
-                        st.config.save();
+                        if st.try_save_best_effort() {
+                            st.repaint();
+                        }
                     }
                 }
                 Some(HitTarget::CloseApp) => unsafe {
@@ -699,6 +710,7 @@ pub(super) unsafe extern "system" fn main_wndproc(
                         let mut st = cell.borrow_mut();
                         st.drag_prev_cfg = Some(st.config.clone());
                         st.dragging_idx = Some(idx);
+                        st.hover_card = None;
                     }
                     unsafe {
                         SetCapture(hwnd);
@@ -713,6 +725,7 @@ pub(super) unsafe extern "system" fn main_wndproc(
                         let mut st = cell.borrow_mut();
                         st.drag_prev_cfg = Some(st.config.clone());
                         st.dragging_fx_idx = Some(idx);
+                        st.hover_card = None;
                     }
                     unsafe {
                         SetCapture(hwnd);
@@ -720,19 +733,26 @@ pub(super) unsafe extern "system" fn main_wndproc(
                     cell.borrow().repaint();
                 }
                 Some(HitTarget::ErrorDetail) => {
-                    // 狀態列錯誤：開啟完整錯誤詳情；按下重新整理則強制刷新
-                    let (diag_opt, cfg_copy) = {
+                    // 狀態列錯誤：開啟完整錯誤詳情；存檔錯誤按下動作鈕時重試寫檔，報價錯誤則強制刷新
+                    let (diag_opt, is_save_err, cfg_copy) = {
                         let st = cell.borrow();
                         let lang = st.lang();
                         (
                             st.last_error.as_ref().map(|e| e.diagnostic(lang)),
+                            matches!(st.last_error, Some(AppError::Save(_))),
                             st.config.clone(),
                         )
                     };
                     if let Some(diag) = diag_opt
                         && open_error_detail_dialog(hwnd, &diag, &cfg_copy)
                     {
-                        trigger_force_refresh(cell);
+                        if is_save_err {
+                            let mut st = cell.borrow_mut();
+                            let _ = st.try_save_best_effort();
+                            st.repaint();
+                        } else {
+                            trigger_force_refresh(cell);
+                        }
                     }
                 }
                 _ => {}
@@ -791,7 +811,7 @@ pub(super) unsafe extern "system" fn main_wndproc(
             {
                 let mut st = cell.borrow_mut();
                 st.capture_geometry();
-                st.config.save();
+                let _ = try_save_once_with_retry(|| st.config.try_save());
             }
             unsafe {
                 DestroyWindow(hwnd);

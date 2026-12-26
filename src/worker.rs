@@ -5,7 +5,7 @@
 use crate::config::{AppConfig, FxPair, Market, MarketFilter, StockItem};
 use crate::i18n::QuoteError;
 use crate::market_hours::{
-    MarketPeriodSnapshot, MarketPhase, TradingPeriod, UsPhase, current_market_status,
+    MarketPeriodSnapshot, MarketPhase, MarketStatus, TradingPeriod, UsPhase, current_market_status,
     is_fx_market_open, is_period_trusted, resolve_market_phase,
 };
 use crate::quote::{
@@ -14,6 +14,7 @@ use crate::quote::{
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -109,8 +110,10 @@ struct WorkerState {
     minimized: bool,
     tw_initial_done: bool,
     tw_indices_initial_done: bool,
+    tw_indices_attempted: bool,
     us_initial_done: bool,
     us_indices_initial_done: bool,
+    us_indices_attempted: bool,
     fx_initial_done: bool,
     tw_consecutive_errors: u32,
     us_consecutive_errors: u32,
@@ -136,8 +139,10 @@ impl WorkerState {
             minimized: false,
             tw_initial_done: false,
             tw_indices_initial_done: false,
+            tw_indices_attempted: false,
             us_initial_done: false,
             us_indices_initial_done: false,
+            us_indices_attempted: false,
             fx_initial_done: false,
             tw_consecutive_errors: 0,
             us_consecutive_errors: 0,
@@ -160,135 +165,11 @@ impl WorkerState {
     fn apply_command(&mut self, cmd: WorkerCommand) -> bool {
         match cmd {
             WorkerCommand::UpdateConfig(new_cfg) => {
-                let tw_changed = market_key_set(&new_cfg.watchlist, Market::Tw)
-                    != market_key_set(&self.config.watchlist, Market::Tw);
-                let us_changed = market_key_set(&new_cfg.watchlist, Market::Us)
-                    != market_key_set(&self.config.watchlist, Market::Us);
-                let fx_changed =
-                    fx_key_set(&new_cfg.fx_watchlist) != fx_key_set(&self.config.fx_watchlist);
-                let tab_changed = new_cfg.market_filter != self.config.market_filter;
-                let schedule_changed = new_cfg.refresh_mode != self.config.refresh_mode
-                    || new_cfg.smart_market_hours != self.config.smart_market_hours
-                    || new_cfg.include_us_extended != self.config.include_us_extended;
-                let indices_toggled_on =
-                    !self.config.show_market_indices && new_cfg.show_market_indices;
-                self.config = new_cfg;
-
-                if tw_changed {
-                    self.tw_initial_done = false;
-                    self.tw_consecutive_errors = 0;
-                }
-                if us_changed {
-                    self.us_initial_done = false;
-                    self.us_consecutive_errors = 0;
-                }
-                if fx_changed {
-                    self.fx_initial_done = false;
-                    self.fx_consecutive_errors = 0;
-                }
-                if tab_changed {
-                    self.last_emitted_status = None;
-                    // 切換分頁時，若目標分頁尚未抓過或距上次超過 10 秒，立即刷新該分頁
-                    match self.config.market_filter {
-                        MarketFilter::TwOnly
-                            if !self.tw_initial_done
-                                || self.tw_needs_indices()
-                                || is_elapsed(self.last_tw_fetch, Duration::from_secs(10)) =>
-                        {
-                            self.tw_initial_done = false;
-                            self.last_tw_fetch = None;
-                            self.tw_consecutive_errors = 0;
-                        }
-                        MarketFilter::UsOnly
-                            if !self.us_initial_done
-                                || self.us_needs_indices()
-                                || is_elapsed(self.last_us_fetch, Duration::from_secs(10)) =>
-                        {
-                            self.us_initial_done = false;
-                            self.last_us_fetch = None;
-                            self.us_consecutive_errors = 0;
-                        }
-                        MarketFilter::FxOnly
-                            if !self.fx_initial_done
-                                || is_elapsed(self.last_fx_fetch, Duration::from_secs(10)) =>
-                        {
-                            self.last_fx_fetch = None;
-                            self.fx_consecutive_errors = 0;
-                        }
-                        _ => {}
-                    }
-                }
-                if schedule_changed {
-                    self.last_emitted_status = None;
-                    // 刷新設定變更後立即輪詢目前分頁並重設退避（含 Manual 模式）
-                    self.last_tw_fetch = None;
-                    self.last_us_fetch = None;
-                    self.last_us_indices_fetch = None;
-                    self.last_fx_fetch = None;
-                    self.tw_consecutive_errors = 0;
-                    self.us_consecutive_errors = 0;
-                    self.fx_consecutive_errors = 0;
-                    self.tw_indices_initial_done = false;
-                    self.us_indices_initial_done = false;
-                    match self.config.market_filter {
-                        MarketFilter::TwOnly => self.tw_initial_done = false,
-                        MarketFilter::UsOnly => self.us_initial_done = false,
-                        MarketFilter::FxOnly => self.fx_initial_done = false,
-                    }
-                }
-                let mut indices_refresh_needed = false;
-                if indices_toggled_on {
-                    // 兩市場皆標記待補抓大盤（僅於實際停留該分頁時才發送請求，切頁零遺漏、非當前分頁零浪費）
-                    self.tw_indices_initial_done = false;
-                    self.us_indices_initial_done = false;
-                    self.last_us_indices_fetch = None;
-                    match self.config.market_filter {
-                        MarketFilter::TwOnly => {
-                            self.tw_initial_done = false;
-                            self.last_tw_fetch = None;
-                            self.tw_consecutive_errors = 0;
-                            indices_refresh_needed = true;
-                        }
-                        MarketFilter::UsOnly => {
-                            self.us_initial_done = false;
-                            self.last_us_fetch = None;
-                            self.us_consecutive_errors = 0;
-                            indices_refresh_needed = true;
-                        }
-                        MarketFilter::FxOnly => {}
-                    }
-                }
-                if tw_changed
-                    || us_changed
-                    || fx_changed
-                    || tab_changed
-                    || schedule_changed
-                    || indices_refresh_needed
-                {
-                    self.config_gen = self.config_gen.wrapping_add(1);
-                }
+                self.update_config(new_cfg);
                 true
             }
             WorkerCommand::ForceRefresh => {
-                self.config_gen = self.config_gen.wrapping_add(1);
-                self.last_emitted_status = None;
-                match self.config.market_filter {
-                    MarketFilter::TwOnly => {
-                        self.tw_initial_done = false;
-                        self.tw_indices_initial_done = false;
-                        self.tw_consecutive_errors = 0;
-                    }
-                    MarketFilter::UsOnly => {
-                        self.us_initial_done = false;
-                        self.us_indices_initial_done = false;
-                        self.last_us_indices_fetch = None;
-                        self.us_consecutive_errors = 0;
-                    }
-                    MarketFilter::FxOnly => {
-                        self.fx_initial_done = false;
-                        self.fx_consecutive_errors = 0;
-                    }
-                }
+                self.force_refresh();
                 true
             }
             WorkerCommand::SetMinimized(is_min) => {
@@ -296,6 +177,186 @@ impl WorkerState {
                 true
             }
             WorkerCommand::Shutdown => false,
+        }
+    }
+
+    fn update_config(&mut self, new_cfg: AppConfig) {
+        let tw_changed = market_key_set(&new_cfg.watchlist, Market::Tw)
+            != market_key_set(&self.config.watchlist, Market::Tw);
+        let us_changed = market_key_set(&new_cfg.watchlist, Market::Us)
+            != market_key_set(&self.config.watchlist, Market::Us);
+        let fx_changed = fx_key_set(&new_cfg.fx_watchlist) != fx_key_set(&self.config.fx_watchlist);
+        let tab_changed = new_cfg.market_filter != self.config.market_filter;
+        let schedule_changed = new_cfg.refresh_mode != self.config.refresh_mode
+            || new_cfg.smart_market_hours != self.config.smart_market_hours
+            || new_cfg.include_us_extended != self.config.include_us_extended;
+        let indices_toggled_on = !self.config.show_market_indices && new_cfg.show_market_indices;
+        self.config = new_cfg;
+
+        if tw_changed {
+            self.tw_initial_done = false;
+            self.tw_indices_attempted = false;
+            self.tw_consecutive_errors = 0;
+        }
+        if us_changed {
+            self.us_initial_done = false;
+            self.us_indices_attempted = false;
+            self.us_consecutive_errors = 0;
+        }
+        if fx_changed {
+            self.fx_initial_done = false;
+            self.fx_consecutive_errors = 0;
+        }
+        if tab_changed {
+            self.reset_tab_on_switch();
+        }
+        if schedule_changed {
+            self.reset_on_schedule_change();
+        }
+        let indices_refresh_needed = indices_toggled_on && self.reset_on_indices_enabled();
+        if tw_changed
+            || us_changed
+            || fx_changed
+            || tab_changed
+            || schedule_changed
+            || indices_refresh_needed
+        {
+            self.config_gen = self.config_gen.wrapping_add(1);
+        }
+    }
+
+    fn reset_tab_on_switch(&mut self) {
+        self.last_emitted_status = None;
+        // 切換分頁時，若目標分頁尚未抓過或距上次超過 10 秒，立即刷新該分頁
+        match self.config.market_filter {
+            MarketFilter::TwOnly
+                if !self.tw_initial_done
+                    || self.tw_needs_indices()
+                    || is_elapsed(self.last_tw_fetch, Duration::from_secs(10)) =>
+            {
+                self.tw_initial_done = false;
+                self.tw_indices_attempted = false;
+                self.last_tw_fetch = None;
+                self.tw_consecutive_errors = 0;
+            }
+            MarketFilter::UsOnly
+                if !self.us_initial_done
+                    || self.us_needs_indices()
+                    || is_elapsed(self.last_us_fetch, Duration::from_secs(10)) =>
+            {
+                self.us_initial_done = false;
+                self.us_indices_attempted = false;
+                self.last_us_fetch = None;
+                self.us_consecutive_errors = 0;
+            }
+            MarketFilter::FxOnly
+                if !self.fx_initial_done
+                    || is_elapsed(self.last_fx_fetch, Duration::from_secs(10)) =>
+            {
+                self.fx_initial_done = false;
+                self.last_fx_fetch = None;
+                self.fx_consecutive_errors = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn reset_on_schedule_change(&mut self) {
+        self.last_emitted_status = None;
+        // 刷新設定變更後立即輪詢目前分頁並重設退避（含 Manual 模式）
+        self.last_tw_fetch = None;
+        self.last_us_fetch = None;
+        self.last_us_indices_fetch = None;
+        self.last_fx_fetch = None;
+        self.tw_consecutive_errors = 0;
+        self.us_consecutive_errors = 0;
+        self.fx_consecutive_errors = 0;
+        self.tw_indices_initial_done = false;
+        self.us_indices_initial_done = false;
+        self.tw_indices_attempted = false;
+        self.us_indices_attempted = false;
+        match self.config.market_filter {
+            MarketFilter::TwOnly => self.tw_initial_done = false,
+            MarketFilter::UsOnly => self.us_initial_done = false,
+            MarketFilter::FxOnly => self.fx_initial_done = false,
+        }
+    }
+
+    fn reset_on_indices_enabled(&mut self) -> bool {
+        // 兩市場皆標記待補抓大盤（僅於實際停留該分頁時才發送請求，切頁零遺漏、非當前分頁零浪費）
+        self.tw_indices_initial_done = false;
+        self.us_indices_initial_done = false;
+        self.tw_indices_attempted = false;
+        self.us_indices_attempted = false;
+        self.last_us_indices_fetch = None;
+        match self.config.market_filter {
+            MarketFilter::TwOnly => {
+                self.tw_initial_done = false;
+                self.last_tw_fetch = None;
+                self.tw_consecutive_errors = 0;
+                true
+            }
+            MarketFilter::UsOnly => {
+                self.us_initial_done = false;
+                self.last_us_fetch = None;
+                self.us_consecutive_errors = 0;
+                true
+            }
+            MarketFilter::FxOnly => false,
+        }
+    }
+
+    fn force_refresh(&mut self) {
+        self.config_gen = self.config_gen.wrapping_add(1);
+        self.last_emitted_status = None;
+        match self.config.market_filter {
+            MarketFilter::TwOnly => {
+                self.tw_initial_done = false;
+                self.tw_indices_initial_done = false;
+                self.tw_indices_attempted = false;
+                self.tw_consecutive_errors = 0;
+            }
+            MarketFilter::UsOnly => {
+                self.us_initial_done = false;
+                self.us_indices_initial_done = false;
+                self.us_indices_attempted = false;
+                self.last_us_indices_fetch = None;
+                self.us_consecutive_errors = 0;
+            }
+            MarketFilter::FxOnly => {
+                self.fx_initial_done = false;
+                self.fx_consecutive_errors = 0;
+            }
+        }
+    }
+
+    fn last_fetch_and_errors(&self) -> (Option<Instant>, u32) {
+        match self.config.market_filter {
+            MarketFilter::TwOnly => (self.last_tw_fetch, self.tw_consecutive_errors),
+            MarketFilter::UsOnly => (self.last_us_fetch, self.us_consecutive_errors),
+            MarketFilter::FxOnly => (self.last_fx_fetch, self.fx_consecutive_errors),
+        }
+    }
+
+    fn market_period_mut(
+        &mut self,
+        market: Market,
+    ) -> (
+        &mut Option<TradingPeriod>,
+        &mut Option<Instant>,
+        &mut Option<i64>,
+    ) {
+        match market {
+            Market::Tw => (
+                &mut self.tw_period,
+                &mut self.last_tw_probe,
+                &mut self.last_tw_probe_utc,
+            ),
+            Market::Us => (
+                &mut self.us_period,
+                &mut self.last_us_probe,
+                &mut self.last_us_probe_utc,
+            ),
         }
     }
 
@@ -331,8 +392,18 @@ impl WorkerState {
 
     fn current_init_done(&self) -> bool {
         match self.config.market_filter {
-            MarketFilter::TwOnly => self.tw_initial_done && !self.tw_needs_indices(),
-            MarketFilter::UsOnly => self.us_initial_done && !self.us_needs_indices(),
+            MarketFilter::TwOnly => {
+                self.tw_initial_done
+                    && (!self.config.show_market_indices
+                        || self.tw_indices_initial_done
+                        || self.tw_indices_attempted)
+            }
+            MarketFilter::UsOnly => {
+                self.us_initial_done
+                    && (!self.config.show_market_indices
+                        || self.us_indices_initial_done
+                        || self.us_indices_attempted)
+            }
             MarketFilter::FxOnly => self.fx_initial_done,
         }
     }
@@ -394,6 +465,15 @@ impl WorkerState {
             wake_ui();
         }
     }
+
+    fn emit_indices_fetch_failed(&mut self, evt_tx: &Sender<WorkerEvent>, err: Option<QuoteError>) {
+        if let Some(e) = err {
+            let _ = evt_tx.send(WorkerEvent::Error(e));
+        } else {
+            self.last_emitted_status = Some(WorkerStatus::Updated);
+            let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
+        }
+    }
 }
 
 /// 判斷休市探針重試間隔：若剛探測到休市時段則降頻為 15 分鐘，否則維持 60 秒
@@ -425,6 +505,652 @@ fn pick_us_trading_period(
         }
     }
     current
+}
+
+struct WorkerCtx<'a> {
+    agent: &'a ureq::Agent,
+    cmd_rx: &'a Receiver<WorkerCommand>,
+    evt_tx: &'a Sender<WorkerEvent>,
+    shutdown: &'a AtomicBool,
+    wake_ui: &'a dyn Fn(),
+}
+
+impl WorkerCtx<'_> {
+    fn check_shutdown_or_drain(&self, state: &mut WorkerState) -> bool {
+        self.shutdown.load(Ordering::Acquire) || !state.drain_pending(self.cmd_rx, self.shutdown)
+    }
+
+    fn emit_updated_force(&self, state: &mut WorkerState) {
+        state.last_emitted_status = Some(WorkerStatus::Updated);
+        let _ = self.evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
+    }
+
+    fn emit_empty_map_outcome(
+        &self,
+        state: &mut WorkerState,
+        consecutive_errors: &mut u32,
+        err: Option<QuoteError>,
+    ) {
+        if let Some(e) = err {
+            *consecutive_errors = consecutive_errors.saturating_add(1);
+            let _ = self.evt_tx.send(WorkerEvent::Error(e));
+        } else {
+            *consecutive_errors = 0;
+            self.emit_updated_force(state);
+        }
+    }
+}
+
+enum ProbeStep {
+    Proceed { periods_dirty: bool },
+    Stale,
+    Shutdown,
+}
+
+struct UsFetchOutcome {
+    quotes: HashMap<String, QuoteData>,
+    indices: HashMap<String, QuoteData>,
+    err: Option<QuoteError>,
+    has_us: bool,
+    should_fetch_indices: bool,
+    periods_dirty: bool,
+}
+
+fn run_worker_loop(ctx: &WorkerCtx<'_>, state: &mut WorkerState) {
+    loop {
+        if ctx.check_shutdown_or_drain(state) {
+            return;
+        }
+
+        let status = current_market_status(state.config.include_us_extended);
+        let interval_secs = state.config.refresh_mode.interval_secs();
+
+        if probe_inactive_markets(ctx, state, status).is_break() {
+            return;
+        }
+
+        let pre_gen = state.config_gen;
+        let pre_filter = state.config.market_filter;
+        let poll_flow = match pre_filter {
+            MarketFilter::TwOnly => poll_tw_market(ctx, state, status.tw_open),
+            MarketFilter::UsOnly => poll_us_market(ctx, state, status.us_open),
+            MarketFilter::FxOnly => poll_fx_market(ctx, state),
+        };
+        if poll_flow.is_break() {
+            return;
+        }
+        if state.config_gen != pre_gen || state.config.market_filter != pre_filter {
+            continue;
+        }
+
+        if wait_for_next_command(ctx, state, interval_secs).is_break() {
+            return;
+        }
+    }
+}
+
+fn probe_inactive_markets(
+    ctx: &WorkerCtx<'_>,
+    state: &mut WorkerState,
+    status: MarketStatus,
+) -> ControlFlow<()> {
+    // 非當前分頁若行事曆顯示開盤且尚未取得真實 TradingPeriod，補做一次輕量探針，
+    // 避免國定假日（如啟動於美股／匯率分頁）時，台股／美股分頁旁仍誤亮綠燈
+    if probe_inactive_market(ctx, state, Market::Tw, status.tw_open).is_break() {
+        return ControlFlow::Break(());
+    }
+    probe_inactive_market(ctx, state, Market::Us, status.us_open)
+}
+
+fn probe_inactive_market(
+    ctx: &WorkerCtx<'_>,
+    state: &mut WorkerState,
+    market: Market,
+    calendar_open: bool,
+) -> ControlFlow<()> {
+    let paused_minimized = state.minimized && state.config.pause_when_minimized;
+    let (is_active_tab, has_period, last_probe, symbol) = match market {
+        Market::Tw => (
+            state.config.market_filter == MarketFilter::TwOnly,
+            state.tw_period.is_some(),
+            state.last_tw_probe,
+            "^TWII",
+        ),
+        Market::Us => (
+            state.config.market_filter == MarketFilter::UsOnly,
+            state.us_period.is_some(),
+            state.last_us_probe,
+            "^GSPC",
+        ),
+    };
+    if !should_probe_inactive_market(
+        is_active_tab,
+        calendar_open,
+        has_period,
+        paused_minimized,
+        last_probe,
+    ) {
+        return ControlFlow::Continue(());
+    }
+
+    let (_, probe_inst, _) = state.market_period_mut(market);
+    *probe_inst = Some(Instant::now());
+    let probed = fetch_market_trading_period(ctx.agent, symbol);
+    if ctx.check_shutdown_or_drain(state) {
+        return ControlFlow::Break(());
+    }
+    if let Some(tp) = probed {
+        let (slot, _, probe_utc) = state.market_period_mut(market);
+        *probe_utc = Some(Utc::now().timestamp());
+        if *slot != Some(tp) {
+            *slot = Some(tp);
+            state.emit_market_periods(ctx.evt_tx);
+            (ctx.wake_ui)();
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn maybe_probe_market_period(
+    ctx: &WorkerCtx<'_>,
+    state: &mut WorkerState,
+    market: Market,
+    calendar_open: bool,
+    now_ts: i64,
+    fetch_gen: u64,
+) -> ProbeStep {
+    let include_us_extended = state.config.include_us_extended;
+    let is_open = |tp: TradingPeriod| match market {
+        Market::Tw => tp.is_tw_open(now_ts),
+        Market::Us => tp.is_us_open(now_ts, include_us_extended),
+    };
+    let (init_done, period, last_probe, last_probe_utc, symbol, expected_filter) = match market {
+        Market::Tw => (
+            state.tw_initial_done,
+            state.tw_period,
+            state.last_tw_probe,
+            state.last_tw_probe_utc,
+            "^TWII",
+            MarketFilter::TwOnly,
+        ),
+        Market::Us => (
+            state.us_initial_done,
+            state.us_period,
+            state.last_us_probe,
+            state.last_us_probe_utc,
+            "^GSPC",
+            MarketFilter::UsOnly,
+        ),
+    };
+    let probe_interval = probe_interval_for(
+        period.is_some_and(|tp| !is_open(tp)),
+        last_probe_utc,
+        now_ts,
+    );
+    let should_probe = (!init_done || calendar_open)
+        && !period.is_some_and(|tp| !tp.is_stale(now_ts) && is_open(tp))
+        && is_elapsed(last_probe, probe_interval);
+    if !should_probe {
+        return ProbeStep::Proceed {
+            periods_dirty: false,
+        };
+    }
+
+    let (_, probe_inst, _) = state.market_period_mut(market);
+    *probe_inst = Some(Instant::now());
+    let probed = fetch_market_trading_period(ctx.agent, symbol);
+    if ctx.check_shutdown_or_drain(state) {
+        return ProbeStep::Shutdown;
+    }
+
+    let mut periods_dirty = false;
+    if let Some(tp) = probed {
+        let (slot, _, probe_utc) = state.market_period_mut(market);
+        *probe_utc = Some(Utc::now().timestamp());
+        if *slot != Some(tp) {
+            *slot = Some(tp);
+            periods_dirty = true;
+        }
+    }
+    if state.config.market_filter != expected_filter || state.config_gen != fetch_gen {
+        if periods_dirty {
+            state.emit_market_periods(ctx.evt_tx);
+        }
+        return ProbeStep::Stale;
+    }
+    ProbeStep::Proceed { periods_dirty }
+}
+
+fn maybe_probe_tw_period(
+    ctx: &WorkerCtx<'_>,
+    state: &mut WorkerState,
+    calendar_tw_open: bool,
+    now_ts: i64,
+    fetch_gen: u64,
+) -> ProbeStep {
+    maybe_probe_market_period(ctx, state, Market::Tw, calendar_tw_open, now_ts, fetch_gen)
+}
+
+fn maybe_probe_us_period(
+    ctx: &WorkerCtx<'_>,
+    state: &mut WorkerState,
+    calendar_us_open: bool,
+    now_ts: i64,
+    fetch_gen: u64,
+) -> ProbeStep {
+    maybe_probe_market_period(ctx, state, Market::Us, calendar_us_open, now_ts, fetch_gen)
+}
+
+fn poll_tw_market(
+    ctx: &WorkerCtx<'_>,
+    state: &mut WorkerState,
+    calendar_tw_open: bool,
+) -> ControlFlow<()> {
+    let tw_needs_indices = state.tw_needs_indices();
+    let tw_init_done = state.current_init_done();
+    if !state.should_poll(
+        tw_init_done,
+        state.last_tw_fetch,
+        state.tw_consecutive_errors,
+    ) {
+        return ControlFlow::Continue(());
+    }
+
+    let fetch_gen = state.config_gen;
+    let now_utc = Utc::now();
+    let periods_dirty =
+        match maybe_probe_tw_period(ctx, state, calendar_tw_open, now_utc.timestamp(), fetch_gen) {
+            ProbeStep::Shutdown => return ControlFlow::Break(()),
+            ProbeStep::Stale => return ControlFlow::Continue(()),
+            ProbeStep::Proceed { periods_dirty } => periods_dirty,
+        };
+
+    let tw_open_now = resolve_market_phase(
+        Market::Tw,
+        state.tw_period,
+        state.last_tw_probe_utc,
+        false,
+        now_utc,
+    )
+    .is_open();
+    let force_tw = !state.tw_initial_done || tw_needs_indices || !state.config.smart_market_hours;
+    let has_tw = state
+        .config
+        .watchlist
+        .iter()
+        .any(|s| s.market == Market::Tw);
+    let want_tw_indices = state.config.show_market_indices;
+
+    if periods_dirty {
+        state.emit_market_periods(ctx.evt_tx);
+    }
+
+    if !has_tw && !want_tw_indices {
+        state.emit_updated_if_changed(ctx.evt_tx, &ctx.wake_ui);
+        state.tw_initial_done = true;
+        state.last_tw_fetch = Some(Instant::now());
+        return ControlFlow::Continue(());
+    }
+    if !force_tw && !tw_open_now {
+        state.emit_idle_closed(ctx.evt_tx, &ctx.wake_ui);
+        state.tw_initial_done = true;
+        state.last_tw_fetch = Some(Instant::now());
+        return ControlFlow::Continue(());
+    }
+
+    state.emit_updating(ctx.evt_tx, &ctx.wake_ui);
+    let tw_items: Vec<&StockItem> = state
+        .config
+        .watchlist
+        .iter()
+        .filter(|s| s.market == Market::Tw)
+        .collect();
+    let (res, idx_map) =
+        fetch_tw_batch_with_indices_and_cancel(ctx.agent, &tw_items, want_tw_indices, ctx.shutdown);
+    if ctx.check_shutdown_or_drain(state) {
+        return ControlFlow::Break(());
+    }
+    if state.config.market_filter != MarketFilter::TwOnly || state.config_gen != fetch_gen {
+        return ControlFlow::Continue(());
+    }
+
+    apply_tw_fetch_result(ctx, state, res, idx_map, has_tw, want_tw_indices);
+    (ctx.wake_ui)();
+    state.tw_initial_done = true;
+    state.last_tw_fetch = Some(Instant::now());
+    ControlFlow::Continue(())
+}
+
+fn apply_tw_fetch_result(
+    ctx: &WorkerCtx<'_>,
+    state: &mut WorkerState,
+    res: Result<HashMap<String, QuoteData>, QuoteError>,
+    idx_map: HashMap<String, QuoteData>,
+    has_tw: bool,
+    want_tw_indices: bool,
+) {
+    let got_tw_indices = !idx_map.is_empty();
+    if want_tw_indices {
+        state.tw_indices_attempted = true;
+        if got_tw_indices {
+            state.tw_indices_initial_done = true;
+        }
+    }
+    if got_tw_indices {
+        if let Some(tp) = idx_map.get("^TWII").and_then(|q| q.trading_period) {
+            state.last_tw_probe = Some(Instant::now());
+            state.last_tw_probe_utc = Some(Utc::now().timestamp());
+            if state.tw_period != Some(tp) {
+                state.tw_period = Some(tp);
+                state.emit_market_periods(ctx.evt_tx);
+            }
+        }
+        let _ = ctx.evt_tx.send(WorkerEvent::IndicesUpdated(idx_map));
+    }
+    if has_tw {
+        match res {
+            Ok(map) => {
+                state.tw_consecutive_errors = 0;
+                if !map.is_empty() {
+                    let _ = ctx.evt_tx.send(WorkerEvent::QuotesUpdated(map));
+                }
+                ctx.emit_updated_force(state);
+            }
+            Err(e) => {
+                state.tw_consecutive_errors = state.tw_consecutive_errors.saturating_add(1);
+                let _ = ctx.evt_tx.send(WorkerEvent::Error(e));
+            }
+        }
+    } else if want_tw_indices && !got_tw_indices {
+        state.tw_consecutive_errors = state.tw_consecutive_errors.saturating_add(1);
+        state.emit_indices_fetch_failed(ctx.evt_tx, res.err());
+    } else {
+        state.tw_consecutive_errors = 0;
+        ctx.emit_updated_force(state);
+    }
+}
+
+fn poll_us_market(
+    ctx: &WorkerCtx<'_>,
+    state: &mut WorkerState,
+    calendar_us_open: bool,
+) -> ControlFlow<()> {
+    let us_needs_indices = state.us_needs_indices();
+    let us_init_done = state.current_init_done();
+    if !state.should_poll(
+        us_init_done,
+        state.last_us_fetch,
+        state.us_consecutive_errors,
+    ) {
+        return ControlFlow::Continue(());
+    }
+
+    let fetch_gen = state.config_gen;
+    let now_utc = Utc::now();
+    let periods_dirty =
+        match maybe_probe_us_period(ctx, state, calendar_us_open, now_utc.timestamp(), fetch_gen) {
+            ProbeStep::Shutdown => return ControlFlow::Break(()),
+            ProbeStep::Stale => return ControlFlow::Continue(()),
+            ProbeStep::Proceed { periods_dirty } => periods_dirty,
+        };
+
+    let us_phase_now = match resolve_market_phase(
+        Market::Us,
+        state.us_period,
+        state.last_us_probe_utc,
+        state.config.include_us_extended,
+        now_utc,
+    ) {
+        MarketPhase::Open => UsPhase::Regular,
+        MarketPhase::Extended => UsPhase::Extended,
+        MarketPhase::Closed => UsPhase::Closed,
+    };
+    let us_active_now = us_phase_now != UsPhase::Closed;
+    let force_us = !state.us_initial_done || us_needs_indices || !state.config.smart_market_hours;
+    let has_us = state
+        .config
+        .watchlist
+        .iter()
+        .any(|s| s.market == Market::Us);
+    let want_us_indices = state.config.show_market_indices;
+
+    if (!has_us && !want_us_indices) || (!force_us && !us_active_now) {
+        if periods_dirty {
+            state.emit_market_periods(ctx.evt_tx);
+        }
+        if !has_us && !want_us_indices {
+            state.emit_updated_if_changed(ctx.evt_tx, &ctx.wake_ui);
+        } else {
+            state.emit_idle_closed(ctx.evt_tx, &ctx.wake_ui);
+        }
+        state.us_initial_done = true;
+        state.last_us_fetch = Some(Instant::now());
+        return ControlFlow::Continue(());
+    }
+
+    // 美股指數無盤前盤後報價，延伸時段不重複刷；正規盤亦節流至少 15 秒一次（避免 5s 模式過度請求）
+    let should_fetch_us_indices = state.should_fetch_us_indices_now(us_phase_now);
+    if !has_us && !should_fetch_us_indices {
+        if periods_dirty {
+            state.emit_market_periods(ctx.evt_tx);
+        }
+        state.us_consecutive_errors = 0;
+        state.emit_updated_if_changed(ctx.evt_tx, &ctx.wake_ui);
+        state.us_initial_done = true;
+        state.last_us_fetch = Some(Instant::now());
+        return ControlFlow::Continue(());
+    }
+
+    state.emit_updating(ctx.evt_tx, &ctx.wake_ui);
+    let us_items: Vec<&StockItem> = if has_us {
+        state
+            .config
+            .watchlist
+            .iter()
+            .filter(|s| s.market == Market::Us)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // 僅於實際處於美股盤前／盤後延伸時段且使用者開啟延伸報價時，個股改走 Yahoo 抓盤前／盤後；
+    // 正規盤與休市時個股＋四大指數合併於單次 Cnyes 批次請求完成（缺漏才走 Yahoo 備援）
+    let use_extended_stocks = state.use_extended_us_stocks(us_phase_now);
+
+    let (map, idx_map, err) = fetch_us_batch_with_indices_and_cancel(
+        ctx.agent,
+        &us_items,
+        use_extended_stocks,
+        should_fetch_us_indices,
+        ctx.shutdown,
+    );
+    if ctx.check_shutdown_or_drain(state) {
+        return ControlFlow::Break(());
+    }
+    if state.config.market_filter != MarketFilter::UsOnly || state.config_gen != fetch_gen {
+        if periods_dirty {
+            state.emit_market_periods(ctx.evt_tx);
+        }
+        return ControlFlow::Continue(());
+    }
+
+    apply_us_fetch_result(
+        ctx,
+        state,
+        UsFetchOutcome {
+            quotes: map,
+            indices: idx_map,
+            err,
+            has_us,
+            should_fetch_indices: should_fetch_us_indices,
+            periods_dirty,
+        },
+    );
+    (ctx.wake_ui)();
+    state.us_initial_done = true;
+    state.last_us_fetch = Some(Instant::now());
+    ControlFlow::Continue(())
+}
+
+fn apply_us_fetch_result(ctx: &WorkerCtx<'_>, state: &mut WorkerState, outcome: UsFetchOutcome) {
+    let mut periods_dirty = outcome.periods_dirty;
+    let got_us_indices = !outcome.indices.is_empty();
+    if outcome.should_fetch_indices {
+        state.us_indices_attempted = true;
+        if got_us_indices {
+            state.us_indices_initial_done = true;
+            state.last_us_indices_fetch = Some(Instant::now());
+        }
+    }
+    if got_us_indices {
+        if let Some(tp) = outcome.indices.get("^GSPC").and_then(|q| q.trading_period) {
+            state.last_us_probe = Some(Instant::now());
+            state.last_us_probe_utc = Some(Utc::now().timestamp());
+            if state.us_period != Some(tp) {
+                state.us_period = Some(tp);
+                periods_dirty = true;
+            }
+        }
+        if periods_dirty {
+            state.emit_market_periods(ctx.evt_tx);
+            periods_dirty = false;
+        }
+        let _ = ctx
+            .evt_tx
+            .send(WorkerEvent::IndicesUpdated(outcome.indices));
+    }
+
+    if outcome.has_us {
+        let picked = pick_us_trading_period(
+            state.us_period,
+            state.last_us_probe_utc,
+            &outcome.quotes,
+            Utc::now().timestamp(),
+        );
+        if picked != state.us_period {
+            state.us_period = picked;
+            state.last_us_probe_utc = Some(Utc::now().timestamp());
+            periods_dirty = true;
+        }
+        if periods_dirty {
+            state.emit_market_periods(ctx.evt_tx);
+        }
+        if outcome.quotes.is_empty() {
+            let mut errs = state.us_consecutive_errors;
+            ctx.emit_empty_map_outcome(state, &mut errs, outcome.err);
+            state.us_consecutive_errors = errs;
+        } else {
+            state.us_consecutive_errors = 0;
+            let _ = ctx.evt_tx.send(WorkerEvent::QuotesUpdated(outcome.quotes));
+            ctx.emit_updated_force(state);
+        }
+    } else if outcome.should_fetch_indices && !got_us_indices {
+        if periods_dirty {
+            state.emit_market_periods(ctx.evt_tx);
+        }
+        state.us_consecutive_errors = state.us_consecutive_errors.saturating_add(1);
+        state.emit_indices_fetch_failed(ctx.evt_tx, outcome.err);
+    } else {
+        if periods_dirty {
+            state.emit_market_periods(ctx.evt_tx);
+        }
+        state.us_consecutive_errors = 0;
+        ctx.emit_updated_force(state);
+    }
+}
+
+fn poll_fx_market(ctx: &WorkerCtx<'_>, state: &mut WorkerState) -> ControlFlow<()> {
+    if !state.should_poll(
+        state.fx_initial_done,
+        state.last_fx_fetch,
+        state.fx_consecutive_errors,
+    ) {
+        return ControlFlow::Continue(());
+    }
+
+    let fetch_gen = state.config_gen;
+    let force_fx = !state.fx_initial_done || !state.config.smart_market_hours;
+    if state.config.fx_watchlist.is_empty() {
+        state.emit_updated_if_changed(ctx.evt_tx, &ctx.wake_ui);
+        state.fx_initial_done = true;
+        state.last_fx_fetch = Some(Instant::now());
+        return ControlFlow::Continue(());
+    }
+    if !force_fx && !is_fx_market_open() {
+        state.emit_idle_closed(ctx.evt_tx, &ctx.wake_ui);
+        state.fx_initial_done = true;
+        state.last_fx_fetch = Some(Instant::now());
+        return ControlFlow::Continue(());
+    }
+
+    state.emit_updating(ctx.evt_tx, &ctx.wake_ui);
+    let (fx_map, fx_err) =
+        fetch_fx_quotes_with_cancel(ctx.agent, &state.config.fx_watchlist, ctx.shutdown);
+    if ctx.check_shutdown_or_drain(state) {
+        return ControlFlow::Break(());
+    }
+    if state.config.market_filter != MarketFilter::FxOnly || state.config_gen != fetch_gen {
+        return ControlFlow::Continue(());
+    }
+
+    apply_fx_fetch_result(ctx, state, fx_map, fx_err);
+    (ctx.wake_ui)();
+    state.fx_initial_done = true;
+    state.last_fx_fetch = Some(Instant::now());
+    ControlFlow::Continue(())
+}
+
+fn apply_fx_fetch_result(
+    ctx: &WorkerCtx<'_>,
+    state: &mut WorkerState,
+    fx_map: HashMap<String, FxQuoteData>,
+    fx_err: Option<QuoteError>,
+) {
+    if fx_map.is_empty() {
+        let mut errs = state.fx_consecutive_errors;
+        ctx.emit_empty_map_outcome(state, &mut errs, fx_err);
+        state.fx_consecutive_errors = errs;
+    } else {
+        state.fx_consecutive_errors = 0;
+        let _ = ctx.evt_tx.send(WorkerEvent::FxUpdated(fx_map));
+        ctx.emit_updated_force(state);
+    }
+}
+
+fn wait_for_next_command(
+    ctx: &WorkerCtx<'_>,
+    state: &mut WorkerState,
+    interval_secs: Option<u64>,
+) -> ControlFlow<()> {
+    let current_init_done = state.current_init_done();
+    let should_block = (state.minimized && state.config.pause_when_minimized)
+        || (interval_secs.is_none() && current_init_done);
+
+    let cmd_res = if should_block {
+        ctx.cmd_rx
+            .recv()
+            .map_err(|_| RecvTimeoutError::Disconnected)
+    } else if let Some(base_secs) = interval_secs {
+        let (last_t, errs) = state.last_fetch_and_errors();
+        let wait = remaining_wait(last_t, effective_interval(base_secs, errs));
+        ctx.cmd_rx.recv_timeout(wait)
+    } else {
+        ctx.cmd_rx.recv_timeout(Duration::from_millis(50))
+    };
+
+    match cmd_res {
+        Ok(cmd) => {
+            if !state.apply_command(cmd) || !state.drain_pending(ctx.cmd_rx, ctx.shutdown) {
+                ctx.shutdown.store(true, Ordering::Release);
+                return ControlFlow::Break(());
+            }
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            ctx.shutdown.store(true, Ordering::Release);
+            return ControlFlow::Break(());
+        }
+        Err(RecvTimeoutError::Timeout) => {}
+    }
+    ControlFlow::Continue(())
 }
 
 #[derive(Clone)]
@@ -475,524 +1201,14 @@ impl QuoteWorker {
         thread::spawn(move || {
             let agent = build_agent();
             let mut state = WorkerState::new(initial_config);
-
-            loop {
-                if shutdown_worker.load(Ordering::Acquire)
-                    || !state.drain_pending(&cmd_rx, &shutdown_worker)
-                {
-                    break;
-                }
-
-                let status = current_market_status(state.config.include_us_extended);
-                let interval_secs = state.config.refresh_mode.interval_secs();
-                let paused_minimized = state.minimized && state.config.pause_when_minimized;
-
-                // 非當前分頁若行事曆顯示開盤且尚未取得真實 TradingPeriod，補做一次輕量探針，
-                // 避免國定假日（如啟動於美股／匯率分頁）時，台股／美股分頁旁仍誤亮綠燈
-                if should_probe_inactive_market(
-                    state.config.market_filter == MarketFilter::TwOnly,
-                    status.tw_open,
-                    state.tw_period.is_some(),
-                    paused_minimized,
-                    state.last_tw_probe,
-                ) {
-                    state.last_tw_probe = Some(Instant::now());
-                    let probed = fetch_market_trading_period(&agent, "^TWII");
-                    if shutdown_worker.load(Ordering::Acquire)
-                        || !state.drain_pending(&cmd_rx, &shutdown_worker)
-                    {
-                        break;
-                    }
-                    if let Some(tp) = probed {
-                        state.last_tw_probe_utc = Some(Utc::now().timestamp());
-                        if state.tw_period != Some(tp) {
-                            state.tw_period = Some(tp);
-                            state.emit_market_periods(&evt_tx);
-                            wake_ui();
-                        }
-                    }
-                }
-                if should_probe_inactive_market(
-                    state.config.market_filter == MarketFilter::UsOnly,
-                    status.us_open,
-                    state.us_period.is_some(),
-                    paused_minimized,
-                    state.last_us_probe,
-                ) {
-                    state.last_us_probe = Some(Instant::now());
-                    let probed = fetch_market_trading_period(&agent, "^GSPC");
-                    if shutdown_worker.load(Ordering::Acquire)
-                        || !state.drain_pending(&cmd_rx, &shutdown_worker)
-                    {
-                        break;
-                    }
-                    if let Some(tp) = probed {
-                        state.last_us_probe_utc = Some(Utc::now().timestamp());
-                        if state.us_period != Some(tp) {
-                            state.us_period = Some(tp);
-                            state.emit_market_periods(&evt_tx);
-                            wake_ui();
-                        }
-                    }
-                }
-
-                match state.config.market_filter {
-                    MarketFilter::TwOnly => {
-                        let tw_needs_indices = state.tw_needs_indices();
-                        if state.should_poll(
-                            state.tw_initial_done,
-                            state.last_tw_fetch,
-                            state.tw_consecutive_errors,
-                        ) {
-                            let fetch_gen = state.config_gen;
-                            let now_utc = Utc::now();
-                            let now_ts = now_utc.timestamp();
-                            let mut periods_dirty = false;
-                            let tw_probe_interval = probe_interval_for(
-                                state.tw_period.is_some_and(|tp| !tp.is_tw_open(now_ts)),
-                                state.last_tw_probe_utc,
-                                now_ts,
-                            );
-                            if (!state.tw_initial_done || status.tw_open)
-                                && !state
-                                    .tw_period
-                                    .is_some_and(|tp| !tp.is_stale(now_ts) && tp.is_tw_open(now_ts))
-                                && is_elapsed(state.last_tw_probe, tw_probe_interval)
-                            {
-                                state.last_tw_probe = Some(Instant::now());
-                                let probed = fetch_market_trading_period(&agent, "^TWII");
-                                if shutdown_worker.load(Ordering::Acquire)
-                                    || !state.drain_pending(&cmd_rx, &shutdown_worker)
-                                {
-                                    break;
-                                }
-                                if let Some(tp) = probed {
-                                    state.last_tw_probe_utc = Some(Utc::now().timestamp());
-                                    if state.tw_period != Some(tp) {
-                                        state.tw_period = Some(tp);
-                                        periods_dirty = true;
-                                    }
-                                }
-                                if state.config.market_filter != MarketFilter::TwOnly
-                                    || state.config_gen != fetch_gen
-                                {
-                                    if periods_dirty {
-                                        state.emit_market_periods(&evt_tx);
-                                    }
-                                    continue;
-                                }
-                            }
-                            let tw_open_now = resolve_market_phase(
-                                Market::Tw,
-                                state.tw_period,
-                                state.last_tw_probe_utc,
-                                false,
-                                now_utc,
-                            )
-                            .is_open();
-                            let force_tw = !state.tw_initial_done
-                                || tw_needs_indices
-                                || !state.config.smart_market_hours;
-                            let has_tw = state
-                                .config
-                                .watchlist
-                                .iter()
-                                .any(|s| s.market == Market::Tw);
-                            let want_tw_indices = state.config.show_market_indices;
-
-                            if periods_dirty {
-                                state.emit_market_periods(&evt_tx);
-                            }
-
-                            if !has_tw && !want_tw_indices {
-                                state.emit_updated_if_changed(&evt_tx, &wake_ui);
-                                state.tw_initial_done = true;
-                                state.last_tw_fetch = Some(Instant::now());
-                            } else if !force_tw && !tw_open_now {
-                                state.emit_idle_closed(&evt_tx, &wake_ui);
-                                state.tw_initial_done = true;
-                                state.last_tw_fetch = Some(Instant::now());
-                            } else {
-                                state.emit_updating(&evt_tx, &wake_ui);
-                                let tw_items: Vec<&StockItem> = state
-                                    .config
-                                    .watchlist
-                                    .iter()
-                                    .filter(|s| s.market == Market::Tw)
-                                    .collect();
-                                let (res, idx_map) = fetch_tw_batch_with_indices_and_cancel(
-                                    &agent,
-                                    &tw_items,
-                                    want_tw_indices,
-                                    &shutdown_worker,
-                                );
-                                if shutdown_worker.load(Ordering::Acquire)
-                                    || !state.drain_pending(&cmd_rx, &shutdown_worker)
-                                {
-                                    break;
-                                }
-                                if state.config.market_filter != MarketFilter::TwOnly
-                                    || state.config_gen != fetch_gen
-                                {
-                                    continue;
-                                }
-                                let got_tw_indices = !idx_map.is_empty();
-                                if want_tw_indices && got_tw_indices {
-                                    state.tw_indices_initial_done = true;
-                                }
-                                if got_tw_indices {
-                                    if let Some(tp) =
-                                        idx_map.get("^TWII").and_then(|q| q.trading_period)
-                                    {
-                                        state.last_tw_probe = Some(Instant::now());
-                                        state.last_tw_probe_utc = Some(Utc::now().timestamp());
-                                        if state.tw_period != Some(tp) {
-                                            state.tw_period = Some(tp);
-                                            state.emit_market_periods(&evt_tx);
-                                        }
-                                    }
-                                    let _ = evt_tx.send(WorkerEvent::IndicesUpdated(idx_map));
-                                }
-                                if has_tw {
-                                    match res {
-                                        Ok(map) => {
-                                            state.tw_consecutive_errors = 0;
-                                            if !map.is_empty() {
-                                                let _ =
-                                                    evt_tx.send(WorkerEvent::QuotesUpdated(map));
-                                            }
-                                            state.last_emitted_status = Some(WorkerStatus::Updated);
-                                            let _ = evt_tx
-                                                .send(WorkerEvent::Status(WorkerStatus::Updated));
-                                        }
-                                        Err(e) => {
-                                            state.tw_consecutive_errors =
-                                                state.tw_consecutive_errors.saturating_add(1);
-                                            let _ = evt_tx.send(WorkerEvent::Error(e));
-                                        }
-                                    }
-                                } else if want_tw_indices && !got_tw_indices {
-                                    state.tw_consecutive_errors =
-                                        state.tw_consecutive_errors.saturating_add(1);
-                                } else {
-                                    state.tw_consecutive_errors = 0;
-                                    state.last_emitted_status = Some(WorkerStatus::Updated);
-                                    let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
-                                }
-                                wake_ui();
-                                state.tw_initial_done = true;
-                                state.last_tw_fetch = Some(Instant::now());
-                            }
-                        }
-                    }
-                    MarketFilter::UsOnly => {
-                        let us_needs_indices = state.us_needs_indices();
-                        if state.should_poll(
-                            state.us_initial_done,
-                            state.last_us_fetch,
-                            state.us_consecutive_errors,
-                        ) {
-                            let fetch_gen = state.config_gen;
-                            let now_utc = Utc::now();
-                            let now_ts = now_utc.timestamp();
-                            let mut periods_dirty = false;
-                            let us_probe_interval = probe_interval_for(
-                                state.us_period.is_some_and(|tp| {
-                                    !tp.is_us_open(now_ts, state.config.include_us_extended)
-                                }),
-                                state.last_us_probe_utc,
-                                now_ts,
-                            );
-                            if (!state.us_initial_done || status.us_open)
-                                && !state.us_period.is_some_and(|tp| {
-                                    !tp.is_stale(now_ts)
-                                        && tp.is_us_open(now_ts, state.config.include_us_extended)
-                                })
-                                && is_elapsed(state.last_us_probe, us_probe_interval)
-                            {
-                                state.last_us_probe = Some(Instant::now());
-                                let probed = fetch_market_trading_period(&agent, "^GSPC");
-                                if shutdown_worker.load(Ordering::Acquire)
-                                    || !state.drain_pending(&cmd_rx, &shutdown_worker)
-                                {
-                                    break;
-                                }
-                                if let Some(tp) = probed {
-                                    state.last_us_probe_utc = Some(Utc::now().timestamp());
-                                    if state.us_period != Some(tp) {
-                                        state.us_period = Some(tp);
-                                        periods_dirty = true;
-                                    }
-                                }
-                                if state.config.market_filter != MarketFilter::UsOnly
-                                    || state.config_gen != fetch_gen
-                                {
-                                    if periods_dirty {
-                                        state.emit_market_periods(&evt_tx);
-                                    }
-                                    continue;
-                                }
-                            }
-                            let us_phase_now = match resolve_market_phase(
-                                Market::Us,
-                                state.us_period,
-                                state.last_us_probe_utc,
-                                state.config.include_us_extended,
-                                now_utc,
-                            ) {
-                                MarketPhase::Open => UsPhase::Regular,
-                                MarketPhase::Extended => UsPhase::Extended,
-                                MarketPhase::Closed => UsPhase::Closed,
-                            };
-                            let us_active_now = us_phase_now != UsPhase::Closed;
-                            let force_us = !state.us_initial_done
-                                || us_needs_indices
-                                || !state.config.smart_market_hours;
-                            let has_us = state
-                                .config
-                                .watchlist
-                                .iter()
-                                .any(|s| s.market == Market::Us);
-                            let want_us_indices = state.config.show_market_indices;
-
-                            if (!has_us && !want_us_indices) || (!force_us && !us_active_now) {
-                                if periods_dirty {
-                                    state.emit_market_periods(&evt_tx);
-                                }
-                                if !has_us && !want_us_indices {
-                                    state.emit_updated_if_changed(&evt_tx, &wake_ui);
-                                } else {
-                                    state.emit_idle_closed(&evt_tx, &wake_ui);
-                                }
-                                state.us_initial_done = true;
-                                state.last_us_fetch = Some(Instant::now());
-                            } else {
-                                // 美股指數無盤前盤後報價，延伸時段不重複刷；正規盤亦節流至少 15 秒一次（避免 5s 模式過度請求）
-                                let should_fetch_us_indices =
-                                    state.should_fetch_us_indices_now(us_phase_now);
-
-                                if !has_us && !should_fetch_us_indices {
-                                    if periods_dirty {
-                                        state.emit_market_periods(&evt_tx);
-                                    }
-                                    state.us_consecutive_errors = 0;
-                                    state.emit_updated_if_changed(&evt_tx, &wake_ui);
-                                    state.us_initial_done = true;
-                                    state.last_us_fetch = Some(Instant::now());
-                                } else {
-                                    state.emit_updating(&evt_tx, &wake_ui);
-
-                                    let us_items: Vec<&StockItem> = if has_us {
-                                        state
-                                            .config
-                                            .watchlist
-                                            .iter()
-                                            .filter(|s| s.market == Market::Us)
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    // 僅於實際處於美股盤前／盤後延伸時段且使用者開啟延伸報價時，個股改走 Yahoo 抓盤前／盤後；
-                                    // 正規盤與休市時個股＋四大指數合併於單次 Cnyes 批次請求完成（缺漏才走 Yahoo 備援）
-                                    let use_extended_stocks =
-                                        state.use_extended_us_stocks(us_phase_now);
-
-                                    let (map, idx_map, err) =
-                                        fetch_us_batch_with_indices_and_cancel(
-                                            &agent,
-                                            &us_items,
-                                            use_extended_stocks,
-                                            should_fetch_us_indices,
-                                            &shutdown_worker,
-                                        );
-                                    if shutdown_worker.load(Ordering::Acquire)
-                                        || !state.drain_pending(&cmd_rx, &shutdown_worker)
-                                    {
-                                        break;
-                                    }
-                                    if state.config.market_filter != MarketFilter::UsOnly
-                                        || state.config_gen != fetch_gen
-                                    {
-                                        if periods_dirty {
-                                            state.emit_market_periods(&evt_tx);
-                                        }
-                                        continue;
-                                    }
-
-                                    let got_us_indices = !idx_map.is_empty();
-                                    if should_fetch_us_indices && got_us_indices {
-                                        state.us_indices_initial_done = true;
-                                        state.last_us_indices_fetch = Some(Instant::now());
-                                    }
-                                    if got_us_indices {
-                                        if let Some(tp) =
-                                            idx_map.get("^GSPC").and_then(|q| q.trading_period)
-                                        {
-                                            state.last_us_probe = Some(Instant::now());
-                                            state.last_us_probe_utc = Some(Utc::now().timestamp());
-                                            if state.us_period != Some(tp) {
-                                                state.us_period = Some(tp);
-                                                periods_dirty = true;
-                                            }
-                                        }
-                                        if periods_dirty {
-                                            state.emit_market_periods(&evt_tx);
-                                            periods_dirty = false;
-                                        }
-                                        let _ = evt_tx.send(WorkerEvent::IndicesUpdated(idx_map));
-                                    }
-
-                                    if has_us {
-                                        let picked = pick_us_trading_period(
-                                            state.us_period,
-                                            state.last_us_probe_utc,
-                                            &map,
-                                            Utc::now().timestamp(),
-                                        );
-                                        if picked != state.us_period {
-                                            state.us_period = picked;
-                                            state.last_us_probe_utc = Some(Utc::now().timestamp());
-                                            periods_dirty = true;
-                                        }
-                                        if periods_dirty {
-                                            state.emit_market_periods(&evt_tx);
-                                        }
-                                        if map.is_empty() {
-                                            if let Some(e) = err {
-                                                state.us_consecutive_errors =
-                                                    state.us_consecutive_errors.saturating_add(1);
-                                                let _ = evt_tx.send(WorkerEvent::Error(e));
-                                            } else {
-                                                state.us_consecutive_errors = 0;
-                                                state.last_emitted_status =
-                                                    Some(WorkerStatus::Updated);
-                                                let _ = evt_tx.send(WorkerEvent::Status(
-                                                    WorkerStatus::Updated,
-                                                ));
-                                            }
-                                        } else {
-                                            state.us_consecutive_errors = 0;
-                                            let _ = evt_tx.send(WorkerEvent::QuotesUpdated(map));
-                                            state.last_emitted_status = Some(WorkerStatus::Updated);
-                                            let _ = evt_tx
-                                                .send(WorkerEvent::Status(WorkerStatus::Updated));
-                                        }
-                                    } else if should_fetch_us_indices && !got_us_indices {
-                                        if periods_dirty {
-                                            state.emit_market_periods(&evt_tx);
-                                        }
-                                        state.us_consecutive_errors =
-                                            state.us_consecutive_errors.saturating_add(1);
-                                    } else {
-                                        if periods_dirty {
-                                            state.emit_market_periods(&evt_tx);
-                                        }
-                                        state.us_consecutive_errors = 0;
-                                        state.last_emitted_status = Some(WorkerStatus::Updated);
-                                        let _ =
-                                            evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
-                                    }
-                                    wake_ui();
-                                    state.us_initial_done = true;
-                                    state.last_us_fetch = Some(Instant::now());
-                                }
-                            }
-                        }
-                    }
-                    MarketFilter::FxOnly => {
-                        if state.should_poll(
-                            state.fx_initial_done,
-                            state.last_fx_fetch,
-                            state.fx_consecutive_errors,
-                        ) {
-                            let fetch_gen = state.config_gen;
-                            let force_fx =
-                                !state.fx_initial_done || !state.config.smart_market_hours;
-                            if state.config.fx_watchlist.is_empty() {
-                                state.emit_updated_if_changed(&evt_tx, &wake_ui);
-                                state.fx_initial_done = true;
-                                state.last_fx_fetch = Some(Instant::now());
-                            } else if !force_fx && !is_fx_market_open() {
-                                state.emit_idle_closed(&evt_tx, &wake_ui);
-                                state.fx_initial_done = true;
-                                state.last_fx_fetch = Some(Instant::now());
-                            } else {
-                                state.emit_updating(&evt_tx, &wake_ui);
-                                let (fx_map, fx_err) = fetch_fx_quotes_with_cancel(
-                                    &agent,
-                                    &state.config.fx_watchlist,
-                                    &shutdown_worker,
-                                );
-                                if shutdown_worker.load(Ordering::Acquire)
-                                    || !state.drain_pending(&cmd_rx, &shutdown_worker)
-                                {
-                                    break;
-                                }
-                                if state.config.market_filter != MarketFilter::FxOnly
-                                    || state.config_gen != fetch_gen
-                                {
-                                    continue;
-                                }
-
-                                if fx_map.is_empty() {
-                                    if let Some(e) = fx_err {
-                                        state.fx_consecutive_errors =
-                                            state.fx_consecutive_errors.saturating_add(1);
-                                        let _ = evt_tx.send(WorkerEvent::Error(e));
-                                    } else {
-                                        state.fx_consecutive_errors = 0;
-                                        state.last_emitted_status = Some(WorkerStatus::Updated);
-                                        let _ =
-                                            evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
-                                    }
-                                } else {
-                                    state.fx_consecutive_errors = 0;
-                                    let _ = evt_tx.send(WorkerEvent::FxUpdated(fx_map));
-                                    state.last_emitted_status = Some(WorkerStatus::Updated);
-                                    let _ = evt_tx.send(WorkerEvent::Status(WorkerStatus::Updated));
-                                }
-                                wake_ui();
-                                state.fx_initial_done = true;
-                                state.last_fx_fetch = Some(Instant::now());
-                            }
-                        }
-                    }
-                }
-
-                let current_init_done = state.current_init_done();
-                let should_block = (state.minimized && state.config.pause_when_minimized)
-                    || (interval_secs.is_none() && current_init_done);
-
-                let cmd_res = if should_block {
-                    cmd_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
-                } else if let Some(base_secs) = interval_secs {
-                    let (last_t, errs) = match state.config.market_filter {
-                        MarketFilter::TwOnly => (state.last_tw_fetch, state.tw_consecutive_errors),
-                        MarketFilter::UsOnly => (state.last_us_fetch, state.us_consecutive_errors),
-                        MarketFilter::FxOnly => (state.last_fx_fetch, state.fx_consecutive_errors),
-                    };
-                    let wait = remaining_wait(last_t, effective_interval(base_secs, errs));
-                    cmd_rx.recv_timeout(wait)
-                } else {
-                    cmd_rx.recv_timeout(Duration::from_millis(50))
-                };
-
-                match cmd_res {
-                    Ok(cmd) => {
-                        if !state.apply_command(cmd)
-                            || !state.drain_pending(&cmd_rx, &shutdown_worker)
-                        {
-                            shutdown_worker.store(true, Ordering::Release);
-                            break;
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        shutdown_worker.store(true, Ordering::Release);
-                        break;
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                }
-            }
+            let ctx = WorkerCtx {
+                agent: &agent,
+                cmd_rx: &cmd_rx,
+                evt_tx: &evt_tx,
+                shutdown: &shutdown_worker,
+                wake_ui: &wake_ui,
+            };
+            run_worker_loop(&ctx, &mut state);
         });
 
         Self {
@@ -1439,6 +1655,7 @@ mod tests {
             cfg.market_filter = MarketFilter::FxOnly;
             st.apply_command(WorkerCommand::UpdateConfig(cfg.clone()));
             st.fx_initial_done = true;
+            st.last_fx_fetch = Some(Instant::now());
             assert!(st.current_init_done());
 
             cfg.market_filter = MarketFilter::UsOnly;
@@ -1660,5 +1877,148 @@ mod tests {
         assert!(!fx_st.current_init_done());
         fx_st.fx_initial_done = true;
         assert!(fx_st.current_init_done());
+    }
+
+    #[test]
+    fn manual_mode_indices_failure_avoids_busy_loop_and_resets_on_triggers() {
+        use crate::config::RefreshMode;
+
+        // 台股 Manual 模式：首次抓大盤失敗後，tw_indices_attempted 變為 true，
+        // current_init_done() 為 true（可阻塞休眠不忙迴圈），但 tw_needs_indices() 仍為 true
+        let mut tw_cfg = AppConfig {
+            market_filter: MarketFilter::TwOnly,
+            show_market_indices: true,
+            refresh_mode: RefreshMode::Manual,
+            ..Default::default()
+        };
+        let mut tw_st = WorkerState::new(tw_cfg.clone());
+        assert!(!tw_st.current_init_done());
+        assert!(tw_st.should_poll(tw_st.current_init_done(), tw_st.last_tw_fetch, 0));
+
+        tw_st.tw_initial_done = true;
+        tw_st.tw_indices_initial_done = false;
+        tw_st.tw_indices_attempted = true;
+        tw_st.last_tw_fetch = Some(Instant::now());
+        tw_st.tw_consecutive_errors = 1;
+        assert!(tw_st.tw_needs_indices());
+        assert!(tw_st.current_init_done());
+        assert!(!tw_st.should_poll(
+            tw_st.current_init_done(),
+            tw_st.last_tw_fetch,
+            tw_st.tw_consecutive_errors
+        ));
+
+        // 切至其他分頁再切回台股：因 tw_needs_indices() 為 true，須重置 attempted 並重試一次
+        tw_cfg.market_filter = MarketFilter::FxOnly;
+        assert!(tw_st.apply_command(WorkerCommand::UpdateConfig(tw_cfg.clone())));
+        tw_cfg.market_filter = MarketFilter::TwOnly;
+        assert!(tw_st.apply_command(WorkerCommand::UpdateConfig(tw_cfg.clone())));
+        assert!(!tw_st.tw_indices_attempted);
+        assert!(!tw_st.current_init_done());
+        assert!(tw_st.should_poll(tw_st.current_init_done(), tw_st.last_tw_fetch, 0));
+
+        // ForceRefresh 亦須重置 tw_indices_attempted
+        tw_st.tw_initial_done = true;
+        tw_st.tw_indices_attempted = true;
+        assert!(tw_st.apply_command(WorkerCommand::ForceRefresh));
+        assert!(!tw_st.tw_indices_attempted);
+        assert!(!tw_st.current_init_done());
+
+        // 美股 Manual 模式：首次抓大盤失敗後同樣進入阻塞休眠；自動輪詢模式逾時後仍可重試
+        let mut us_cfg = AppConfig {
+            market_filter: MarketFilter::UsOnly,
+            show_market_indices: true,
+            refresh_mode: RefreshMode::Manual,
+            ..Default::default()
+        };
+        let mut us_st = WorkerState::new(us_cfg.clone());
+        us_st.us_initial_done = true;
+        us_st.us_indices_initial_done = false;
+        us_st.us_indices_attempted = true;
+        us_st.last_us_fetch = Some(Instant::now());
+        us_st.us_consecutive_errors = 1;
+        assert!(us_st.us_needs_indices());
+        assert!(us_st.current_init_done());
+        assert!(!us_st.should_poll(
+            us_st.current_init_done(),
+            us_st.last_us_fetch,
+            us_st.us_consecutive_errors
+        ));
+
+        // show_market_indices 由 false 切 true 須重置 attempted
+        us_cfg.show_market_indices = false;
+        assert!(us_st.apply_command(WorkerCommand::UpdateConfig(us_cfg.clone())));
+        us_cfg.show_market_indices = true;
+        assert!(us_st.apply_command(WorkerCommand::UpdateConfig(us_cfg.clone())));
+        assert!(!us_st.us_indices_attempted);
+        assert!(!us_st.current_init_done());
+
+        // 自動輪詢模式下，即使 attempted = true，逾時後仍須繼續重試直到抓到大盤
+        us_cfg.refresh_mode = RefreshMode::Balanced15s;
+        assert!(us_st.apply_command(WorkerCommand::UpdateConfig(us_cfg)));
+        us_st.us_initial_done = true;
+        us_st.us_indices_attempted = true;
+        us_st.last_us_fetch = Instant::now().checked_sub(Duration::from_secs(31));
+        if us_st.last_us_fetch.is_some() {
+            assert!(us_st.should_poll(us_st.current_init_done(), us_st.last_us_fetch, 1));
+        }
+    }
+
+    #[test]
+    fn switching_back_to_fx_after_10s_resets_fx_initial_done_in_manual_mode() {
+        use crate::config::RefreshMode;
+
+        let mut cfg = AppConfig {
+            market_filter: MarketFilter::FxOnly,
+            refresh_mode: RefreshMode::Manual,
+            ..Default::default()
+        };
+        let mut st = WorkerState::new(cfg.clone());
+        st.fx_initial_done = true;
+        st.last_fx_fetch = Some(Instant::now());
+
+        // 10 秒內切回：不重置 fx_initial_done
+        cfg.market_filter = MarketFilter::TwOnly;
+        assert!(st.apply_command(WorkerCommand::UpdateConfig(cfg.clone())));
+        cfg.market_filter = MarketFilter::FxOnly;
+        assert!(st.apply_command(WorkerCommand::UpdateConfig(cfg.clone())));
+        assert!(st.fx_initial_done);
+        assert!(st.current_init_done());
+
+        // 超過 10 秒切回：必須重置 fx_initial_done 並立即允許刷新
+        st.last_fx_fetch = Instant::now().checked_sub(Duration::from_secs(11));
+        if st.last_fx_fetch.is_some() {
+            st.fx_consecutive_errors = 2;
+            cfg.market_filter = MarketFilter::TwOnly;
+            assert!(st.apply_command(WorkerCommand::UpdateConfig(cfg.clone())));
+            cfg.market_filter = MarketFilter::FxOnly;
+            assert!(st.apply_command(WorkerCommand::UpdateConfig(cfg)));
+            assert!(!st.fx_initial_done);
+            assert!(st.last_fx_fetch.is_none());
+            assert_eq!(st.fx_consecutive_errors, 0);
+            assert!(!st.current_init_done());
+            assert!(st.should_poll(st.current_init_done(), st.last_fx_fetch, 0));
+        }
+    }
+
+    #[test]
+    fn empty_watchlist_indices_failure_emits_error_or_updated_status() {
+        let mut st = WorkerState::new(AppConfig::default());
+        let (evt_tx, evt_rx) = mpsc::channel();
+        st.last_emitted_status = Some(WorkerStatus::Updating);
+
+        // 無具體 QuoteError 時送出 Updated 並更新 last_emitted_status，避免卡在 Updating
+        st.emit_indices_fetch_failed(&evt_tx, None);
+        assert_eq!(st.last_emitted_status, Some(WorkerStatus::Updated));
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Status(WorkerStatus::Updated))
+        ));
+
+        // 有具體 QuoteError 時送出 Error 事件
+        st.last_emitted_status = Some(WorkerStatus::Updating);
+        let err = QuoteError::new(crate::i18n::QuoteErrorKind::NetworkTimeout);
+        st.emit_indices_fetch_failed(&evt_tx, Some(err));
+        assert!(matches!(evt_rx.try_recv(), Ok(WorkerEvent::Error(_))));
     }
 }

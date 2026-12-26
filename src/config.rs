@@ -329,7 +329,6 @@ pub const US_MARKET_INDICES: &[MarketIndexSpec] = &[
     },
 ];
 
-#[allow(dead_code)]
 pub fn market_indices(market: Market) -> &'static [MarketIndexSpec] {
     match market {
         Market::Tw => TW_MARKET_INDICES,
@@ -665,7 +664,20 @@ impl AppConfig {
     }
 
     fn load_from_path(dat_path: &Path) -> Self {
-        if dat_path.exists() {
+        let dat_exists = match fs::exists(dat_path) {
+            Ok(exists) => exists,
+            Err(e) => {
+                eprintln!("[Stock TW] Failed to check config {:?}: {e}", dat_path);
+                let mut cfg = Self {
+                    load_issue: Some(ConfigLoadIssue::ReadFailed),
+                    skip_save_on_unbacked: true,
+                    ..Self::default()
+                };
+                cfg.sanitize();
+                return cfg;
+            }
+        };
+        if dat_exists {
             // 區分「I/O 讀取失敗」與「內容真的損壞」：讀取失敗即使備份成功也可能只是暫時性鎖檔，
             // 不可讓後續 save() 覆蓋既有的使用者設定檔。
             let mut read_failed = false;
@@ -724,7 +736,7 @@ impl AppConfig {
 
         // Seamless migration from legacy plaintext config.json -> encrypted config.dat
         let legacy_json = dat_path.with_extension("json");
-        if legacy_json.exists()
+        if matches!(fs::exists(&legacy_json), Ok(true))
             && let Ok(text) = fs::read_to_string(&legacy_json)
             && let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text)
         {
@@ -745,7 +757,7 @@ impl AppConfig {
     }
 
     fn try_save_to_path(&self, path: &Path) -> Result<(), SaveError> {
-        if self.skip_save_on_unbacked && path.exists() {
+        if self.skip_save_on_unbacked {
             return Err(SaveError::RefuseOverwriteUnbacked);
         }
         let mut sanitized = self.clone();
@@ -758,10 +770,6 @@ impl AppConfig {
     pub fn try_save(&self) -> Result<(), SaveError> {
         let path = Self::config_path();
         self.try_save_to_path(&path)
-    }
-
-    pub fn save(&self) {
-        let _ = self.try_save();
     }
 }
 
@@ -1226,13 +1234,22 @@ mod tests {
         ));
         assert!(dir.join("config.dat.bak").exists());
 
-        // 3. Guard when skip_save_on_unbacked is set: try_save_to_path must not wipe existing file
+        // 3. Guard when skip_save_on_unbacked is set: try_save_to_path must refuse even if target path does not exist
         let protected = AppConfig {
             skip_save_on_unbacked: true,
             ..Default::default()
         };
-        assert!(protected.try_save_to_path(&dat_path).is_err());
+        assert_eq!(
+            protected.try_save_to_path(&dat_path),
+            Err(SaveError::RefuseOverwriteUnbacked)
+        );
         assert_eq!(fs::read(&dat_path).unwrap(), b"not-valid-dpapi");
+        let missing_path = dir.join("missing.dat");
+        assert_eq!(
+            protected.try_save_to_path(&missing_path),
+            Err(SaveError::RefuseOverwriteUnbacked)
+        );
+        assert!(!missing_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -452,8 +452,6 @@ impl ChartPaintCtx<'_> {
 struct DetailState {
     hwnd: HWND,
     owner_hwnd: HWND,
-    #[allow(dead_code)]
-    item_idx: usize,
     item: StockItem,
     pub(super) is_index: bool,
     config: AppConfig,
@@ -712,17 +710,6 @@ impl DetailState {
         }
     }
 
-    fn format_ts_hm(&self, ts: i64) -> String {
-        let Some(utc) = DateTime::from_timestamp(ts, 0) else {
-            return "--:--".to_string();
-        };
-        let offset = match self.item.market {
-            Market::Tw => FixedOffset::east_opt(8 * 3600).unwrap(),
-            Market::Us => us_eastern_offset(utc),
-        };
-        utc.with_timezone(&offset).format("%H:%M").to_string()
-    }
-
     fn chart_timezone_label(&self, chart: &IntradayChartData) -> &'static str {
         chart_timezone_label_for(self.item.market, chart.points.last().map(|p| p.ts))
     }
@@ -947,15 +934,48 @@ fn compute_detail_vertical_layout_for_mode(
         .max(chart_top + sc(150))
         .min(max_chart_bottom);
 
-    let plot_t = chart_top + sc(36);
-    let total_plot_h = (chart_bottom - sc(24) - plot_t).max(sc(24));
-    let line_h = ((total_plot_h as f32) * 0.72)
-        .round()
-        .max(1.0)
-        .min((total_plot_h - sc(12)).max(1) as f32) as i32;
-    let line_b = plot_t + line_h;
-    let vol_b = (chart_bottom - sc(22)).max(line_b + sc(12));
-    let vol_t = (line_b + sc(10)).min(vol_b);
+    // 底部時間軸高度約 sc(19)（vol_b + sc(3) .. + sc(16)），故成交量底線須 <= chart_bottom - sc(22)
+    let vol_b_limit = chart_bottom - sc(22);
+    let min_top_pad = sc(4);
+    let ideal_plot_t = chart_top + sc(36);
+    // 當 chart_bottom 受工作區夾限壓縮（如 288 DPI @ 1080p）時，優先縮減上方預留並保持嚴格遞增不反轉
+    let plot_t = ideal_plot_t
+        .min(vol_b_limit - sc(26))
+        .max(chart_top + min_top_pad)
+        .min(vol_b_limit.max(chart_top));
+    let avail_span = vol_b_limit - plot_t;
+
+    let (total_plot_h, line_b, vol_t, vol_b) = if avail_span >= sc(26) {
+        let total_plot_h = (chart_bottom - sc(24) - plot_t).max(sc(24));
+        let line_h = ((total_plot_h as f32) * 0.72)
+            .round()
+            .max(1.0)
+            .min((total_plot_h - sc(12)).max(1) as f32) as i32;
+        let line_b = plot_t + line_h;
+        let vol_b = vol_b_limit;
+        let vol_t = (line_b + sc(10)).min(vol_b);
+        (total_plot_h, line_b, vol_t, vol_b)
+    } else if avail_span >= 3 {
+        let total_plot_h = avail_span;
+        let line_h = ((avail_span as f32) * 0.55)
+            .round()
+            .max(1.0)
+            .min((avail_span - 2) as f32) as i32;
+        let line_b = plot_t + line_h;
+        let rem = avail_span - line_h;
+        let vol_gap = (rem / 2).clamp(1, sc(10));
+        let vol_t = line_b + vol_gap;
+        let vol_b = vol_b_limit;
+        (total_plot_h, line_b, vol_t, vol_b)
+    } else {
+        // 極端矮視窗保護：不產生負高度或反轉座標，且不溢出 chart_bottom / vol_b_limit
+        let clamped_vol_b = vol_b_limit.max(plot_t);
+        let total_plot_h = (clamped_vol_b - plot_t).max(0);
+        let line_b = plot_t;
+        let vol_t = clamped_vol_b;
+        let vol_b = clamped_vol_b;
+        (total_plot_h, line_b, vol_t, vol_b)
+    };
 
     let cards_top = chart_bottom + cards_gap;
     let foot_top = h - pad - footer_h + sc(4);
@@ -1379,10 +1399,8 @@ unsafe extern "system" fn detail_wndproc(
                 return 0;
             }
             let (_, _, wa_w, wa_h) = monitor_work_area(hwnd);
-            let (min_x, min_y) = {
-                let st = state_rc.borrow();
-                (st.sc(560).min(wa_w), st.sc(460).min(wa_h))
-            };
+            let dpi = state_rc.borrow().dpi();
+            let (min_x, min_y) = detail_window_min_track_size(dpi, wa_w, wa_h);
             let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
             mmi.ptMinTrackSize.x = min_x;
             mmi.ptMinTrackSize.y = min_y;
@@ -1789,16 +1807,15 @@ fn plan_detail_window_slot(
 /// 開啟（或喚醒既有）個股詳情與當日走勢圖子視窗，支援多檔同時開啟（上限 6 窗、同檔自動喚醒）
 pub fn open_stock_detail_window(
     owner: HWND,
-    item_idx: usize,
+    _item_idx: usize,
     item: StockItem,
     initial_quote: Option<QuoteData>,
     config: AppConfig,
 ) {
-    open_detail_window_inner(owner, item_idx, item, initial_quote, config, false);
+    open_detail_window_inner(owner, item, initial_quote, config, false);
 }
 
 /// 開啟（或喚醒既有）唯讀大盤指數分時走勢子視窗（共用上限 6 窗與同鍵自動喚醒）
-#[allow(dead_code)]
 pub fn open_index_detail_window(
     parent_hwnd: HWND,
     spec: &'static crate::config::MarketIndexSpec,
@@ -1818,12 +1835,33 @@ pub fn open_index_detail_window(
         display_name
     };
     let item = spec.to_stock_item(&effective_name);
-    open_detail_window_inner(parent_hwnd, 0, item, initial_quote, config, true);
+    open_detail_window_inner(parent_hwnd, item, initial_quote, config, true);
+}
+
+fn detail_window_max_size(dpi: u32, wa_w: i32, wa_h: i32) -> (i32, i32) {
+    let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+    let max_w = (wa_w - sc(24)).max(sc(480).min(wa_w)).min(wa_w);
+    let max_h = (wa_h - sc(24)).max(sc(380).min(wa_h)).min(wa_h);
+    (max_w, max_h)
+}
+
+/// 統一計算詳情子視窗在當前 DPI 與工作區下的最小拖曳尺寸（供 `WM_GETMINMAXINFO` 與初始夾限共用）
+fn detail_window_min_track_size(dpi: u32, wa_w: i32, wa_h: i32) -> (i32, i32) {
+    let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+    let (max_w, max_h) = detail_window_max_size(dpi, wa_w, wa_h);
+    (sc(560).min(max_w), sc(460).min(max_h))
+}
+
+/// 依所在螢幕工作區與 `detail_window_min_track_size` 計算詳情子視窗初始外框尺寸（保證 >= min_track_size）
+fn detail_window_initial_size(dpi: u32, wa_w: i32, wa_h: i32) -> (i32, i32) {
+    let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+    let (max_w, max_h) = detail_window_max_size(dpi, wa_w, wa_h);
+    let (min_w, min_h) = detail_window_min_track_size(dpi, wa_w, wa_h);
+    (sc(700).clamp(min_w, max_w), sc(580).clamp(min_h, max_h))
 }
 
 fn open_detail_window_inner(
     owner: HWND,
-    item_idx: usize,
     item: StockItem,
     initial_quote: Option<QuoteData>,
     config: AppConfig,
@@ -1897,11 +1935,8 @@ fn open_detail_window_inner(
         let owner_dpi = GetDpiForWindow(owner).max(96);
         let sc = |px: i32| ((px as f32) * (owner_dpi as f32) / 96.0).round() as i32;
         let (wa_x, wa_y, wa_w, wa_h) = monitor_work_area(owner);
-        // 依所在螢幕可用工作區（扣除工作列）自動限制初始尺寸，避免低解析度或高 DPI 螢幕溢出工作區
-        let max_w = (wa_w - sc(24)).max(sc(480).min(wa_w)).min(wa_w);
-        let max_h = (wa_h - sc(24)).max(sc(380).min(wa_h)).min(wa_h);
-        let w = sc(700).min(max_w);
-        let h = sc(580).min(max_h);
+        // 依所在螢幕可用工作區（扣除工作列）與最小追蹤尺寸統一夾限初始尺寸
+        let (w, h) = detail_window_initial_size(owner_dpi, wa_w, wa_h);
         // 多視窗採階梯式錯開排列並限制於所在螢幕工作區範圍內，避免完全重疊
         let cascade = ((open_count % MAX_OPEN_DETAIL_WINDOWS) as i32) * sc(28);
         let base_x = wa_x + ((wa_w - w) / 2).max(0) - sc(40);
@@ -1987,7 +2022,6 @@ fn open_detail_window_inner(
         let mut detail_state = DetailState {
             hwnd,
             owner_hwnd: owner,
-            item_idx,
             item,
             is_index,
             config,
@@ -2101,9 +2135,11 @@ mod index_tests {
                 );
             }
             let tiny = compute_detail_vertical_layout_for_mode(sc(200), dpi, true);
-            assert!(tiny.total_plot_h > 0);
-            assert!(tiny.line_b > tiny.plot_t);
-            assert!(tiny.vol_b >= tiny.vol_t);
+            assert!(tiny.total_plot_h >= 0);
+            assert!(tiny.plot_t <= tiny.line_b);
+            assert!(tiny.line_b <= tiny.vol_t);
+            assert!(tiny.vol_t <= tiny.vol_b);
+            assert!(tiny.vol_b <= tiny.chart_bottom);
         }
     }
 

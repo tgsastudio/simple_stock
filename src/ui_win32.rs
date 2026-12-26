@@ -20,7 +20,7 @@ use crate::dialogs::{
     open_update_prompt_dialog, show_save_failed_alert,
 };
 use crate::gdi_util::{BackBuffer, scale_px};
-use crate::i18n::{Lang, QuoteError, UpdateError, resolve_lang};
+use crate::i18n::{Lang, QuoteError, SaveError, UpdateError, resolve_lang};
 use crate::market_hours::{MarketPeriodSnapshot, MarketPhase};
 use crate::quote::{FxQuoteData, QuoteData, format_fx_change, format_fx_rate};
 use crate::updater::{
@@ -268,25 +268,56 @@ fn remap_visible_slot_index(idx: usize, old_visible: &[usize], new_visible: &[us
         .unwrap_or(idx)
 }
 
-/// 依新舊可見索引槽位映射更新命中區切片中所有股票相關目標（卡片、拖曳把手、查價、編輯持股）
-fn remap_hit_rects_indices(hits: &mut [HitRect], old_visible: &[usize], new_visible: &[usize]) {
+#[derive(Clone, Copy)]
+enum HitRemapKind {
+    Stock,
+    Fx,
+}
+
+fn remap_hit_rects_for_kind(
+    hits: &mut [HitRect],
+    old_visible: &[usize],
+    new_visible: &[usize],
+    kind: HitRemapKind,
+) {
     for hit in hits {
-        hit.target = match hit.target {
-            HitTarget::StockCard(i) => {
+        hit.target = match (kind, hit.target) {
+            (HitRemapKind::Stock, HitTarget::StockCard(i)) => {
                 HitTarget::StockCard(remap_visible_slot_index(i, old_visible, new_visible))
             }
-            HitTarget::DragHandle(i) => {
+            (HitRemapKind::Stock, HitTarget::DragHandle(i)) => {
                 HitTarget::DragHandle(remap_visible_slot_index(i, old_visible, new_visible))
             }
-            HitTarget::OpenQuote(i) => {
+            (HitRemapKind::Stock, HitTarget::OpenQuote(i)) => {
                 HitTarget::OpenQuote(remap_visible_slot_index(i, old_visible, new_visible))
             }
-            HitTarget::EditPos(i) => {
+            (HitRemapKind::Stock, HitTarget::EditPos(i)) => {
                 HitTarget::EditPos(remap_visible_slot_index(i, old_visible, new_visible))
             }
-            other => other,
+            (HitRemapKind::Fx, HitTarget::FxCard(i)) => {
+                HitTarget::FxCard(remap_visible_slot_index(i, old_visible, new_visible))
+            }
+            (HitRemapKind::Fx, HitTarget::FxDragHandle(i)) => {
+                HitTarget::FxDragHandle(remap_visible_slot_index(i, old_visible, new_visible))
+            }
+            (_, other) => other,
         };
     }
+}
+
+/// 依新舊可見索引槽位映射更新命中區切片中所有股票相關目標（卡片、拖曳把手、查價、編輯持股）
+fn remap_hit_rects_indices(hits: &mut [HitRect], old_visible: &[usize], new_visible: &[usize]) {
+    remap_hit_rects_for_kind(hits, old_visible, new_visible, HitRemapKind::Stock);
+}
+
+/// 依新舊可見索引槽位映射更新命中區切片中所有匯率相關目標（卡片、拖曳把手）
+fn remap_fx_hit_rects_indices(hits: &mut [HitRect], old_visible: &[usize], new_visible: &[usize]) {
+    remap_hit_rects_for_kind(hits, old_visible, new_visible, HitRemapKind::Fx);
+}
+
+/// 計算清單區下緣座標，確保不低於 `list_top` 且不覆蓋底部狀態列與預留邊距
+fn compute_list_bottom(height: i32, bottom_bar_h: i32, bottom_gap: i32, list_top: i32) -> i32 {
+    (height - bottom_bar_h - bottom_gap).max(list_top)
 }
 
 /// 判斷目前是否應防止系統與螢幕進入休眠（僅標準模式、已聚焦且未最小化時啟用）
@@ -294,25 +325,97 @@ fn should_prevent_sleep(view_mode: ViewMode, is_focused: bool, minimized: bool) 
     view_mode == ViewMode::Standard && is_focused && !minimized
 }
 
-/// 套用背景 Worker 狀態更新；於成功更新或休市待機時清除最近錯誤
-fn apply_worker_status_event(
-    worker_status: &mut WorkerStatus,
-    last_error: &mut Option<QuoteError>,
-    status: WorkerStatus,
-) {
-    *worker_status = status;
-    if matches!(status, WorkerStatus::Updated | WorkerStatus::IdleClosed) {
+/// 主視窗底部狀態列可顯示的錯誤類型（報價網路／解析錯誤或設定檔寫入錯誤）
+#[derive(Debug, Clone)]
+enum AppError {
+    Quote(QuoteError),
+    Save(SaveError),
+}
+
+impl AppError {
+    fn summary(&self, lang: Lang) -> String {
+        match self {
+            Self::Quote(err) => err.summary(lang),
+            Self::Save(err) => err.describe(lang),
+        }
+    }
+
+    fn diagnostic(&self, lang: Lang) -> String {
+        match self {
+            Self::Quote(err) => err.diagnostic(lang),
+            Self::Save(err) => err.describe(lang),
+        }
+    }
+
+    #[cfg(test)]
+    fn quote_kind(&self) -> Option<crate::i18n::QuoteErrorKind> {
+        match self {
+            Self::Quote(err) => Some(err.kind),
+            Self::Save(_) => None,
+        }
+    }
+}
+
+/// 視窗關閉時執行一次寫檔重試（失敗後短暫等待 50ms 再試一次），失敗亦不阻擋關閉流程
+fn try_save_once_with_retry<F>(mut save_fn: F) -> Result<(), SaveError>
+where
+    F: FnMut() -> Result<(), SaveError>,
+{
+    match save_fn() {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            thread::sleep(std::time::Duration::from_millis(50));
+            save_fn()
+        }
+    }
+}
+
+/// 執行非關鍵設定的 best-effort 寫檔並更新 `last_error`；回傳是否變更了錯誤顯示狀態
+fn try_save_best_effort_into(config: &AppConfig, last_error: &mut Option<AppError>) -> bool {
+    match config.try_save() {
+        Ok(()) => {
+            if matches!(last_error, Some(AppError::Save(_))) {
+                *last_error = None;
+                true
+            } else {
+                false
+            }
+        }
+        Err(err) => {
+            *last_error = Some(AppError::Save(err));
+            true
+        }
+    }
+}
+
+/// 僅清除報價錯誤，保留未解決的設定存檔錯誤
+fn clear_quote_error_on_refresh(last_error: &mut Option<AppError>) {
+    if matches!(last_error, Some(AppError::Quote(_))) {
         *last_error = None;
     }
 }
 
-/// 套用背景 Worker 錯誤事件；若處於初始化或更新中則轉為 `Updated` 並記錄錯誤
+/// 套用背景 Worker 狀態更新；於成功更新或休市待機時清除最近報價錯誤（保留未解決的設定存檔錯誤）
+fn apply_worker_status_event(
+    worker_status: &mut WorkerStatus,
+    last_error: &mut Option<AppError>,
+    status: WorkerStatus,
+) {
+    *worker_status = status;
+    if matches!(status, WorkerStatus::Updated | WorkerStatus::IdleClosed) {
+        clear_quote_error_on_refresh(last_error);
+    }
+}
+
+/// 套用背景 Worker 錯誤事件；若處於初始化或更新中則轉為 `Updated` 並記錄錯誤（不覆蓋未解決的設定存檔錯誤）
 fn apply_worker_error_event(
     worker_status: &mut WorkerStatus,
-    last_error: &mut Option<QuoteError>,
+    last_error: &mut Option<AppError>,
     err: QuoteError,
 ) {
-    *last_error = Some(err);
+    if !matches!(*last_error, Some(AppError::Save(_))) {
+        *last_error = Some(AppError::Quote(err));
+    }
     if matches!(
         *worker_status,
         WorkerStatus::Updating | WorkerStatus::Initializing
@@ -436,7 +539,7 @@ struct AppState {
     fx_quotes: HashMap<String, FxQuoteData>,
     worker: Option<QuoteWorker>,
     worker_status: WorkerStatus,
-    last_error: Option<QuoteError>,
+    last_error: Option<AppError>,
     last_updated_hms: Option<String>,
     market_periods: MarketPeriodSnapshot,
     update_rx: Option<Receiver<Result<UpdateCheckResult, UpdateError>>>,
@@ -538,8 +641,14 @@ impl AppState {
         })
     }
 
-    fn save_and_sync(&self) {
-        self.config.save();
+    /// 非關鍵 UI 狀態（視窗幾何、分頁、檢查更新時間戳、股票名稱同步）的 best-effort 存檔；
+    /// 失敗時寫入 `last_error` 並回傳 `true` 以提示重繪，成功時清除先前殘留的存檔錯誤
+    fn try_save_best_effort(&mut self) -> bool {
+        try_save_best_effort_into(&self.config, &mut self.last_error)
+    }
+
+    fn save_and_sync(&mut self) {
+        let _ = self.try_save_best_effort();
         if let Some(w) = &self.worker {
             let _ = w.tx.send(WorkerCommand::UpdateConfig(self.config.clone()));
         }
@@ -550,6 +659,9 @@ impl AppState {
     fn try_save_and_sync_or_rollback(&mut self, prev_cfg: AppConfig) -> Result<(), (Lang, String)> {
         match self.config.try_save() {
             Ok(()) => {
+                if matches!(self.last_error, Some(AppError::Save(_))) {
+                    self.last_error = None;
+                }
                 if let Some(w) = &self.worker {
                     let _ = w.tx.send(WorkerCommand::UpdateConfig(self.config.clone()));
                 }
@@ -716,10 +828,12 @@ impl AppState {
                             self.quotes.insert(k, q);
                         }
                     }
-                    if name_updated {
-                        self.config.save();
+                    if matches!(self.last_error, Some(AppError::Quote(_))) {
+                        self.last_error = None;
                     }
-                    self.last_error = None;
+                    if name_updated {
+                        let _ = try_save_best_effort_into(&self.config, &mut self.last_error);
+                    }
                 }
                 WorkerEvent::FxUpdated(quotes) => {
                     if !quotes.is_empty() {
@@ -730,7 +844,9 @@ impl AppState {
                             self.fx_quotes.insert(k, q);
                         }
                     }
-                    self.last_error = None;
+                    if matches!(self.last_error, Some(AppError::Quote(_))) {
+                        self.last_error = None;
+                    }
                 }
                 WorkerEvent::IndicesUpdated(map) => {
                     self.indices.extend(map);
@@ -767,6 +883,10 @@ impl AppState {
             .collect()
     }
 
+    fn visible_fx_indices(&self) -> Vec<usize> {
+        (0..self.config.fx_watchlist.len()).collect()
+    }
+
     fn price_color(&self, market: Market, change: f64) -> u32 {
         crate::win32_util::price_fg_color(
             self.config.dark_mode,
@@ -787,6 +907,11 @@ impl AppState {
     /// 拖曳重排自選股後，依新舊可見索引槽位映射更新 `self.hits` 中的卡片與子按鈕索引
     fn remap_stock_hit_indices(&mut self, old_visible: &[usize], new_visible: &[usize]) {
         remap_hit_rects_indices(&mut self.hits, old_visible, new_visible);
+    }
+
+    /// 拖曳重排匯率後，依新舊可見索引槽位映射更新 `self.hits` 中的卡片與拖曳把手索引
+    fn remap_fx_hit_indices(&mut self, old_visible: &[usize], new_visible: &[usize]) {
+        remap_fx_hit_rects_indices(&mut self.hits, old_visible, new_visible);
     }
 
     /// 調整 scroll_y 使鍵盤焦點卡（nth）完整落入可視範圍
@@ -1193,7 +1318,7 @@ fn trigger_force_refresh(cell: &RefCell<AppState>) {
     if let Some(w) = &st.worker {
         let _ = w.tx.send(WorkerCommand::ForceRefresh);
     }
-    st.last_error = None;
+    clear_quote_error_on_refresh(&mut st.last_error);
     st.worker_status = WorkerStatus::Updating;
     st.repaint();
 }
