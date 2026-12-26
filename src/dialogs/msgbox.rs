@@ -1783,23 +1783,6 @@ mod tests {
                     tw,
                     toggle_lbl_max
                 );
-                let readonly_badge_max = sc(dpi, 72);
-                let (rbw, _) = measure(
-                    lang,
-                    dpi,
-                    10,
-                    readonly_badge_max,
-                    lang.index_readonly_badge(),
-                );
-                check!(
-                    rbw <= readonly_badge_max,
-                    "index_readonly_badge '{}' 超出 72px @{}dpi {:?}: {} > {}",
-                    lang.index_readonly_badge(),
-                    dpi,
-                    lang,
-                    rbw,
-                    readonly_badge_max
-                );
                 for id in ["^TWII", "^TWOII", "^GSPC", "^IXIC", "^DJI", "^SOX"] {
                     let full_max = sc(dpi, 96);
                     let (fw, _) = measure(lang, dpi, 11, full_max, lang.index_name_full(id));

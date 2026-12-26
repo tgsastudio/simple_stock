@@ -335,67 +335,20 @@ impl DetailState {
         };
 
         let title_max_r = (rx - sc(10)).max(lx + sc(80));
-        if self.is_index {
-            let ro_txt = lang.index_readonly_badge();
-            let ro_w = pill_width_for_text(dc, ro_txt, self.fonts.badge, sc(14), sc(42));
-            let ro_gap = sc(6);
-            let avail_for_title = (title_max_r - lx - ro_w - ro_gap).max(sc(40));
-            let title_meas_w = measure_text_width_gdi(dc, &title_str, self.fonts.title);
-            let actual_title_w = title_meas_w.min(avail_for_title);
-            let title_rc = RECT {
-                left: lx,
-                top: top_y,
-                right: lx + actual_title_w,
-                bottom: top_y + sc(26),
-            };
-            draw_text_rect(
-                dc,
-                &title_str,
-                &title_rc,
-                text_primary,
-                self.fonts.title,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            let ro_left = title_rc.right + ro_gap;
-            if ro_left + ro_w <= title_max_r {
-                let ro_rc = RECT {
-                    left: ro_left,
-                    top: top_y + sc(4),
-                    right: ro_left + ro_w,
-                    bottom: top_y + sc(22),
-                };
-                let ro_bg = if dark {
-                    rgb(33, 40, 54)
-                } else {
-                    rgb(235, 240, 247)
-                };
-                draw_pill(
-                    dc,
-                    &ro_rc,
-                    sc(5),
-                    ro_bg,
-                    card_border,
-                    ro_txt,
-                    text_muted,
-                    self.fonts.badge,
-                );
-            }
-        } else {
-            let title_rc = RECT {
-                left: lx,
-                top: top_y,
-                right: title_max_r,
-                bottom: top_y + sc(26),
-            };
-            draw_text_rect(
-                dc,
-                &title_str,
-                &title_rc,
-                text_primary,
-                self.fonts.title,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-        }
+        let title_rc = RECT {
+            left: lx,
+            top: top_y,
+            right: title_max_r,
+            bottom: top_y + sc(26),
+        };
+        draw_text_rect(
+            dc,
+            &title_str,
+            &title_rc,
+            text_primary,
+            self.fonts.title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
 
         // 第二行：現價 + 漲跌 + 開休市徽章
         let row2_y = top_y + sc(30);

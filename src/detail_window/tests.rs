@@ -1049,7 +1049,7 @@ fn top_header_560px_no_overlap_and_preserves_price_width_across_dpi_and_langs() 
                 }
                 let leftmost_btn_x = prev_left;
 
-                // 2. 頂部第一列左側：市場徽章 + 代碼名稱 + index_readonly_badge 不與右側按鈕重疊
+                // 2. 頂部第一列左側：市場徽章 + 代碼名稱不與右側按鈕重疊
                 let mkt_w = sc(30);
                 for market in [Market::Tw, Market::Us] {
                     let mkt_meas = measure_text_width_gdi(dc, market.badge(), fonts.badge);
@@ -1071,14 +1071,7 @@ fn top_header_560px_no_overlap_and_preserves_price_width_across_dpi_and_langs() 
                     "dpi={dpi} lang={lang:?}: title_max_r ({title_max_r}) >= leftmost_btn_x ({leftmost_btn_x})"
                 );
 
-                let ro_txt = lang.index_readonly_badge();
-                let ro_w = pill_width_for_text(dc, ro_txt, fonts.badge, sc(14), sc(42));
-                let ro_gap = sc(6);
-                assert!(
-                    title_max_r - lx - ro_w - ro_gap >= sc(80),
-                    "dpi={dpi} lang={lang:?}: index title area too cramped with ro_w={ro_w}"
-                );
-                let avail_for_title = (title_max_r - lx - ro_w - ro_gap).max(sc(40));
+                let avail_for_title = title_max_r - lx;
                 for title_str in [
                     "TWII 加權指數",
                     "GSPC S&P 500",
@@ -1087,11 +1080,9 @@ fn top_header_560px_no_overlap_and_preserves_price_width_across_dpi_and_langs() 
                     let title_meas_w = measure_text_width_gdi(dc, title_str, fonts.title);
                     let actual_title_w = title_meas_w.min(avail_for_title);
                     let title_right = lx + actual_title_w;
-                    let ro_left = title_right + ro_gap;
                     assert!(
-                        ro_left + ro_w <= title_max_r && ro_left + ro_w < leftmost_btn_x,
-                        "dpi={dpi} lang={lang:?} title={title_str}: ro_rc right ({}) overlaps right buttons ({leftmost_btn_x})",
-                        ro_left + ro_w
+                        title_right <= title_max_r && title_right < leftmost_btn_x,
+                        "dpi={dpi} lang={lang:?} title={title_str}: title_right ({title_right}) overlaps right buttons ({leftmost_btn_x})"
                     );
                 }
 

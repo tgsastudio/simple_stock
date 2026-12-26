@@ -2181,7 +2181,7 @@ mod index_tests {
     }
 
     #[test]
-    fn index_readonly_badge_and_3col_card_fit_across_dpi_and_langs() {
+    fn index_header_and_3col_card_fit_across_dpi_and_langs() {
         unsafe {
             let screen_dc = GetDC(ptr::null_mut());
             let dc = CreateCompatibleDC(screen_dc);
@@ -2204,14 +2204,7 @@ mod index_tests {
                         min_win_w - pad - web_w - sc(6) - sc(30) - sc(8) - sc(36) * 3 - sc(4) * 2;
                     let lx = pad + sc(30) + sc(8);
                     let title_max_r = (rx - sc(10)).max(lx + sc(80));
-                    let ro_txt = lang.index_readonly_badge();
-                    let ro_w = pill_width_for_text(dc, ro_txt, fonts.badge, sc(14), sc(42));
-                    let ro_meas = measure_text_width_gdi(dc, ro_txt, fonts.badge);
-                    assert!(
-                        ro_w >= ro_meas + sc(6),
-                        "dpi={dpi} lang={lang:?}: ro_w={ro_w} < measured={ro_meas}"
-                    );
-                    let avail_for_title = title_max_r - lx - ro_w - sc(6);
+                    let avail_for_title = title_max_r - lx;
                     assert!(
                         avail_for_title >= sc(80),
                         "dpi={dpi} lang={lang:?}: title width too cramped ({avail_for_title})"

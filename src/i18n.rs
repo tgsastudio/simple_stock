@@ -1428,11 +1428,6 @@ impl Lang {
     pub fn toggle_market_indices(self) -> &'static str {
         l10n!(self, "大盤", "大盘", "Idx", "指数")
     }
-
-    /// 指數分時走勢視窗唯讀標記
-    pub fn index_readonly_badge(self) -> &'static str {
-        l10n!(self, "指數唯讀", "指数只读", "Index", "指数")
-    }
 }
 
 /// 報價／搜尋／分時走勢結構化錯誤類型（分離「單行四語系摘要」與「診斷技術細節」）
@@ -1946,7 +1941,6 @@ mod tests {
                 Lang::invalid_partial_position_msg,
             ),
             ("toggle_market_indices", Lang::toggle_market_indices),
-            ("index_readonly_badge", Lang::index_readonly_badge),
         ];
 
         for lang in [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
