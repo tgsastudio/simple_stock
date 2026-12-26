@@ -14,6 +14,33 @@ const ID_EP_SAVE: i32 = 104;
 const ID_EP_CLEAR: i32 = 105;
 const ID_EP_CANCEL: i32 = 106;
 
+/// 判斷點擊「清除持股」前是否需要彈出確認框（已有持股或使用者已修改輸入欄時皆須確認）
+fn should_confirm_clear_position(
+    has_position: bool,
+    shares_cur: &str,
+    cost_cur: &str,
+    shares_init: &str,
+    cost_init: &str,
+) -> bool {
+    has_position || is_position_edit_dirty(shares_cur, cost_cur, shares_init, cost_init)
+}
+
+/// 依持股輸入驗證錯誤決定對應警示文字與應聚焦的控制項 ID
+fn resolve_position_error_ui(err: PositionPairError, lang: Lang) -> (&'static str, i32) {
+    match err {
+        PositionPairError::InvalidShares => (lang.invalid_number_msg(), ID_EP_SHARES),
+        PositionPairError::InvalidCost => (lang.invalid_number_msg(), ID_EP_COST),
+        PositionPairError::PartialPosition { zero_shares } => (
+            lang.invalid_partial_position_msg(),
+            if zero_shares {
+                ID_EP_SHARES
+            } else {
+                ID_EP_COST
+            },
+        ),
+    }
+}
+
 struct EditPosState<'a> {
     item: StockItem,
     current_price: Option<f64>,
@@ -87,22 +114,7 @@ unsafe extern "system" fn edit_pos_wndproc(
                 {
                     Ok(pair) => pair,
                     Err(err) => {
-                        let (msg, focus_id) = match err {
-                            PositionPairError::InvalidShares => {
-                                (st.lang.invalid_number_msg(), ID_EP_SHARES)
-                            }
-                            PositionPairError::InvalidCost => {
-                                (st.lang.invalid_number_msg(), ID_EP_COST)
-                            }
-                            PositionPairError::PartialPosition { zero_shares } => (
-                                st.lang.invalid_partial_position_msg(),
-                                if zero_shares {
-                                    ID_EP_SHARES
-                                } else {
-                                    ID_EP_COST
-                                },
-                            ),
-                        };
+                        let (msg, focus_id) = resolve_position_error_ui(err, st.lang);
                         show_themed_message(
                             hwnd,
                             st.lang.edit_pos_title(),
@@ -128,15 +140,20 @@ unsafe extern "system" fn edit_pos_wndproc(
                 st.result.set(Some((shares, cost)));
                 st.done.store(true, Ordering::Release);
             } else if id == ID_EP_CLEAR {
-                if (st.item.has_position() || st.is_dirty(hwnd))
-                    && show_themed_message(
-                        hwnd,
-                        st.lang.edit_pos_title(),
-                        st.lang.confirm_clear_pos_msg(),
-                        MsgKind::Confirm,
-                        st.dark,
-                        st.lang,
-                    ) != MsgResult::Yes
+                if should_confirm_clear_position(
+                    st.item.has_position(),
+                    &get_ctrl_text(hwnd, ID_EP_SHARES),
+                    &get_ctrl_text(hwnd, ID_EP_COST),
+                    &st.shares_init,
+                    &st.cost_init,
+                ) && show_themed_message(
+                    hwnd,
+                    st.lang.edit_pos_title(),
+                    st.lang.confirm_clear_pos_msg(),
+                    MsgKind::Confirm,
+                    st.dark,
+                    st.lang,
+                ) != MsgResult::Yes
                 {
                     unsafe {
                         SetFocus(GetDlgItem(hwnd, ID_EP_SHARES));
@@ -173,6 +190,10 @@ unsafe extern "system" fn edit_pos_wndproc(
             if st.is_dirty(hwnd)
                 && !confirm_discard_changes(hwnd, st.lang, st.dark, st.lang.edit_pos_title())
             {
+                // 使用者選擇繼續編輯：保留對話框並將焦點移回持股數量欄
+                unsafe {
+                    SetFocus(GetDlgItem(hwnd, ID_EP_SHARES));
+                }
                 return 0;
             }
             st.done.store(true, Ordering::Release);
@@ -544,5 +565,49 @@ mod tests {
         assert_eq!(format_avg_cost_input(123.456789), "123.456789");
         assert_eq!(format_avg_cost_input(12.345000), "12.345");
         assert_eq!(format_avg_cost_input(f64::NAN), "0.00");
+    }
+
+    #[test]
+    fn clear_position_and_error_focus_guards() {
+        // 無持股且未修改輸入 -> 不必再彈確認框
+        assert!(!should_confirm_clear_position(false, "0", "0", "0", "0"));
+        assert!(!should_confirm_clear_position(
+            false, " 0 ", " 0 ", "0", "0"
+        ));
+
+        // 原本有持股 -> 即使未修改輸入也必須確認
+        assert!(should_confirm_clear_position(
+            true, "100", "50.00", "100", "50.00"
+        ));
+
+        // 原本無持股但使用者剛輸入數值 -> 有未儲存內容也必須確認
+        assert!(should_confirm_clear_position(false, "10", "0", "0", "0"));
+        assert!(should_confirm_clear_position(false, "0", "50.5", "0", "0"));
+
+        // 錯誤焦點引導對應正確控制項 ID
+        assert_eq!(
+            resolve_position_error_ui(PositionPairError::InvalidShares, Lang::ZhTw).1,
+            ID_EP_SHARES
+        );
+        assert_eq!(
+            resolve_position_error_ui(PositionPairError::InvalidCost, Lang::En).1,
+            ID_EP_COST
+        );
+        assert_eq!(
+            resolve_position_error_ui(
+                PositionPairError::PartialPosition { zero_shares: true },
+                Lang::Ja
+            )
+            .1,
+            ID_EP_SHARES
+        );
+        assert_eq!(
+            resolve_position_error_ui(
+                PositionPairError::PartialPosition { zero_shares: false },
+                Lang::ZhCn
+            )
+            .1,
+            ID_EP_COST
+        );
     }
 }

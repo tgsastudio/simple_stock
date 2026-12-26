@@ -130,34 +130,64 @@ fn read_add_position(hwnd: HWND, st: &AddStockState<'_>) -> Option<(f64, f64)> {
     }
 }
 
-fn try_push_stock(hwnd: HWND, st: &AddStockState<'_>, item: StockItem) {
+#[derive(Debug, PartialEq, Eq)]
+enum PushStockOutcome {
+    Added,
+    Duplicate,
+    SaveFailed(Lang, String),
+}
+
+fn try_commit_stock<F>(
+    existing_keys: &[String],
+    added: &mut Vec<StockItem>,
+    item: StockItem,
+    mut save_fn: F,
+) -> PushStockOutcome
+where
+    F: FnMut(&StockItem) -> Result<(), (Lang, String)>,
+{
     let key = item.key();
-    if st.existing_keys.iter().any(|k| k == &key) {
-        st.status_is_error.set(true);
-        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.add_err_duplicate());
-        show_themed_message(
-            hwnd,
-            st.lang.add_title(),
-            st.lang.add_err_duplicate(),
-            MsgKind::Warn,
-            st.dark,
-            st.lang,
-        );
-        return;
+    if existing_keys.iter().any(|k| k == &key) {
+        return PushStockOutcome::Duplicate;
     }
-    let save_res = {
-        let mut cb = st.save_fn.borrow_mut();
-        cb(&item)
+    if let Err((lang, err)) = save_fn(&item) {
+        return PushStockOutcome::SaveFailed(lang, err);
+    }
+    added.push(item);
+    PushStockOutcome::Added
+}
+
+fn try_push_stock(hwnd: HWND, st: &AddStockState<'_>, item: StockItem) {
+    let outcome = {
+        let mut added = st.added.borrow_mut();
+        try_commit_stock(&st.existing_keys, &mut added, item, |it| {
+            let mut cb = st.save_fn.borrow_mut();
+            cb(it)
+        })
     };
-    if let Err((lang, err)) = save_res {
-        st.status_is_error.set(false);
-        set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.search_results_header());
-        show_save_failed_alert(hwnd, st.dark, lang, &err);
-        return;
+    match outcome {
+        PushStockOutcome::Duplicate => {
+            st.status_is_error.set(true);
+            set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.add_err_duplicate());
+            show_themed_message(
+                hwnd,
+                st.lang.add_title(),
+                st.lang.add_err_duplicate(),
+                MsgKind::Warn,
+                st.dark,
+                st.lang,
+            );
+        }
+        PushStockOutcome::SaveFailed(lang, err) => {
+            st.status_is_error.set(false);
+            set_ctrl_text(hwnd, ID_ADD_STATUS, st.lang.search_results_header());
+            show_save_failed_alert(hwnd, st.dark, lang, &err);
+        }
+        PushStockOutcome::Added => {
+            st.status_is_error.set(false);
+            st.done.store(true, Ordering::Release);
+        }
     }
-    st.status_is_error.set(false);
-    st.added.borrow_mut().push(item);
-    st.done.store(true, Ordering::Release);
 }
 
 unsafe extern "system" fn add_stock_wndproc(
@@ -924,5 +954,45 @@ mod tests {
             assert!(ADD_LIST_Y + l.scroll_h_l < l.btn_y_l);
             assert!(l.btn_y_l + ADD_BTN_H < l.client_h_l);
         }
+    }
+
+    #[test]
+    fn try_commit_stock_rolls_back_on_save_error_and_rejects_duplicates() {
+        let item = StockItem {
+            symbol: "2330".into(),
+            name: "TSMC".into(),
+            market: Market::Tw,
+            shares: 100.0,
+            avg_cost: 900.0,
+        };
+        let existing = vec!["Tw:2317".to_string()];
+
+        // 1) save_fn 回傳 Err 時，不可將股票加入 added，且須回傳 SaveFailed
+        let mut added = Vec::new();
+        let res = try_commit_stock(&existing, &mut added, item.clone(), |_| {
+            Err((Lang::ZhTw, "disk full".to_string()))
+        });
+        assert_eq!(
+            res,
+            PushStockOutcome::SaveFailed(Lang::ZhTw, "disk full".to_string())
+        );
+        assert!(added.is_empty());
+
+        // 2) 重複項目不可呼叫 save_fn 亦不可加入 added
+        let mut save_called = false;
+        let dup_existing = vec!["Tw:2330".to_string()];
+        let res_dup = try_commit_stock(&dup_existing, &mut added, item.clone(), |_| {
+            save_called = true;
+            Ok(())
+        });
+        assert_eq!(res_dup, PushStockOutcome::Duplicate);
+        assert!(!save_called);
+        assert!(added.is_empty());
+
+        // 3) save_fn 回傳 Ok 時，才將股票加入 added
+        let res_ok = try_commit_stock(&existing, &mut added, item.clone(), |_| Ok(()));
+        assert_eq!(res_ok, PushStockOutcome::Added);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].key(), "Tw:2330");
     }
 }

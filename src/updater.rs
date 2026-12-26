@@ -306,4 +306,64 @@ mod tests {
         let res6 = parse_github_release_json(&traversal_html, "1.4.3");
         assert_eq!(res6.download_url, GITHUB_RELEASES_WEB_URL);
     }
+
+    #[test]
+    fn test_parse_github_release_json_downgrade_uppercase_exe_fallback_and_v_only_tag() {
+        // 1. 遠端版本低於目前版本 -> has_update == false
+        let older = serde_json::json!({
+            "tag_name": "v1.4.2",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.4.2"
+        });
+        let res_older = parse_github_release_json(&older, "1.4.3");
+        assert!(!res_older.has_update);
+        assert_eq!(res_older.latest_version, "1.4.2");
+
+        // 2. 大寫 .EXE 副檔名仍應辨識為合法安裝檔資產
+        let upper_exe = serde_json::json!({
+            "tag_name": "v1.5.0",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0",
+            "assets": [
+                {
+                    "name": "StockTW-Setup-x64-v1.5.0.EXE",
+                    "browser_download_url": "https://github.com/tgsastudio/simple_stock/releases/download/v1.5.0/StockTW-Setup-x64-v1.5.0.EXE"
+                }
+            ]
+        });
+        let res_upper = parse_github_release_json(&upper_exe, "1.4.3");
+        assert!(res_upper.has_update);
+        assert_eq!(
+            res_upper.download_url,
+            "https://github.com/tgsastudio/simple_stock/releases/download/v1.5.0/StockTW-Setup-x64-v1.5.0.EXE"
+        );
+
+        // 3. 第一個 .exe 來源不可信時，應繼續尋找並採用第二個可信的 .exe
+        let fallback_second = serde_json::json!({
+            "tag_name": "v1.5.0",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v1.5.0",
+            "assets": [
+                {
+                    "name": "Untrusted.exe",
+                    "browser_download_url": "https://evil.example.com/Untrusted.exe"
+                },
+                {
+                    "name": "Trusted.exe",
+                    "browser_download_url": "https://github.com/tgsastudio/simple_stock/releases/download/v1.5.0/Trusted.exe"
+                }
+            ]
+        });
+        let res_second = parse_github_release_json(&fallback_second, "1.4.3");
+        assert_eq!(
+            res_second.download_url,
+            "https://github.com/tgsastudio/simple_stock/releases/download/v1.5.0/Trusted.exe"
+        );
+
+        // 4. tag_name 僅為 "v" 時，去除前綴後為空字串且不會誤報有更新
+        let v_only = serde_json::json!({
+            "tag_name": "v",
+            "html_url": "https://github.com/tgsastudio/simple_stock/releases/tag/v"
+        });
+        let res_v = parse_github_release_json(&v_only, "1.4.3");
+        assert_eq!(res_v.latest_version, "");
+        assert!(!res_v.has_update);
+    }
 }

@@ -396,4 +396,84 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_write_encrypted_overwrites_existing_and_preserves_on_readonly_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "stock_tw_storage_overwrite_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.dat");
+
+        let payload_v1 = br#"{"version":1,"symbol":"2330"}"#;
+        let payload_v2 = br#"{"version":2,"symbol":"NVDA"}"#;
+
+        write_encrypted(&path, payload_v1).expect("first write failed");
+        assert_eq!(read_encrypted(&path).unwrap(), payload_v1);
+
+        write_encrypted(&path, payload_v2).expect("overwrite write failed");
+        assert_eq!(read_encrypted(&path).unwrap(), payload_v2);
+
+        // 將目標檔設為唯讀，模擬覆寫失敗並驗證原檔內容完整保留
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+
+        let err_res = write_encrypted(&path, br#"{"version":3}"#);
+        assert!(matches!(err_res, Err(SaveError::RenameFailed(_))));
+        assert_eq!(read_encrypted(&path).unwrap(), payload_v2);
+        assert!(
+            !path
+                .with_extension(format!("dat.{}.tmp", std::process::id()))
+                .exists(),
+            "temp file must be cleaned up on overwrite failure"
+        );
+
+        let mut reset_perms = fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        reset_perms.set_readonly(false);
+        fs::set_permissions(&path, reset_perms).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_encrypted_error_variants_and_relative_path() {
+        let dir =
+            std::env::temp_dir().join(format!("stock_tw_storage_errs_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. CreateDirFailed: 父層路徑是一個已存在的一般檔案
+        let blocker_file = dir.join("not_a_dir");
+        fs::write(&blocker_file, b"file").unwrap();
+        let under_file = blocker_file.join("config.dat");
+        assert!(matches!(
+            write_encrypted(&under_file, b"data"),
+            Err(SaveError::CreateDirFailed(_))
+        ));
+
+        // 2. WriteTempFailed: 無效檔名導致暫存檔建立失敗
+        let invalid_name = dir.join("bad<name>.dat");
+        assert!(matches!(
+            write_encrypted(&invalid_name, b"data"),
+            Err(SaveError::WriteTempFailed(_))
+        ));
+
+        // 3. 相對檔名（無父目錄）可正常寫入與讀回，並確保清理
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let rel_name = format!("stock_tw_rel_storage_test_{}.dat", std::process::id());
+        let rel_path = Path::new(&rel_name);
+        let _guard = RemoveOnDrop(rel_path.to_path_buf());
+        let payload = br#"{"rel":true}"#;
+        write_encrypted(rel_path, payload).expect("relative path write failed");
+        assert_eq!(read_encrypted(rel_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

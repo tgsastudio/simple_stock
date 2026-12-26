@@ -651,4 +651,174 @@ mod tests {
         let xmas_eve_after = utc(2026, 12, 24, 18, 30);
         assert_eq!(calendar_us_phase_at(xmas_eve_after, false), UsPhase::Closed);
     }
+
+    #[test]
+    fn exact_minute_boundaries_for_tw_us_and_weekend_calendar() {
+        // 台股 (UTC+8, Wed 2026-04-08): 08:54 / 08:55 與 13:35 / 13:36
+        assert!(!current_market_status_at(utc(2026, 4, 8, 0, 54), false).tw_open);
+        assert!(current_market_status_at(utc(2026, 4, 8, 0, 55), false).tw_open);
+        assert!(current_market_status_at(utc(2026, 4, 8, 5, 35), false).tw_open);
+        assert!(!current_market_status_at(utc(2026, 4, 8, 5, 36), false).tw_open);
+
+        // 美股 EDT (UTC-4, Wed 2026-04-08): 03:59/04:00, 09:29/09:30, 16:05/16:06, 20:00/20:01 ET
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 8, 7, 59), true),
+            UsPhase::Closed
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 8, 8, 0), true),
+            UsPhase::Extended
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 8, 8, 0), false),
+            UsPhase::Closed
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 8, 13, 29), true),
+            UsPhase::Extended
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 8, 13, 29), false),
+            UsPhase::Closed
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 8, 13, 30), false),
+            UsPhase::Regular
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 8, 20, 5), false),
+            UsPhase::Regular
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 8, 20, 6), false),
+            UsPhase::Closed
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 8, 20, 6), true),
+            UsPhase::Extended
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 9, 0, 0), true),
+            UsPhase::Extended
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 9, 0, 1), true),
+            UsPhase::Closed
+        );
+
+        // 美股週五 19:59 EST (冬令 UTC-5) = UTC 週六 00:59，仍屬週五美東延伸盤
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 1, 10, 0, 59), true),
+            UsPhase::Extended
+        );
+        assert!(current_market_status_at(utc(2026, 1, 10, 0, 59), true).us_open);
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 1, 10, 1, 0), true),
+            UsPhase::Extended
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 1, 10, 1, 1), true),
+            UsPhase::Closed
+        );
+
+        // 週末行事曆：台股週六/週日 10:00 CST、美股週六/週日 12:00 ET 皆為休市
+        assert!(!current_market_status_at(utc(2026, 4, 11, 2, 0), true).tw_open);
+        assert!(!current_market_status_at(utc(2026, 4, 12, 2, 0), true).tw_open);
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 11, 16, 0), true),
+            UsPhase::Closed
+        );
+        assert_eq!(
+            calendar_us_phase_at(utc(2026, 4, 12, 16, 0), true),
+            UsPhase::Closed
+        );
+    }
+
+    #[test]
+    fn fx_winter_est_and_dst_transition_sunday_boundaries() {
+        // 冬令 EST (UTC-5): 2026-01-09 週五 22:00 UTC 收盤；2026-01-11 週日 22:00 UTC 開盤
+        assert!(is_fx_market_open_at(utc(2026, 1, 9, 21, 59)));
+        assert!(!is_fx_market_open_at(utc(2026, 1, 9, 22, 0)));
+        assert!(!is_fx_market_open_at(utc(2026, 1, 11, 21, 59)));
+        assert!(is_fx_market_open_at(utc(2026, 1, 11, 22, 0)));
+
+        // 春季切換週日 (2025-03-09): 07:00 UTC 起進入 EDT (UTC-4)，故 17:00 EDT = 21:00 UTC
+        assert!(!is_fx_market_open_at(utc(2025, 3, 9, 20, 59)));
+        assert!(is_fx_market_open_at(utc(2025, 3, 9, 21, 0)));
+
+        // 秋季切換週日 (2025-11-02): 06:00 UTC 起切回 EST (UTC-5)，故 17:00 EST = 22:00 UTC
+        assert!(!is_fx_market_open_at(utc(2025, 11, 2, 21, 59)));
+        assert!(is_fx_market_open_at(utc(2025, 11, 2, 22, 0)));
+    }
+
+    #[test]
+    fn period_trusted_4h_boundary_and_fallback_period_recovery() {
+        let tp = TradingPeriod {
+            reg_start: 1_700_000_000,
+            reg_end: 1_700_016_200,
+            ..TradingPeriod::default()
+        };
+        // fetched_at_ts == None 時，於 reg_end + 4 小時內仍受信任，超過即失效
+        assert!(is_period_trusted(tp, None, tp.reg_end + 4 * 3600));
+        assert!(!is_period_trusted(tp, None, tp.reg_end + 4 * 3600 + 1));
+        assert!(!is_period_trusted(
+            TradingPeriod {
+                reg_start: 0,
+                reg_end: 100,
+                ..TradingPeriod::default()
+            },
+            None,
+            50
+        ));
+        assert!(!is_period_trusted(
+            TradingPeriod {
+                reg_start: 200,
+                reg_end: 100,
+                ..TradingPeriod::default()
+            },
+            None,
+            150
+        ));
+
+        // 週三台股盤中 10:00 CST (2026-04-08 02:00 UTC)：快照已過期，但 fallback_period
+        // 剛結束於 2 小時前（reg_end + 4h 內仍受信任）且顯示休市，應優先採用 fallback_period
+        let tw_check_time = utc(2026, 4, 8, 2, 0);
+        let stale_snap_tp = TradingPeriod {
+            reg_start: tw_check_time.timestamp() - 200_000,
+            reg_end: tw_check_time.timestamp() - 180_000,
+            ..TradingPeriod::default()
+        };
+        let fallback_closed_tp = TradingPeriod {
+            reg_start: tw_check_time.timestamp() - 7200 - 16_200,
+            reg_end: tw_check_time.timestamp() - 7200,
+            ..TradingPeriod::default()
+        };
+        let stale_snap = MarketPeriodSnapshot {
+            tw: Some(stale_snap_tp),
+            tw_fetched_utc: Some(tw_check_time.timestamp() - 13 * 3600),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_market_phase_with_fallback(
+                Market::Tw,
+                stale_snap,
+                Some(fallback_closed_tp),
+                false,
+                tw_check_time,
+            ),
+            MarketPhase::Closed
+        );
+    }
+
+    #[test]
+    fn early_close_date_weekend_dec24_and_nov30_boundary() {
+        let d = |y, m, day| chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        // 12/24 落在週六或週日時非半日市
+        assert!(!is_us_early_close_date(d(2022, 12, 24)));
+        assert!(!is_us_early_close_date(d(2023, 12, 24)));
+        // 11/30 即使是週五也不是 11 月第 4 個週五（23..=29 邊界）
+        assert!(!is_us_early_close_date(d(2029, 11, 30)));
+        assert!(is_us_early_close_date(d(2029, 11, 23)));
+        assert!(!is_us_early_close_date(d(2026, 11, 20)));
+    }
 }

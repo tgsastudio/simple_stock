@@ -579,9 +579,203 @@ fn remap_fx_hit_rects_indices_swaps_fx_targets_only() {
 }
 
 #[test]
+fn should_show_bottom_bar_truth_table() {
+    assert!(should_show_bottom_bar(ViewMode::Standard, false, false));
+    assert!(should_show_bottom_bar(ViewMode::Standard, true, false));
+    assert!(should_show_bottom_bar(ViewMode::Standard, false, true));
+    assert!(should_show_bottom_bar(ViewMode::Standard, true, true));
+
+    assert!(!should_show_bottom_bar(
+        ViewMode::FloatingWidget,
+        false,
+        false
+    ));
+    assert!(should_show_bottom_bar(
+        ViewMode::FloatingWidget,
+        true,
+        false
+    ));
+    assert!(should_show_bottom_bar(
+        ViewMode::FloatingWidget,
+        false,
+        true
+    ));
+    assert!(should_show_bottom_bar(ViewMode::FloatingWidget, true, true));
+}
+
+#[test]
+fn remap_hit_rects_indices_multi_item_shift_0_to_3_and_3_to_0() {
+    let dummy_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 40,
+    };
+    let make_stock_hits = |indices: &[usize]| -> Vec<HitRect> {
+        let mut out = Vec::new();
+        for &i in indices {
+            out.push(HitRect {
+                rect: dummy_rect,
+                target: HitTarget::StockCard(i),
+            });
+            out.push(HitRect {
+                rect: dummy_rect,
+                target: HitTarget::DragHandle(i),
+            });
+            out.push(HitRect {
+                rect: dummy_rect,
+                target: HitTarget::OpenQuote(i),
+            });
+            out.push(HitRect {
+                rect: dummy_rect,
+                target: HitTarget::EditPos(i),
+            });
+        }
+        out.push(HitRect {
+            rect: dummy_rect,
+            target: HitTarget::Refresh,
+        });
+        out
+    };
+
+    // 1) 將第 0 項拖移至第 3 項位置：old_visible=[0,1,2,3] -> new_visible=[1,2,3,0]
+    let mut hits_fwd = make_stock_hits(&[0, 1, 2, 3]);
+    remap_hit_rects_indices(&mut hits_fwd, &[0, 1, 2, 3], &[1, 2, 3, 0]);
+    let targets_fwd: Vec<HitTarget> = hits_fwd.into_iter().map(|h| h.target).collect();
+    assert_eq!(
+        targets_fwd,
+        vec![
+            HitTarget::StockCard(1),
+            HitTarget::DragHandle(1),
+            HitTarget::OpenQuote(1),
+            HitTarget::EditPos(1),
+            HitTarget::StockCard(2),
+            HitTarget::DragHandle(2),
+            HitTarget::OpenQuote(2),
+            HitTarget::EditPos(2),
+            HitTarget::StockCard(3),
+            HitTarget::DragHandle(3),
+            HitTarget::OpenQuote(3),
+            HitTarget::EditPos(3),
+            HitTarget::StockCard(0),
+            HitTarget::DragHandle(0),
+            HitTarget::OpenQuote(0),
+            HitTarget::EditPos(0),
+            HitTarget::Refresh,
+        ]
+    );
+
+    // 2) 將第 3 項拖移至第 0 項位置：old_visible=[0,1,2,3] -> new_visible=[3,0,1,2]
+    let mut hits_bwd = make_stock_hits(&[0, 1, 2, 3]);
+    remap_hit_rects_indices(&mut hits_bwd, &[0, 1, 2, 3], &[3, 0, 1, 2]);
+    let targets_bwd: Vec<HitTarget> = hits_bwd.into_iter().map(|h| h.target).collect();
+    assert_eq!(
+        targets_bwd,
+        vec![
+            HitTarget::StockCard(3),
+            HitTarget::DragHandle(3),
+            HitTarget::OpenQuote(3),
+            HitTarget::EditPos(3),
+            HitTarget::StockCard(0),
+            HitTarget::DragHandle(0),
+            HitTarget::OpenQuote(0),
+            HitTarget::EditPos(0),
+            HitTarget::StockCard(1),
+            HitTarget::DragHandle(1),
+            HitTarget::OpenQuote(1),
+            HitTarget::EditPos(1),
+            HitTarget::StockCard(2),
+            HitTarget::DragHandle(2),
+            HitTarget::OpenQuote(2),
+            HitTarget::EditPos(2),
+            HitTarget::Refresh,
+        ]
+    );
+
+    // 3) 跨市場混排清單拖移（非當前市場項目夾雜於 idx=1, 3）：old=[0,2,4,5] -> new=[2,4,5,0]
+    let mut hits_mixed = make_stock_hits(&[0, 2, 4, 5]);
+    remap_hit_rects_indices(&mut hits_mixed, &[0, 2, 4, 5], &[2, 4, 5, 0]);
+    let targets_mixed: Vec<HitTarget> = hits_mixed.into_iter().map(|h| h.target).collect();
+    assert_eq!(
+        targets_mixed,
+        vec![
+            HitTarget::StockCard(2),
+            HitTarget::DragHandle(2),
+            HitTarget::OpenQuote(2),
+            HitTarget::EditPos(2),
+            HitTarget::StockCard(4),
+            HitTarget::DragHandle(4),
+            HitTarget::OpenQuote(4),
+            HitTarget::EditPos(4),
+            HitTarget::StockCard(5),
+            HitTarget::DragHandle(5),
+            HitTarget::OpenQuote(5),
+            HitTarget::EditPos(5),
+            HitTarget::StockCard(0),
+            HitTarget::DragHandle(0),
+            HitTarget::OpenQuote(0),
+            HitTarget::EditPos(0),
+            HitTarget::Refresh,
+        ]
+    );
+
+    // 4) 匯率清單 4 項移位（0->3 與 3->0）
+    let mut fx_hits = vec![
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxCard(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxDragHandle(0),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxCard(1),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxCard(2),
+        },
+        HitRect {
+            rect: dummy_rect,
+            target: HitTarget::FxCard(3),
+        },
+    ];
+    remap_fx_hit_rects_indices(&mut fx_hits, &[0, 1, 2, 3], &[1, 2, 3, 0]);
+    assert_eq!(
+        fx_hits.iter().map(|h| h.target).collect::<Vec<_>>(),
+        vec![
+            HitTarget::FxCard(1),
+            HitTarget::FxDragHandle(1),
+            HitTarget::FxCard(2),
+            HitTarget::FxCard(3),
+            HitTarget::FxCard(0),
+        ]
+    );
+    remap_fx_hit_rects_indices(&mut fx_hits, &[0, 1, 2, 3], &[3, 0, 1, 2]);
+    assert_eq!(
+        fx_hits.iter().map(|h| h.target).collect::<Vec<_>>(),
+        vec![
+            HitTarget::FxCard(0),
+            HitTarget::FxDragHandle(0),
+            HitTarget::FxCard(1),
+            HitTarget::FxCard(2),
+            HitTarget::FxCard(3),
+        ]
+    );
+}
+
+#[test]
 fn main_window_narrow_layouts_fit_across_dpi_and_langs() {
+    use crate::config::RefreshMode;
     use crate::win32_util::price_change_sign;
     use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC};
+
+    let currencies = [
+        "TWD", "USD", "JPY", "CNY", "EUR", "HKD", "GBP", "KRW", "AUD", "CAD", "SGD", "CHF", "THB",
+        "VND", "MYR", "NZD",
+    ];
 
     unsafe {
         let screen_dc = GetDC(ptr::null_mut());
@@ -597,7 +791,7 @@ fn main_window_narrow_layouts_fit_across_dpi_and_langs() {
             for &lang in &langs {
                 let mut fonts = FontSet::new(dpi, lang);
 
-                // 1. 頂部刷新按鈕（btn_top_refresh，寬度 sc(22)，兩模式共用）
+                // 1. 頂部刷新按鈕（btn_top_refresh，寬度 sc(22)，兩模式共用）與標題剩餘寬度
                 let refresh_lbl = lang.btn_top_refresh();
                 let refresh_w = measure_text_width_gdi(dc, refresh_lbl, fonts.small);
                 let refresh_avail = sc(22) - sc(2);
@@ -605,12 +799,30 @@ fn main_window_narrow_layouts_fit_across_dpi_and_langs() {
                     refresh_w > 0 && refresh_w <= refresh_avail,
                     "btn_top_refresh '{refresh_lbl}' overflow @ {dpi}dpi {lang:?}: {refresh_w} > {refresh_avail}"
                 );
+                let pad = sc(10);
+                let gap4 = sc(4);
+                let full_title_w = measure_text_width_gdi(dc, "Stock TW", fonts.title);
+                // Floating 260px: Close(22) + Set(32) + Add(22) + Ref(22) + Std(34) + Float(36) + 6*gap4
+                let float_btns_w = sc(22) + sc(32) + sc(22) + sc(22) + sc(34) + sc(36) + gap4 * 6;
+                let float_title_right = (sc(260) - pad - float_btns_w - gap4).max(pad);
+                assert!(
+                    float_title_right - pad >= sc(40),
+                    "Floating260 title_avail too narrow @ {dpi}dpi {lang:?}: {}",
+                    float_title_right - pad
+                );
+                // Standard 300px: Set(32) + Add(22) + Ref(22) + Pin(28) + Std(34) + Float(36) + 6*gap4
+                let std_btns_w = sc(32) + sc(22) + sc(22) + sc(28) + sc(34) + sc(36) + gap4 * 6;
+                let std_title_right = (sc(300) - pad - std_btns_w - gap4).max(pad);
+                assert!(
+                    std_title_right - pad >= full_title_w,
+                    "Standard300 title_avail ({}) < 'Stock TW' ({full_title_w}) @ {dpi}dpi {lang:?}",
+                    std_title_right - pad
+                );
 
-                // 2. 篩選分頁文字（filter_tw / filter_us / filter_fx）於浮動 260px 與標準 300px
+                // 2. 篩選分頁文字（filter_tw / filter_us / filter_fx）+ 右側大盤開關，於浮動 260px 與標準 300px
                 for (mode_name, win_w, base_tab_px) in
                     [("Floating260", 260, 42), ("Standard300", 300, 48)]
                 {
-                    let pad = sc(10);
                     let bar_right = sc(win_w) - pad;
                     let mut fx = pad;
                     let base_tab_w = sc(base_tab_px);
@@ -647,13 +859,114 @@ fn main_window_narrow_layouts_fit_across_dpi_and_langs() {
                         "{mode_name} filter tabs exceed window width @ {dpi}dpi {lang:?}: {} > {bar_right}",
                         fx - sc(4)
                     );
+
+                    // 大盤指數開關（與分頁列同列右側）不可隱藏亦不可重疊
+                    let min_left = fx + sc(4);
+                    let toggle_lbl_w =
+                        measure_text_width_gdi(dc, lang.toggle_market_indices(), fonts.xs);
+                    let toggle_left = bar_right - sc(3) - sc(24) - sc(4) - toggle_lbl_w - sc(3);
+                    assert!(
+                        toggle_left > min_left,
+                        "{mode_name} indices toggle hidden/overlaps tabs @ {dpi}dpi {lang:?}: toggle_left={toggle_left} <= min_left={min_left}"
+                    );
+                }
+
+                // 2.5 總收益摘要列（label_total_pnl + 金額）與底部狀態列（狀態文案 / 錯誤入口 / hint_keyboard）
+                for (mode_name, win_w) in [("Floating260", 260), ("Standard300", 300)] {
+                    let sum_avail_w = sc(win_w) - pad * 2 - sc(16);
+                    for (market, cur_code, dec, profit, pct) in [
+                        (Market::Tw, "TWD", 0, 12_345_678.0, 123.45),
+                        (Market::Us, "USD", 2, -12_345_678.0, -45.67),
+                    ] {
+                        let sign = price_change_sign(profit);
+                        let p = norm_zero_pct(pct);
+                        let summary_txt = format!(
+                            "{}  |  {cur_code} {sign}{} ({sign}{p:.2}%)",
+                            lang.label_total_pnl(),
+                            format_number(profit, dec)
+                        );
+                        let fits_normal = measure_text_width_gdi(dc, &summary_txt, fonts.small)
+                            <= sum_avail_w
+                            || measure_text_width_gdi(dc, &summary_txt, fonts.xs) <= sum_avail_w;
+                        let draw_txt = if fits_normal {
+                            summary_txt
+                        } else {
+                            format!(
+                                "{}  |  {cur_code} {sign}{} ({sign}{p:.2}%)",
+                                lang.label_total_pnl(),
+                                format_compact_amount(profit, lang)
+                            )
+                        };
+                        let sum_w = measure_text_width_gdi(dc, &draw_txt, fonts.xs);
+                        assert!(
+                            sum_w <= sum_avail_w,
+                            "{mode_name} summary bar ({market:?}) '{draw_txt}' overflow @ {dpi}dpi {lang:?}: {sum_w} > {sum_avail_w}"
+                        );
+                    }
+
+                    // 底部狀態列（對應所有 RefreshMode 右側標籤保留寬度）
+                    for rm in RefreshMode::all() {
+                        let refresh_txt = lang.refresh_label(rm);
+                        let rw = measure_text_width_gdi(dc, refresh_txt, fonts.small).min(sc(120));
+                        let right_left = (sc(win_w) - pad - rw - sc(2)).max(pad);
+                        let left_avail = (right_left - sc(8) - pad).max(0);
+                        assert!(
+                            left_avail >= sc(100),
+                            "{mode_name} status left_avail too narrow ({left_avail}) for {rm:?} @ {dpi}dpi {lang:?}"
+                        );
+
+                        let updated_sample = format!("{} 12:34:56", lang.status_updated());
+                        for st_txt in [
+                            lang.status_init(),
+                            lang.status_updating(),
+                            updated_sample.as_str(),
+                            lang.status_idle_closed(),
+                        ] {
+                            let fits = measure_text_width_gdi(dc, st_txt, fonts.small)
+                                <= left_avail
+                                || measure_text_width_gdi(dc, st_txt, fonts.xs) <= left_avail;
+                            assert!(
+                                fits,
+                                "{mode_name} status '{st_txt}' overflow @ {dpi}dpi {lang:?} ({rm:?}): avail={left_avail}"
+                            );
+                        }
+
+                        let err_prefix = format!("⚠ [{}]", lang.hint_view_error());
+                        let err_prefix_w = measure_text_width_gdi(dc, &err_prefix, fonts.small);
+                        assert!(
+                            err_prefix_w <= left_avail,
+                            "{mode_name} error entry prefix '{err_prefix}' overflow @ {dpi}dpi {lang:?}: {err_prefix_w} > {left_avail}"
+                        );
+                    }
+                }
+
+                // Standard 預設寬度 (480px) 底部狀態列：hint_keyboard 與 status_config_readonly 須完整容納
+                {
+                    let rw_max = RefreshMode::all()
+                        .into_iter()
+                        .map(|rm| {
+                            measure_text_width_gdi(dc, lang.refresh_label(rm), fonts.small)
+                                .min(sc(120))
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let std480_left_avail =
+                        ((sc(480) - pad - rw_max - sc(2)).max(pad) - sc(8) - pad).max(0);
+                    for txt in [lang.hint_keyboard(), lang.status_config_readonly()] {
+                        let fits = measure_text_width_gdi(dc, txt, fonts.small)
+                            <= std480_left_avail
+                            || measure_text_width_gdi(dc, txt, fonts.xs) <= std480_left_avail;
+                        assert!(
+                            fits,
+                            "Standard480 '{txt}' overflow @ {dpi}dpi {lang:?}: avail={std480_left_avail}"
+                        );
+                    }
                 }
 
                 // 3. 窄寬度（260px 浮動最小寬 / 300px 標準最小寬，含捲軸保留 sc(8)）卡片第 3 列大額損益與虧損警示膠囊
                 for (mode_name, win_w, allow_drag) in
                     [("Floating260", 260, false), ("Standard300", 300, true)]
                 {
-                    let pad = sc(10);
                     let sb_reserve = sc(8);
                     let card_left = pad;
                     let card_right = sc(win_w) - pad - sb_reserve;
@@ -744,6 +1057,57 @@ fn main_window_narrow_layouts_fit_across_dpi_and_langs() {
                             "{mode_name} {case_name} hold_avail crushed @ {dpi}dpi {lang:?}: {hold_avail} < {min_hold_w}"
                         );
                     }
+
+                    // 4. 匯率卡片窄寬版面（代碼、匯率、漲跌與最長貨幣對名稱保留區）
+                    let is_compact = !allow_drag;
+                    let sx = lx + if is_compact { 0 } else { sc(30) };
+                    let rate_min_left = (sx + sc(58)).min(right_pad);
+                    let max_rate_w = (right_pad - rate_min_left).max(0);
+                    let rate_str = "32.5000";
+                    let rate_w = measure_text_width_gdi(dc, rate_str, fonts.price).min(max_rate_w);
+                    let rate_left = (right_pad - rate_w).max(rate_min_left);
+                    let code_avail = (rate_left - sc(8) - sx).max(0);
+                    let sample_code = "USD/TWD";
+                    assert!(
+                        measure_text_width_gdi(dc, sample_code, fonts.name) <= code_avail,
+                        "{mode_name} FX code '{sample_code}' clipped @ {dpi}dpi {lang:?}: avail={code_avail}"
+                    );
+
+                    let chg_str = if is_compact {
+                        "+0.31%"
+                    } else {
+                        "+0.1234 (+0.31%)"
+                    };
+                    let max_chg_w = ((card_right - card_left) * 55 / 100).max(sc(48));
+                    let chg_fits = measure_text_width_gdi(dc, chg_str, fonts.small) <= max_chg_w
+                        || measure_text_width_gdi(dc, chg_str, fonts.xs) <= max_chg_w;
+                    assert!(
+                        chg_fits,
+                        "{mode_name} FX change '{chg_str}' overflow @ {dpi}dpi {lang:?}: max={max_chg_w}"
+                    );
+                    let chg_w = if measure_text_width_gdi(dc, chg_str, fonts.small) <= max_chg_w {
+                        measure_text_width_gdi(dc, chg_str, fonts.small)
+                    } else {
+                        measure_text_width_gdi(dc, chg_str, fonts.xs).min(max_chg_w)
+                    };
+                    let name_right = (right_pad - chg_w - sc(8)).max(lx + sc(30));
+                    assert!(
+                        name_right - lx >= sc(52),
+                        "{mode_name} FX pair_name avail too narrow @ {dpi}dpi {lang:?}: {}",
+                        name_right - lx
+                    );
+                    // 驗證最長貨幣對名稱於標準預設寬 (480px) 可完整呈現
+                    let longest_pair = currencies
+                        .iter()
+                        .flat_map(|&b| currencies.iter().map(move |&q| lang.fx_pair_name(b, q)))
+                        .max_by_key(|s| measure_text_width_gdi(dc, s, fonts.small))
+                        .unwrap();
+                    let std480_fx_name_avail = sc(480) - pad * 2 - sc(8) - sc(42) - chg_w - sc(8);
+                    assert!(
+                        measure_text_width_gdi(dc, &longest_pair, fonts.small)
+                            <= std480_fx_name_avail,
+                        "Standard480 FX longest pair '{longest_pair}' clipped @ {dpi}dpi {lang:?}: avail={std480_fx_name_avail}"
+                    );
                 }
 
                 fonts.destroy();

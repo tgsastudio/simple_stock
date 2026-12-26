@@ -54,9 +54,10 @@ fn wake_existing_window() {
     }
 }
 
-/// 建立本機具名 Mutex，供單一執行個體檢查與 Inno Setup 安裝程式透過 Restart Manager 偵測升級。
-/// 若已有執行中的實例，會喚醒原本的主視窗並回傳 `None` 結束本次重複啟動。
-fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+fn acquire_named_single_instance(
+    mutex_name: &str,
+    wake_on_conflict: bool,
+) -> Option<SingleInstanceGuard> {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
     };
@@ -70,23 +71,31 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         ) -> HANDLE;
     }
 
-    let name = win32_util::to_wide("Local\\simple_stock_app_mutex");
+    let name = win32_util::to_wide(mutex_name);
     unsafe {
         let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
         let err = GetLastError();
         if handle.is_null() {
-            if err == ERROR_ACCESS_DENIED {
+            if err == ERROR_ACCESS_DENIED && wake_on_conflict {
                 wake_existing_window();
             }
             return None;
         }
         let guard = SingleInstanceGuard(handle);
         if err == ERROR_ALREADY_EXISTS {
-            wake_existing_window();
+            if wake_on_conflict {
+                wake_existing_window();
+            }
             return None;
         }
         Some(guard)
     }
+}
+
+/// 建立本機具名 Mutex，供單一執行個體檢查與 Inno Setup 安裝程式透過 Restart Manager 偵測升級。
+/// 若已有執行中的實例，會喚醒原本的主視窗並回傳 `None` 結束本次重複啟動。
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    acquire_named_single_instance("Local\\simple_stock_app_mutex", true)
 }
 
 #[cfg(target_os = "windows")]
@@ -108,4 +117,27 @@ fn main() {
         return;
     };
     ui_win32::run_win32_app();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_single_instance_mutex_exclusivity_and_reacquire_after_drop() {
+        let mutex_name = format!("Local\\simple_stock_unit_test_mutex_{}", std::process::id());
+        let first = acquire_named_single_instance(&mutex_name, false);
+        assert!(first.is_some(), "first mutex acquisition should succeed");
+
+        let second = acquire_named_single_instance(&mutex_name, false);
+        assert!(
+            second.is_none(),
+            "second acquisition while held should return None"
+        );
+
+        drop(first);
+
+        let third = acquire_named_single_instance(&mutex_name, false);
+        assert!(third.is_some(), "re-acquisition after Drop should succeed");
+    }
 }

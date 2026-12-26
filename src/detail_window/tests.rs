@@ -1266,3 +1266,212 @@ fn active_pos_edit_guard_enforces_mutual_exclusion_and_cleans_stale_hwnds() {
         DestroyWindow(w2);
     }
 }
+
+#[test]
+fn draw_kv_rows_3col_prioritizes_value_and_records_ellipsis_tooltip() {
+    unsafe {
+        let screen_dc = GetDC(ptr::null_mut());
+        let dc = CreateCompatibleDC(screen_dc);
+        for &lang in &[Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
+            for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
+                let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+                let fonts = DetailFonts::new(dpi, lang);
+
+                // 較窄的 3 欄卡片（寬度 340px -> 每欄 ~94px），強制觸發標籤縮略並驗證數值優先權與 tooltip
+                let narrow_card = RECT {
+                    left: 0,
+                    top: 0,
+                    right: sc(340),
+                    bottom: sc(104),
+                };
+                let lbl_gap = sc(6);
+                let cell_w = ((narrow_card.right - narrow_card.left) - sc(28) - sc(20)) / 3;
+                let val_str = "42,589.12".to_string();
+                let v_std_w = measure_text_width_gdi(dc, &val_str, fonts.body_bold);
+                let v_min_w = measure_text_width_gdi(dc, &val_str, fonts.badge);
+                let prev_lbl = lang.lbl_prev_close_price();
+                let raw_lbl_w = measure_text_width_gdi(dc, prev_lbl, fonts.small) + lbl_gap;
+                let (actual_lbl_w, lbl_draw_w, val_avail_w) =
+                    allocate_kv_cell_widths(cell_w, raw_lbl_w, v_std_w, v_min_w, sc(38), lbl_gap);
+                assert!(actual_lbl_w >= lbl_draw_w);
+                assert!(
+                    val_avail_w >= v_min_w.min(cell_w - sc(38).min((cell_w * 45) / 100)),
+                    "lang={lang:?} dpi={dpi}: 3col val_avail_w ({val_avail_w}) < protected floor"
+                );
+
+                let rows = [
+                    (
+                        KvCell::new(lang.lbl_open_price(), "42,589.12".to_string(), 0),
+                        KvCell::new(lang.lbl_high_price(), "42,710.50".to_string(), 0),
+                        KvCell::new(lang.volume(), "3.21B".to_string(), 0),
+                    ),
+                    (
+                        KvCell::new(prev_lbl, val_str.clone(), 0),
+                        KvCell::new(lang.lbl_low_price(), "42,350.00".to_string(), 0),
+                        KvCell::new(lang.lbl_amplitude(), "0.85%".to_string(), 0),
+                    ),
+                ];
+                let mut tooltips = Vec::new();
+                draw_kv_rows_3col(dc, &narrow_card, sc(44), &rows, &fonts, 0, &mut tooltips);
+                if actual_lbl_w < raw_lbl_w {
+                    assert!(
+                        tooltips
+                            .iter()
+                            .any(|t| t.text.contains(prev_lbl) && t.text.contains(&val_str)),
+                        "lang={lang:?} dpi={dpi}: expected 3col tooltip containing '{prev_lbl}' and '{val_str}', got {:?}",
+                        tooltips.iter().map(|t| &t.text).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        DeleteDC(dc);
+        ReleaseDC(ptr::null_mut(), screen_dc);
+    }
+}
+
+#[test]
+fn crosshair_readout_closed_tag_and_chart_labels_fit_560px_across_dpi_and_langs() {
+    unsafe {
+        let screen_dc = GetDC(ptr::null_mut());
+        let dc = CreateCompatibleDC(screen_dc);
+        let langs = [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja];
+        let dpis = [96u32, 120, 144, 168, 192, 240, 288];
+
+        for &dpi in &dpis {
+            let sc = |px: i32| ((px as f32) * (dpi as f32) / 96.0).round() as i32;
+            let min_win_w = sc(560);
+            let pad = sc(14);
+            let gap = sc(10);
+            let half_w = (min_win_w - pad * 2 - gap) / 2;
+            let readout_avail = min_win_w - pad * 2 - sc(24);
+            let plot_avail_min = sc(400);
+
+            for &lang in &langs {
+                let fonts = DetailFonts::new(dpi, lang);
+
+                // 1) 十字準線查價列 (crosshair_price / crosshair_change / crosshair_vol) 於 560px
+                let readout_msg = format!(
+                    "10:30   {} 12,345.67   {} +123.45 (+1.01%)   {} {}",
+                    lang.crosshair_price(),
+                    lang.crosshair_change(),
+                    lang.crosshair_vol(),
+                    format_compact_volume(123_456_789, lang)
+                );
+                let fits_readout = measure_text_width_gdi(dc, &readout_msg, fonts.small_bold)
+                    <= readout_avail
+                    || measure_text_width_gdi(dc, &readout_msg, fonts.badge) <= readout_avail;
+                assert!(
+                    fits_readout,
+                    "dpi={dpi} lang={lang:?}: crosshair readout '{readout_msg}' overflows {readout_avail}"
+                );
+
+                // 2) 收盤標題 + 交易日標籤 ("12/14") 並排寬度
+                let title_avail = half_w - sc(28);
+                let closed_title = lang.detail_market_card_closed();
+                let title_w = measure_text_width_gdi(dc, closed_title, fonts.card_title);
+                let tag_txt = lang.detail_trading_day_tag("12/14");
+                let tag_avail = title_avail - title_w - sc(8);
+                assert!(
+                    tag_avail > 0,
+                    "dpi={dpi} lang={lang:?}: no room for trading day tag after '{closed_title}'"
+                );
+                let tag_fits = measure_text_width_gdi(dc, &tag_txt, fonts.small) <= tag_avail
+                    || measure_text_width_gdi(dc, &tag_txt, fonts.badge) <= tag_avail;
+                assert!(
+                    tag_fits,
+                    "dpi={dpi} lang={lang:?}: closed tag '{tag_txt}' overflows tag_avail={tag_avail}"
+                );
+
+                // 3) 走勢圖昨收虛線標籤 (chart_prev_close)、載入中 (chart_loading) 與無資料 (chart_no_data)
+                let prev_lbl = format!("{} 12,345.67", lang.chart_prev_close());
+                let prev_w = measure_text_width_gdi(dc, &prev_lbl, fonts.small);
+                assert!(
+                    prev_w + sc(6) <= plot_avail_min - sc(8),
+                    "dpi={dpi} lang={lang:?}: chart_prev_close '{prev_lbl}' overflows"
+                );
+                assert!(
+                    measure_text_width_gdi(dc, lang.chart_loading(), fonts.small) <= readout_avail
+                        && measure_text_width_gdi(dc, lang.chart_loading(), fonts.body)
+                            <= plot_avail_min,
+                    "dpi={dpi} lang={lang:?}: chart_loading overflows"
+                );
+                assert!(
+                    measure_text_width_gdi(dc, lang.chart_no_data(), fonts.body) <= plot_avail_min,
+                    "dpi={dpi} lang={lang:?}: chart_no_data overflows"
+                );
+            }
+        }
+        DeleteDC(dc);
+        ReleaseDC(ptr::null_mut(), screen_dc);
+    }
+}
+
+#[test]
+fn map_chart_point_at_pos_filters_nan_and_bounds() {
+    let t0 = DateTime::parse_from_rfc3339("2026-06-15T09:00:00+08:00")
+        .unwrap()
+        .timestamp();
+    let t1 = t0 + 30 * 60;
+    let t2 = t0 + 60 * 60;
+    let t_end = DateTime::parse_from_rfc3339("2026-06-15T13:30:00+08:00")
+        .unwrap()
+        .timestamp();
+    let pts = vec![
+        crate::quote::IntradayPoint {
+            ts: t0,
+            price: 100.0,
+            volume: 10,
+        },
+        crate::quote::IntradayPoint {
+            ts: t1,
+            price: f64::NAN,
+            volume: 20,
+        },
+        crate::quote::IntradayPoint {
+            ts: t2,
+            price: 102.0,
+            volume: 30,
+        },
+    ];
+    let chart = dummy_chart(
+        Market::Tw,
+        pts,
+        Some(TradingPeriod {
+            reg_start: t0,
+            reg_end: t_end,
+            ..Default::default()
+        }),
+    );
+    let plot_rect = RECT {
+        left: 0,
+        top: 10,
+        right: 540,
+        bottom: 200,
+    };
+
+    // 有效點位 (t0 位於 x=0, t2 位於 x=120) 可正確命中
+    assert_eq!(
+        map_chart_point_at_pos(&chart, Market::Tw, false, &plot_rect, 0, 50, 12),
+        Some(0)
+    );
+    assert_eq!(
+        map_chart_point_at_pos(&chart, Market::Tw, false, &plot_rect, 120, 50, 12),
+        Some(2)
+    );
+
+    // NaN 點位 (t1 位於 x=60) 必須被過濾為 None
+    assert_eq!(
+        map_chart_point_at_pos(&chart, Market::Tw, false, &plot_rect, 60, 50, 12),
+        None
+    );
+
+    // 超出 plot_rect 邊界回傳 None
+    assert_eq!(
+        map_chart_point_at_pos(&chart, Market::Tw, false, &plot_rect, 0, 5, 12),
+        None
+    );
+    assert_eq!(
+        map_chart_point_at_pos(&chart, Market::Tw, false, &plot_rect, 600, 50, 12),
+        None
+    );
+}

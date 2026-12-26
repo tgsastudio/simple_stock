@@ -54,17 +54,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
     CB_SETCURSEL, CBS_DROPDOWNLIST, CallWindowProcW, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
-    GetDlgCtrlID, GetDlgItem, GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW, IsWindow,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RemovePropW, SB_VERT, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND,
-    WM_KILLFOCUS, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_PAINT,
-    WM_SETFOCUS, WM_SETFONT, WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetPropW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW,
+    IsWindow, IsWindowVisible, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY,
+    LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SB_VERT, SW_HIDE,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENABLE,
+    WM_ERASEBKGND, WM_KILLFOCUS, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCPAINT, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_DLG_ASYNC: u32 = WM_APP + 10;
@@ -1018,3 +1018,34 @@ type SavePositionFn<'a> = RefCell<Box<dyn FnMut(f64, f64) -> SaveResult + 'a>>;
 type SaveItemFn<'a, T> = RefCell<Box<dyn FnMut(&T) -> SaveResult + 'a>>;
 type SearchRx = RefCell<Option<Receiver<Result<Vec<SearchResult>, QuoteError>>>>;
 type VerifyRx = RefCell<Option<Receiver<(StockItem, Result<String, QuoteError>)>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_clamped_scroll_layout_clamps_extreme_short_viewport() {
+        for &dpi in &[96u32, 144, 192, 240, 288] {
+            // 1) 充足高度：不壓縮，維持預設捲動區高度
+            let normal = compute_clamped_scroll_layout(dpi, 2000, 442, 180, 112, 24, 12, 27, 15);
+            assert_eq!(normal.scroll_h_l, 112);
+            assert_eq!(normal.btn_y_l, 180 + 112 + 12);
+            assert_eq!(normal.client_h_l, normal.btn_y_l + 27 + 15);
+
+            // 2) 極端超矮視窗（excess_px > avail_shrink）：捲動區安全夾至 min_scroll_h_l，且按鈕仍在客戶區內
+            let tiny = compute_clamped_scroll_layout(dpi, 180, 442, 180, 112, 24, 12, 27, 15);
+            assert_eq!(tiny.scroll_h_l, 24);
+            assert_eq!(tiny.btn_y_l, 180 + 24 + 12);
+            assert_eq!(tiny.client_h_l, tiny.btn_y_l + 27 + 15);
+            assert!(tiny.outer_h < normal.outer_h);
+
+            // 3) 臨界工作區：觸發部分壓縮時外框高度須 <= work_area_h - sc(dpi, 16)
+            let (_, full_h) = dlg_outer_size(dpi, 442, 180 + 112 + 12 + 27 + 15);
+            let tight_wa_h = full_h - sc(dpi, 10);
+            let tight =
+                compute_clamped_scroll_layout(dpi, tight_wa_h, 442, 180, 112, 24, 12, 27, 15);
+            assert!(tight.scroll_h_l >= 24 && tight.scroll_h_l < 112);
+            assert!(tight.outer_h <= tight_wa_h - sc(dpi, 16));
+        }
+    }
+}

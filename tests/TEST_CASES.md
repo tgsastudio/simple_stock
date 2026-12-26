@@ -6,7 +6,7 @@
 
 ## 一、自動化測試總覽與執行方式
 
-### 1. 單元測試（Rust Unit Tests — 涵蓋各核心模組離線測試，另含 2 項連網 `#[ignore]`）
+### 1. 單元測試（Rust Unit Tests — 共 177 項：175 項離線測試 + 2 項連網 `#[ignore]`）
 
 ```powershell
 # 執行前需將 cargo 與 MinGW-w64 加入 PATH
@@ -16,42 +16,22 @@ cargo test --offline -- --nocapture
 cargo test -- --ignored --nocapture
 ```
 
-| 模組 | 測試項目 / 涵蓋場景 | 測試名稱 |
-| :--- | :--- | :--- |
-| **設定與相容** (`src/config.rs`) | 舊版欄位相容（`Sidebar`→`Standard`、`All`→`TwOnly`、`Ko`→`En`）與負座標視窗位置保留 | `legacy_config_migration_and_negative_window_coords` |
-| | 股票名稱同步與顯示優先順序矩陣（空白補全、舊存檔英文升級中文、既有中文不覆蓋、離線退回代號、美股順序） | `stock_name_sync_and_display_priority_matrix` |
-| | 台美股同代碼隔離（`Tw:2330` ≠ `Us:2330`）、零股數／負數／零成本持倉邊界 | `stock_item_key_and_position_boundaries` |
-| | 持倉損益計算對 `NaN`、`Infinity`、零價與溢位之安全防護 | `stock_item_pnl_guards_non_finite_values` |
-| | 貨幣對（FX）合法性驗證、空白修剪與重複過濾 | `fx_pair_validation_and_sanitize` |
-| | 損壞設定檔自動備份且不覆蓋既有 `.bak` 檔案 | `backup_corrupted_file_preserves_existing_backups` |
-| **多國語系** (`src/i18n.rs`) | Windows LCID 映射繁中／簡中／日／英，未知語系預設英文 | `lcid_maps_supported_and_falls_back_to_english` |
-| | 舊版語系設定（`Ko`、`Es`）反序列化相容為英文 | `legacy_ko_es_config_deserializes_to_english` |
-| | 結構化錯誤 4 語系在地化且不外洩原始 URL | `structured_errors_localize_across_all_langs_without_leaking_urls` |
-| | 4 語系全 UI 文案方法非空窮舉檢核 | `all_ui_strings_non_empty_across_four_languages` |
-| **開休市邏輯** (`src/market_hours.rs`) | 台股／美股開休市時段邊界判斷 | `trading_period_boundaries` |
-| | 美股夏令時間（Spring Forward）邊界切換 | `dst_spring_forward_boundary` |
-| | 美股冬令時間（Fall Back）邊界切換 | `dst_fall_back_boundary` |
-| | 外匯 24/5 開休市時段判斷 | `fx_market_hours_24_5` |
-| | 過期交易區間退回日曆狀態判斷 | `stale_period_falls_back_to_calendar_status` |
-| **報價與搜尋** (`src/quote.rs`) | Yahoo 搜尋結果解析（`.TW`/`.TWO` 中文 `longname` 優先、`.HK`/`.TO` 過濾） | `test_parse_yahoo_search_quotes_tw_us_filtering` |
-| | 市場推測邏輯（`0050`、`00406A`、`NVDA`、`BRK.B`、空字串） | `test_guess_market_inputs` |
-| | 台股（Cnyes/TWSE）與美股（Yahoo）即時報價連線與損益計算 | `test_live_tw_and_us_quotes` |
-| | 匯率動態小數位格式化與漲跌顯示 | `test_fx_rate_formatting` |
-| **UI 與計算** (`src/ui_win32.rs` / `src/dialogs/` / `src/gdi_util.rs` / `src/detail_window.rs`) | 台股／美股總收益分開計算、零價／NaN 略過與 `-0.0` 正規化 | `test_market_total_pnl_separation_and_edge_cases` |
-| | 快速換匯試算匯率解析與無效輸入防護 | `test_fx_converter_rate_resolution_and_input_guards` |
-| | 4 語系 × 7 DPI（96–288）GDI 排版不跑版矩陣測試 | `new_strings_fit_across_dpi_and_langs` |
-| | 共用 `scale_px` 與 `BackBuffer` 雙緩衝生命週期 | `scale_px_handles_standard_and_high_dpi`、`back_buffer_reuses_same_size_and_cleans_up` |
-| **加密與安全** (`src/storage.rs` / `src/win32_util.rs`) | Windows DPAPI 加解密往返、密文不透光、瞬斷錯誤碼與寫入失敗暫存檔清理 | `test_dpapi_roundtrip_and_opacity`、`test_transient_win_io_error_codes`、`test_write_encrypted_cleans_up_temp_on_failure` |
-| | 外部連結白名單僅允許 `https://` 與 `ms-windows-store://` | `test_external_url_scheme_whitelist` |
-| **更新檢查** (`src/updater.rs`) | SemVer 版本比對與邊界案例 | `test_parse_semver_and_edge_cases` |
-| | GitHub Release JSON 多格式解析 | `test_parse_github_release_json_variants` |
-| | 自動檢查更新時間間隔規則 | `test_auto_update_interval_rule` |
-| | Store 模式環境變數切換測試 | `test_force_store_env_flag` |
-| | Store 套件環境偵測不閃退 | `test_store_package_detection_does_not_panic` |
-| **背景輪詢** (`src/worker.rs`) | 連線失敗指數退避上限與單調性 | `backoff_is_capped_and_monotonic` |
-| | 經過時間計算防下溢與 `None` 處理 | `elapsed_helpers_never_underflow_and_handle_none` |
-| | Watchlist Key 集合比對（忽略順序、持倉與名稱異動） | `key_sets_ignore_order_position_and_name_changes` |
-| | 初始完成狀態須依大盤開關要求大盤首次抓取完成 | `current_init_done_requires_indices_when_enabled` |
+| 模組 | 數量 | 涵蓋場景與關鍵測試 |
+| :--- | :---: | :--- |
+| **設定與相容** (`src/config.rs`) | 16 | 舊版相容（`Sidebar`→`Standard`、`All`→`TwOnly`、`Ko`/`Es`→`En`）、負座標保留、股票名稱同步與控制字元過濾、同代碼隔離、損益精確算式與非有限值防護、`FxPair` 驗證與去重、首次啟動與損壞舊 `config.json` 保留、損壞設定檔 `.bak` 備份與上限修剪、目錄衝突寫入保護、列舉輔助方法與 `show_market_indices` |
+| **多國語系** (`src/i18n.rs`) | 6 | Windows LCID 映射（繁中／簡中／日／英）、`resolve_lang`、`Ko`/`Es` 反序列化相容、全 12 種 `QuoteErrorKind`／4 種 `UpdateError`／8 種 `SaveError` 在地化且不外洩 URL、4 語系全 UI 靜態與帶參數格式化文案非空檢核 |
+| **開休市邏輯** (`src/market_hours.rs`) | 12 | 台股／美股開休市精確分鐘邊界（含週五盤後跨 UTC 週六與週末）、美股夏令／冬令切換、外匯夏令與冬令（EST）24/5 及 DST 週日邊界、過期區間 `reg_end + 4h` 門檻與 fallback 接管、週一假日探測新鮮度、正規交易秒數與半日市邊界 |
+| **報價與搜尋** (`src/quote.rs`) | 31 | Yahoo 搜尋解析與市場推測、盤前／盤後過夜價過濾、`parse_trading_period`、Cnyes 台美股（含美股半日市裁切與成交股數不乘 1000）與大盤指數分流／錯誤碼／降序分鐘線、MIS 即時報價（含 `rtcode` 錯誤與缺 `msgArray`）與大盤代碼大小寫相容、FX 匯率格式化與漲跌邊界、`ureq` 與本機 loopback 超時／斷線錯誤分類、回應大小上限、空清單指數錯誤定案；另含 2 項即時連網 `#[ignore]` |
+| **加密與安全** (`src/storage.rs`) | 8 | Windows DPAPI 加解密往返與密文不透光、空明文／損壞 payload 防護、覆寫既有檔案與唯讀覆寫失敗保留原檔及清理暫存檔、瞬斷錯誤碼重試（5/32/33）、`CreateDirFailed`/`WriteTempFailed`/相對路徑寫入 |
+| **Win32 工具** (`src/win32_util.rs`) | 8 | 外部連結僅允許 `https://` 與 `ms-windows-store://`、數字／股數／百分比格式化與 `-0.0` 正規化、4 語系大額／成交量簡寫、平盤門檻 `1e-6` 與跨層漲跌配色、GDI 文字量測與 `draw_text_fit` 自動縮字／截斷、`to_wide`/`rgb`/`monitor_work_area` |
+| **GDI 雙緩衝** (`src/gdi_util.rs`) | 3 | 共用 `scale_px` 標準／高 DPI 與負值縮放、`BackBuffer` 同尺寸複用、空 HDC／溢位安全失敗與 `Drop` 釋放 |
+| **更新檢查** (`src/updater.rs`) | 7 | SemVer 比對與降版邊界、GitHub Release JSON 解析（含大寫 `.EXE`、未受信任連結退回次一合法資產或 Releases 頁、空 tag）、自動檢查更新間隔、Store 套件偵測與強制旗標 |
+| **背景輪詢** (`src/worker.rs`) | 19 | 連線失敗指數退避上限、經過時間防下溢、Watchlist Key 集合比對與單市場增刪獨立重置、台／美／匯率結果分派（錯誤計數歸零與大盤期間回寫）、休市省電抑制與探測退避、手動模式切回 FX／開關大盤與強制刷新重設、跨分頁大盤切換完整場景矩陣、頻道斷線與空清單大盤錯誤 |
+| **表單驗證** (`src/dialogs/validation.rs`) | 5 | 股票代碼格式（TW/US 20/21 字元邊界、空白修整、符號限制）、選填非負小數嚴格解析（含 `"-0"`、`"10."`、`"1,,000"`）、成對持股驗證、新增對話框未儲存輸入偵測、編輯持股 Dirty 判斷 |
+| **對話框排版與互動** (`src/dialogs/mod.rs`, `settings.rs`, `msgbox.rs`, `add_stock.rs`, `edit_position.rs`, `fx.rs`) | 15 | 4 語系 × 7 DPI（96–288）文字與對話框工作區夾限（`NewStrings` 涵蓋設定／新增／匯率／換匯、`AddStock`、`ErrorDetail`、`AboutTab`、非關於分頁與長訊息 `MsgBox`）、極端短視窗捲動夾限、`WS_TABSTOP` 防回歸、`settings_is_dirty` 全欄位檢核、新增持股存檔失敗回滾與重複阻擋、清除持股與錯誤焦點保護、虧損警示百分比（`0..=100`）、高精確度均價、換匯 `1e15` 邊界／千分位游標保留與匯率對驗證 |
+| **詳情視窗** (`src/detail_window.rs`, `detail_window/tests.rs`) | 27 | 4 語系 × 7 DPI 頂部標頭／標籤／按鈕／時區／十字查價列／休市與日期標籤／無資料提示排版、台美股正規與盤前盤後時間軸、半日市與過期區間退回、鼠標查詢 `NaN` 與空白未來區過濾、極端視窗高度（280–900px / 288 DPI）防溢位、2 欄與 3 欄窄儲存格數值保護與 tooltip、MRU 上限 6 窗淘汰與模態保護、跨視窗編輯互斥鎖、指數唯讀標題與 3 欄卡片配置 |
+| **主視窗與計算** (`src/ui_win32/tests.rs`) | 19 | 台美股總收益獨立計算與 `-0.0`／非有限值防護、鍵盤焦點與分頁循環邊界、鍵盤提示與無持股摘要真值表、浮動模式底部列錯誤／唯讀顯示條件、拖曳重排多項目股票／FX `HitRect` 索引映射、DWM 負座標視窗定位與離屏夾限、防休眠真值表、`WorkerStatus`/`AppError` 狀態機轉換、存檔重試、清單底線夾限、窄寬（260/300px）× 4 語系 × 7 DPI 排版 |
+| **程式進入點** (`src/main.rs`) | 1 | 命名單一執行個體互斥鎖獨占、重複取得攔截與 `Drop` 釋放後可重新取得（另由 E2E 第 10 項驗證最小化 `SW_RESTORE` 喚醒） |
 
 ---
 
@@ -67,24 +47,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "tests\e2e_win32.ps1"
 | 編號 | 測試場景 | 預期結果 |
 | :---: | :--- | :--- |
 | **1** | 初次啟動與高 DPI 視窗尺寸 | 斷言預設為標準模式（非浮動）、視窗可視且客戶區寬高大於 0 |
-| **2** | 雙模式切換（標準 ↔ 浮動 ↔ 標準） | 浮動模式移除標題列邊框（`WS_CAPTION`），切回標準模式完整還原 |
+| **2** | 雙模式切換與 `WS_EX_LAYERED` 透明度 | 浮動模式移除標題列（`WS_CAPTION`）並套用透明（alpha < 255）；切回標準模式完整還原邊框與不透明（alpha = 255） |
 | **3** | 視窗置頂切換（Always on Top） | `頂` 按鈕可正常切換 `WS_EX_TOPMOST` 狀態（True ↔ False） |
 | **4** | 無效代碼阻擋與新增自選股 | 先輸入 `999999` 顯示查無此股錯誤並停留視窗，再輸入 `2454`、股數 `100`、成本 `1000` 成功存檔 |
 | **4b** | 重複加入阻擋與深色警示框版面 | 再次加入 `2454` 時跳出 `StockTW_MsgBoxDlg_v1`、按鈕／圖示不跑版、背景為深色、新增視窗維持開啟 |
 | **5** | 線上關鍵字搜尋與 `Esc` 關閉 | 搜尋 `MSFT` 回傳多筆結果，按 `Esc` 立即關閉對話框 |
-| **6** | 編輯持股、即時試算與落盤持久化 | 設定 `500` @ `900` 預覽顯示 `450,000`；儲存重開驗證 `#101` 為 `500`、`#102` 含 `900` |
-| **7** | 設定視窗四分頁、語系重繪與系統整合 | 四分頁切換與 5 語系選項正確；切為英文後重開標題為 `Settings`；切淺色主題；自動啟動寫入／移除；GitHub 更新檢查成功 |
+| **6** | 編輯持股驗證保留、試算與持久化 | 無效負數 `"-5"` 與單邊 `"100"/"0"` 跳出警示且視窗保持開啟並保留原輸入；設定 `500` @ `900` 預覽顯示 `450,000`；儲存重開驗證持久化 |
+| **7** | 設定四分頁、多語系、透明度與系統整合 | 四分頁切換與 5 語系選項正確；英文標題 `Settings`、日文控制項（`外観`/`更新`/`保存`）重繪正確；調整浮動透明度 75%；切淺色主題；自動啟動寫入／移除；GitHub 更新檢查成功 |
 | **7c** | 淺色主題自繪警示框版面與色彩 | 淺色模式下重複加入 `2454` 跳出 `StockTW_MsgBoxDlg_v1`，按鈕／圖示不跑版且背景為淺色 |
-| **8** | 市場分頁、捲動防誤觸與匯率工具 | 捲動後雙擊分頁不被卡片攔截；TW/US/FX 切換、同幣別防呆、成功新增 `GBP/JPY`、換匯試算與手動刷新正常 |
-| **8b** | 鍵盤導覽與個股詳情子視窗 | `↓` 選取卡片、`Enter` 開啟詳情子視窗、同檔再次開啟喚醒既有視窗不重複 |
+| **8** | 市場分頁、匯率增刪與換匯試算 | 捲動後雙擊分頁不被卡片攔截；TW/US/FX 切換、同幣別防呆、新增 `GBP/JPY` 後重開驗證重複阻擋、換匯試算驗證 `#604` 數值／`#606` 匯率狀態、右鍵刪除 `GBP/JPY`（先否保留、再是移除）與手動刷新無誤 |
+| **8b** | 詳情視窗單一喚醒、週期切換與多開 | `↓`+`Enter` 開啟詳情子視窗、同檔再次開啟喚醒同 HWND；點擊 `5m`/`10m` 切換藍色高亮與 `F5` 刷新；並開 3 檔不同個股驗證獨立 HWND／標題並依序關閉 |
 | **8b-sync** | 詳情子視窗編輯互斥與回寫同步 | 詳情內按 `E` 開編輯框時主視窗同檔按 `E` 受互斥保護僅維持 1 窗；於詳情存 `600` @ `850` 後關閉詳情，主視窗開啟驗證同步為 `600` / `850` |
 | **8b2** | 跨分頁大盤開關與唯讀走勢視窗 | 美股關大盤 → 切台股開大盤 → 台／美股大盤皆可開啟唯讀詳情視窗（忽略 `E` 編輯） |
-| **8c** | 未儲存變更提示與鍵盤刪除確認 | `E` 編輯修改後取消觸發 Dirty Guard；`Delete` 先取消保留、再確認刪除，重開確認原第 0 筆股票已移除 |
+| **8c** | Dirty Guard 雙選與鍵盤刪除確認 | `E` 修改 `"777"` 後取消：先選 `IDNO` 確認對話框保持開啟且保留 `"777"`，再選 `IDYES` 捨棄；`Delete` 先取消保留、再確認刪除並驗證第 0 筆移除 |
 | **9** | DPAPI 加密與資源上限檢核 | `config.dat` 具 `SSTK\x01` 標頭且無明文代號外洩；`Private RAM < 20 MB` |
-| **10** | DWM 負座標位置還原與單一執行個體 | 安全視窗高度移至 `(-7, 180)` 關閉重啟後精準還原（不誤夾為 0）；重複執行第 2 個實例自動退出並喚醒原視窗 |
+| **10** | DWM 負座標還原與最小化單實例喚醒 | 移至 `(-7, 180)` 關閉重啟後精準還原；先將視窗最小化（`IsIconic = true`），重複啟動第 2 個實例自動退出並執行 `SW_RESTORE` 還原（`IsIconic = false`） |
 | **11** | Store 模式 UI 驗證與安全退出 | Microsoft Store 環境下僅顯示單一檢查更新與作者說明／FAQ 項目，測畢以 `WM_CLOSE` 關閉避免跨步驟污染 |
-| **12** | 交易式存檔失敗保護（一般模式） | 重新以一般模式啟動，將 `config.dat` 設為唯讀後儲存設定跳出警示且設定視窗不誤關 |
-| **13** | 浮動模式 `✕` 關閉與獨立位置記憶 | 浮動模式移動至 `(320, 220)` 後點擊右上角 `✕` 關閉，重啟維持浮動模式且精準還原座標 |
+| **12** | 唯讀設定檔寫入失敗保留與回滾 | `config.dat` 設為唯讀後，儲存設定與編輯持股（`999/888`）皆跳出警示、對話框保持開啟不誤關且記憶體狀態回滾原值 |
+| **13** | 浮動獨立位置記憶、透明度與標準交叉驗證 | 浮動模式套用 75% 透明度（alpha=191）、移至 `(320, 220)` 點擊 `✕` 關閉重啟維持浮動與座標/透明度；切回標準模式交叉驗證座標仍為 `(-7, 180)` 未被覆蓋且 alpha=255 |
 
 ---
 

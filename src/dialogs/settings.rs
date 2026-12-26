@@ -50,6 +50,8 @@ const ABOUT_BTN_H: i32 = 26;
 const ABOUT_BOT_MARGIN: i32 = 14;
 const ABOUT_AUTHOR_EDIT_STYLE: u32 =
     WS_BORDER | ES_MULTILINE_STYLE | ES_AUTOVSCROLL | ES_READONLY_STYLE | WS_TABSTOP;
+const ABOUT_FAQ_EDIT_STYLE: u32 =
+    WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_READONLY_STYLE | WS_TABSTOP;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AboutTabLayout {
@@ -549,11 +551,28 @@ fn parse_loss_alert_pct(raw: &str) -> Result<f64, ()> {
     parse_loss_alert_pct_detail(raw).map_err(|_| ())
 }
 
-/// 判斷設定對話框目前控制項是否與初始快照不同（有未儲存的變更）
-fn settings_is_dirty(hwnd: HWND, st: &SettingsState<'_>) -> bool {
-    let init = &st.init;
-    // 語系
-    let l_idx = unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_LANG), CB_GETCURSEL, 0, 0) } as usize;
+#[derive(Debug, Clone, Copy)]
+struct SettingsFormSnapshot<'a> {
+    lang_idx: usize,
+    color_idx: usize,
+    opacity_idx: usize,
+    refresh_idx: usize,
+    smart_market_hours: bool,
+    pause_when_minimized: bool,
+    include_us_extended: bool,
+    dark_mode: bool,
+    always_on_top: bool,
+    autostart_checked: bool,
+    loss_alert_raw: &'a str,
+}
+
+/// 依初始設定與表單快照純邏輯判定設定是否有未儲存變更
+fn is_settings_form_dirty(
+    init: &AppConfig,
+    autostart_supported: bool,
+    initial_autostart: bool,
+    form: &SettingsFormSnapshot<'_>,
+) -> bool {
     let init_lang_idx = match init.language {
         LanguageSetting::Auto => 0,
         LanguageSetting::ZhTw => 1,
@@ -561,23 +580,17 @@ fn settings_is_dirty(hwnd: HWND, st: &SettingsState<'_>) -> bool {
         LanguageSetting::En => 3,
         LanguageSetting::Ja => 4,
     };
-    if l_idx != init_lang_idx {
+    if form.lang_idx != init_lang_idx {
         return true;
     }
-    // 漲跌配色
-    let c_idx =
-        unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_COLOR), CB_GETCURSEL, 0, 0) } as usize;
     let init_color_idx = match init.color_scheme {
         ColorScheme::TwRedUp => 0,
         ColorScheme::UsGreenUp => 1,
         ColorScheme::AutoByMarket => 2,
     };
-    if c_idx != init_color_idx {
+    if form.color_idx != init_color_idx {
         return true;
     }
-    // 浮動透明度（以最接近的步階索引比對，避免非整數百分比造成誤判）
-    let o_idx =
-        unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_OPACITY), CB_GETCURSEL, 0, 0) } as usize;
     let mut init_op_idx = 0usize;
     let mut best = f32::MAX;
     for (i, &val) in OPACITY_STEPS.iter().enumerate() {
@@ -587,44 +600,77 @@ fn settings_is_dirty(hwnd: HWND, st: &SettingsState<'_>) -> bool {
             init_op_idx = i;
         }
     }
-    if o_idx != init_op_idx {
+    if form.opacity_idx != init_op_idx {
         return true;
     }
-    // 刷新頻率
     let modes = RefreshMode::all();
-    let r_idx =
-        unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_REFRESH), CB_GETCURSEL, 0, 0) } as usize;
     let init_ref_idx = modes
         .iter()
         .position(|m| *m == init.refresh_mode)
         .unwrap_or(1);
-    if r_idx != init_ref_idx {
+    if form.refresh_idx != init_ref_idx {
         return true;
     }
-    // 各項勾選開關
-    if is_checked(hwnd, ID_SET_SMART_HRS) != init.smart_market_hours {
+    if form.smart_market_hours != init.smart_market_hours
+        || form.pause_when_minimized != init.pause_when_minimized
+        || form.include_us_extended != init.include_us_extended
+        || form.dark_mode != init.dark_mode
+        || form.always_on_top != init.always_on_top
+    {
         return true;
     }
-    if is_checked(hwnd, ID_SET_PAUSE_MIN) != init.pause_when_minimized {
+    if autostart_supported && form.autostart_checked != initial_autostart {
         return true;
     }
-    if is_checked(hwnd, ID_SET_US_EXT) != init.include_us_extended {
-        return true;
-    }
-    if is_checked(hwnd, ID_SET_DARK) != init.dark_mode {
-        return true;
-    }
-    if is_checked(hwnd, ID_SET_TOP) != init.always_on_top {
-        return true;
-    }
-    if st.autostart_supported && is_checked(hwnd, ID_SET_AUTOSTART) != st.initial_autostart {
-        return true;
-    }
-    // 虧損警示門檻（留空／格式錯誤／超界視為有變更）
-    let loss_raw = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT);
-    match parse_loss_alert_pct(&loss_raw) {
+    match parse_loss_alert_pct(form.loss_alert_raw) {
         Ok(v) => (v - init.loss_alert_pct).abs() > 1e-6,
         Err(()) => true,
+    }
+}
+
+/// 判斷設定對話框目前控制項是否與初始快照不同（有未儲存的變更）
+fn settings_is_dirty(hwnd: HWND, st: &SettingsState<'_>) -> bool {
+    let lang_idx =
+        unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_LANG), CB_GETCURSEL, 0, 0) } as usize;
+    let color_idx =
+        unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_COLOR), CB_GETCURSEL, 0, 0) } as usize;
+    let opacity_idx =
+        unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_OPACITY), CB_GETCURSEL, 0, 0) } as usize;
+    let refresh_idx =
+        unsafe { SendMessageW(GetDlgItem(hwnd, ID_SET_REFRESH), CB_GETCURSEL, 0, 0) } as usize;
+    let loss_raw = get_ctrl_text(hwnd, ID_SET_LOSS_ALERT);
+    let form = SettingsFormSnapshot {
+        lang_idx,
+        color_idx,
+        opacity_idx,
+        refresh_idx,
+        smart_market_hours: is_checked(hwnd, ID_SET_SMART_HRS),
+        pause_when_minimized: is_checked(hwnd, ID_SET_PAUSE_MIN),
+        include_us_extended: is_checked(hwnd, ID_SET_US_EXT),
+        dark_mode: is_checked(hwnd, ID_SET_DARK),
+        always_on_top: is_checked(hwnd, ID_SET_TOP),
+        autostart_checked: is_checked(hwnd, ID_SET_AUTOSTART),
+        loss_alert_raw: &loss_raw,
+    };
+    is_settings_form_dirty(
+        &st.init,
+        st.autostart_supported,
+        st.initial_autostart,
+        &form,
+    )
+}
+
+/// 背景檢查更新結束並重新啟用「檢查更新」按鈕後，若設定對話框仍為前景視窗且焦點因停用而遺失，將焦點還原至該按鈕
+fn restore_check_update_focus(hwnd: HWND) {
+    unsafe {
+        let btn = GetDlgItem(hwnd, ID_SET_CHECK_UPD);
+        if btn.is_null() || IsWindowEnabled(btn) == 0 || IsWindowVisible(btn) == 0 {
+            return;
+        }
+        let cur_focus = GetFocus();
+        if GetForegroundWindow() == hwnd && (cur_focus.is_null() || cur_focus == hwnd) {
+            SetFocus(btn);
+        }
     }
 }
 
@@ -785,6 +831,7 @@ unsafe extern "system" fn settings_wndproc(
                     &st.lang
                         .update_failed(&UpdateError::Network.summary(st.lang)),
                 );
+                restore_check_update_focus(hwnd);
             }
             if let Some(res) = recv_res {
                 set_ctrl_enabled(hwnd, ID_SET_CHECK_UPD, true);
@@ -815,6 +862,7 @@ unsafe extern "system" fn settings_wndproc(
                         );
                     }
                 }
+                restore_check_update_focus(hwnd);
             }
             0
         }
@@ -1623,7 +1671,7 @@ where
         dark,
         "EDIT",
         lang.about_faq_body(),
-        WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_READONLY_STYLE | WS_TABSTOP,
+        ABOUT_FAQ_EDIT_STYLE,
         18,
         init_faq_lbl_y + ABOUT_LBL_H + ABOUT_LBL_GAP,
         ABOUT_AUTHOR_EDIT_W,
@@ -1822,6 +1870,214 @@ mod tests {
             0,
             "ID_SET_ABOUT_AUTHOR 必須啟用 WS_TABSTOP"
         );
+        assert_ne!(
+            ABOUT_FAQ_EDIT_STYLE & WS_VSCROLL,
+            0,
+            "ID_SET_ABOUT_FAQ 必須啟用 WS_VSCROLL"
+        );
+        assert_ne!(
+            ABOUT_FAQ_EDIT_STYLE & WS_TABSTOP,
+            0,
+            "ID_SET_ABOUT_FAQ 必須啟用 WS_TABSTOP"
+        );
+    }
+
+    #[test]
+    fn non_about_tabs_and_bottom_buttons_stay_within_dialog_bounds() {
+        const NON_ABOUT_CLIENT_W: i32 = 444;
+        const NON_ABOUT_CLIENT_H: i32 = 260;
+        const BOT_DIV_Y: i32 = 204;
+        const BTN_Y: i32 = 216;
+        const BTN_H: i32 = 26;
+
+        // 頂部分頁按鈕列 (y=10, h=28) 須位於頂部分隔線 (y=42) 之上，且不超出客戶區右緣
+        const {
+            assert!(16 + 3 * 104 + 98 < NON_ABOUT_CLIENT_W - 12);
+            assert!(BOT_DIV_Y < BTN_Y);
+            assert!(BTN_Y + BTN_H <= NON_ABOUT_CLIENT_H - 12);
+            assert!(426 <= NON_ABOUT_CLIENT_W - 12);
+        }
+
+        // 非「關於」分頁所有控制項最底緣：
+        // Tab 0: Store版 autostart checkbox y=130, h=42 -> 172 (一般版 h=24 -> 154)
+        // Tab 1: chk_dark y=164, h=24 -> 188
+        // Tab 2: chk_us_ext y=150, h=24 -> 174
+        for max_ctrl_bottom in [172, 188, 174] {
+            assert!(max_ctrl_bottom < BOT_DIV_Y);
+        }
+
+        for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
+            let (outer_w, outer_h) = dlg_outer_size(dpi, NON_ABOUT_CLIENT_W, NON_ABOUT_CLIENT_H);
+            assert!(outer_w > sc(dpi, NON_ABOUT_CLIENT_W));
+            assert!(outer_h > sc(dpi, NON_ABOUT_CLIENT_H));
+            assert!(sc(dpi, 10) + sc(dpi, 28) < sc(dpi, 42));
+            assert!(sc(dpi, BOT_DIV_Y) < sc(dpi, BTN_Y));
+            // 底部按鈕左右邊界（問題回報 x=18..96、儲存 250..334、取消 342..426）
+            assert!(sc(dpi, 96) < sc(dpi, 250));
+            assert!(sc(dpi, 334) < sc(dpi, 342));
+        }
+    }
+
+    #[test]
+    fn settings_dirty_check_detects_every_field_and_invalid_loss_alert() {
+        let init = AppConfig {
+            language: LanguageSetting::ZhTw,
+            color_scheme: ColorScheme::TwRedUp,
+            opacity: 0.85,
+            refresh_mode: RefreshMode::Balanced15s,
+            smart_market_hours: true,
+            pause_when_minimized: true,
+            include_us_extended: false,
+            dark_mode: true,
+            always_on_top: false,
+            loss_alert_pct: 10.0,
+            ..AppConfig::default()
+        };
+
+        let base_form = SettingsFormSnapshot {
+            lang_idx: 1,
+            color_idx: 0,
+            opacity_idx: 2,
+            refresh_idx: 1,
+            smart_market_hours: true,
+            pause_when_minimized: true,
+            include_us_extended: false,
+            dark_mode: true,
+            always_on_top: false,
+            autostart_checked: false,
+            loss_alert_raw: "10",
+        };
+        assert!(!is_settings_form_dirty(&init, true, false, &base_form));
+
+        // 1) 下拉選單變更（語系 / 配色 / 透明度 / 刷新頻率）
+        assert!(is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                lang_idx: 3,
+                ..base_form
+            }
+        ));
+        assert!(is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                color_idx: 1,
+                ..base_form
+            }
+        ));
+        assert!(is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                opacity_idx: 0,
+                ..base_form
+            }
+        ));
+        assert!(is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                refresh_idx: 0,
+                ..base_form
+            }
+        ));
+
+        // 2) 勾選框變更
+        assert!(is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                smart_market_hours: false,
+                ..base_form
+            }
+        ));
+        assert!(is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                pause_when_minimized: false,
+                ..base_form
+            }
+        ));
+        assert!(is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                include_us_extended: true,
+                ..base_form
+            }
+        ));
+        assert!(is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                dark_mode: false,
+                ..base_form
+            }
+        ));
+        assert!(is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                always_on_top: true,
+                ..base_form
+            }
+        ));
+
+        // 3) 開機自動啟動（僅在支援時才列入變更判定）
+        assert!(is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                autostart_checked: true,
+                ..base_form
+            }
+        ));
+        assert!(!is_settings_form_dirty(
+            &init,
+            false,
+            false,
+            &SettingsFormSnapshot {
+                autostart_checked: true,
+                ..base_form
+            }
+        ));
+
+        // 4) 虧損警示百分比（同數值格式如 "10%" 不算變更；空字串 / 非法 / 超界 / 不同數值皆算變更）
+        assert!(!is_settings_form_dirty(
+            &init,
+            true,
+            false,
+            &SettingsFormSnapshot {
+                loss_alert_raw: " 10.0% ",
+                ..base_form
+            }
+        ));
+        for changed in ["15", "", "abc", "-5", "101"] {
+            assert!(
+                is_settings_form_dirty(
+                    &init,
+                    true,
+                    false,
+                    &SettingsFormSnapshot {
+                        loss_alert_raw: changed,
+                        ..base_form
+                    }
+                ),
+                "loss_alert_raw={changed:?} should be dirty"
+            );
+        }
     }
 
     #[test]

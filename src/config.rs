@@ -1319,4 +1319,163 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn resolve_quote_display_name_strips_control_chars_and_falls_back_to_symbol() {
+        let blank_tw = StockItem {
+            symbol: "2330".into(),
+            name: "   ".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        assert_eq!(
+            blank_tw.resolve_quote_display_name(Some("\x00\t 台積電 \r\n")),
+            "台積電"
+        );
+        assert_eq!(
+            blank_tw.resolve_quote_display_name(Some("  \x07\n\t  ")),
+            "2330"
+        );
+        assert_eq!(blank_tw.resolve_quote_display_name(None), "2330");
+
+        let lowercase_us = StockItem {
+            symbol: "aapl".into(),
+            name: "\t \n".into(),
+            market: Market::Us,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        assert_eq!(lowercase_us.resolve_quote_display_name(None), "AAPL");
+        assert_eq!(
+            lowercase_us.resolve_quote_display_name(Some(" \x1bApple Inc.\x00 ")),
+            "Apple Inc."
+        );
+        // 美股若報價回傳中文譯名且本地無有效英文名，會退回大寫代碼
+        assert_eq!(
+            lowercase_us.resolve_quote_display_name(Some("蘋果")),
+            "蘋果"
+        );
+        let saved_us = StockItem {
+            symbol: "nvda".into(),
+            name: "NVIDIA".into(),
+            market: Market::Us,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        assert_eq!(saved_us.resolve_quote_display_name(Some("輝達")), "NVIDIA");
+    }
+
+    #[test]
+    fn load_from_path_first_launch_and_corrupted_legacy_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "stock_tw_cfg_first_launch_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. 首次啟動：無 config.dat 亦無 config.json -> 回傳預設值且不建立檔案
+        let dat_path = dir.join("config.dat");
+        let first = AppConfig::load_from_path(&dat_path);
+        assert_eq!(first.load_issue, None);
+        assert!(!first.skip_save_on_unbacked);
+        assert_eq!(first.watchlist.len(), AppConfig::default().watchlist.len());
+        assert!(!dat_path.exists());
+
+        // 2. 損壞的舊版 config.json -> 回傳預設值且不得刪除原檔
+        let legacy_path = dir.join("config.json");
+        fs::write(&legacy_path, b"{not valid json").unwrap();
+        let after_bad_legacy = AppConfig::load_from_path(&dat_path);
+        assert_eq!(after_bad_legacy.load_issue, None);
+        assert!(!after_bad_legacy.skip_save_on_unbacked);
+        assert!(!dat_path.exists());
+        assert_eq!(fs::read(&legacy_path).unwrap(), b"{not valid json");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enum_helpers_and_display_symbol_cover_all_variants() {
+        assert_eq!(Market::Tw.badge(), "TW");
+        assert_eq!(Market::Us.badge(), "US");
+
+        assert_eq!(
+            RefreshMode::all(),
+            [
+                RefreshMode::Fast5s,
+                RefreshMode::Balanced15s,
+                RefreshMode::Eco30s,
+                RefreshMode::UltraEco60s,
+                RefreshMode::Manual,
+            ]
+        );
+        assert_eq!(RefreshMode::Fast5s.interval_secs(), Some(5));
+        assert_eq!(RefreshMode::Balanced15s.interval_secs(), Some(15));
+        assert_eq!(RefreshMode::Eco30s.interval_secs(), Some(30));
+        assert_eq!(RefreshMode::UltraEco60s.interval_secs(), Some(60));
+        assert_eq!(RefreshMode::Manual.interval_secs(), None);
+
+        let std_sz = ViewMode::Standard.default_size();
+        assert!((std_sz[0] - 480.0).abs() < f32::EPSILON);
+        assert!((std_sz[1] - 560.0).abs() < f32::EPSILON);
+        let flt_sz = ViewMode::FloatingWidget.default_size();
+        assert!((flt_sz[0] - 320.0).abs() < f32::EPSILON);
+        assert!((flt_sz[1] - 380.0).abs() < f32::EPSILON);
+
+        assert!(ColorScheme::TwRedUp.is_red_up(Market::Tw));
+        assert!(ColorScheme::TwRedUp.is_red_up(Market::Us));
+        assert!(!ColorScheme::UsGreenUp.is_red_up(Market::Tw));
+        assert!(!ColorScheme::UsGreenUp.is_red_up(Market::Us));
+        assert!(ColorScheme::AutoByMarket.is_red_up(Market::Tw));
+        assert!(!ColorScheme::AutoByMarket.is_red_up(Market::Us));
+
+        let fx = FxPair::new(" usd ", " jpy ");
+        assert_eq!(fx.yahoo_symbol(), "USDJPY=X");
+        assert_eq!(fx.key(), "USD/JPY");
+
+        assert_eq!(display_symbol("^TWII"), "TWII");
+        assert_eq!(display_symbol(" ^gspc "), "GSPC");
+        assert_eq!(display_symbol("2330"), "2330");
+        assert_eq!(display_symbol(" aapl "), "AAPL");
+    }
+
+    #[test]
+    fn stock_item_pnl_exact_arithmetic() {
+        // 正報酬
+        let gain_item = StockItem {
+            symbol: "2330".into(),
+            name: "台積電".into(),
+            market: Market::Tw,
+            shares: 1000.0,
+            avg_cost: 900.0,
+        };
+        let (profit, pct) = gain_item.pnl(1000.0).expect("positive pnl");
+        assert!((profit - 100_000.0).abs() < 1e-9);
+        assert!((pct - (100_000.0 / 900_000.0) * 100.0).abs() < 1e-9);
+
+        // 負報酬
+        let loss_item = StockItem {
+            symbol: "NVDA".into(),
+            name: "NVIDIA".into(),
+            market: Market::Us,
+            shares: 10.0,
+            avg_cost: 200.0,
+        };
+        let (profit, pct) = loss_item.pnl(150.0).expect("negative pnl");
+        assert!((profit + 500.0).abs() < 1e-9);
+        assert!((pct + 25.0).abs() < 1e-9);
+
+        // 零損益
+        let flat_item = StockItem {
+            symbol: "0050".into(),
+            name: "元大台灣50".into(),
+            market: Market::Tw,
+            shares: 250.0,
+            avg_cost: 123.45,
+        };
+        let (profit, pct) = flat_item.pnl(123.45).expect("zero pnl");
+        assert!(profit.abs() < 1e-9);
+        assert!(pct.abs() < 1e-9);
+    }
 }

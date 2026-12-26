@@ -872,4 +872,122 @@ mod tests {
             price_colors(false, false).fg
         );
     }
+
+    #[test]
+    fn test_basic_win32_helpers_and_price_thresholds() {
+        assert_eq!(to_wide(""), vec![0u16]);
+        assert_eq!(to_wide("AB"), vec![b'A' as u16, b'B' as u16, 0]);
+        assert_eq!(to_wide("台"), vec![0x53F0, 0]);
+
+        assert_eq!(rgb(0x12, 0x34, 0x56), 0x0056_3412);
+        assert_eq!(rgb(255, 0, 0), 0x0000_00FF);
+        assert_eq!(rgb(0, 255, 0), 0x0000_FF00);
+        assert_eq!(rgb(0, 0, 255), 0x00FF_0000);
+
+        assert_eq!(ui_font_face(Lang::ZhTw), "Microsoft JhengHei UI");
+        assert_eq!(ui_font_face(Lang::ZhCn), "Microsoft YaHei UI");
+        assert_eq!(ui_font_face(Lang::Ja), "Yu Gothic UI");
+        assert_eq!(ui_font_face(Lang::En), "Segoe UI");
+
+        let (_x, _y, w, h) = monitor_work_area(ptr::null_mut());
+        assert!(w >= 400 && h >= 300);
+
+        // 平盤門檻 1e-6 與非有限值一致性
+        assert_eq!(price_change_sign(0.0), "");
+        assert_eq!(price_change_sign(-0.0), "");
+        assert_eq!(price_change_sign(1e-7), "");
+        assert_eq!(price_change_sign(-1e-7), "");
+        assert_eq!(price_change_sign(1e-6), "");
+        assert_eq!(price_change_sign(1.1e-6), "+");
+        assert_eq!(price_change_sign(-1.0), "");
+        assert_eq!(price_change_sign(f64::NAN), "");
+        assert_eq!(price_change_sign(f64::INFINITY), "");
+        assert_eq!(price_change_sign(f64::NEG_INFINITY), "");
+
+        let dark_flat = rgb(190, 195, 205);
+        let light_flat = rgb(80, 85, 95);
+        for flat in [0.0, -0.0, 1e-7, -1e-7, f64::NAN, f64::INFINITY] {
+            assert_eq!(price_fg_color(true, true, flat), dark_flat);
+            assert_eq!(price_fg_color(true, false, flat), dark_flat);
+            assert_eq!(price_fg_color(false, true, flat), light_flat);
+            assert_eq!(price_fg_color(false, false, flat), light_flat);
+        }
+    }
+
+    #[test]
+    fn test_gdi_text_measurement_and_draw_text_fit() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DT_LEFT, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        };
+
+        let screen_dc = unsafe { GetDC(ptr::null_mut()) };
+        assert!(!screen_dc.is_null());
+        let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+        assert!(!mem_dc.is_null());
+
+        let large_font = font_regular_for_lang(Lang::En, 24);
+        let small_font = font_regular_for_lang(Lang::En, 11);
+        assert!(!large_font.is_null() && !small_font.is_null());
+
+        assert_eq!(measure_text_width_gdi(mem_dc, "", large_font), 0);
+        let text = "NVIDIA Corporation";
+        let large_w = measure_text_width_gdi(mem_dc, text, large_font);
+        let small_w = measure_text_width_gdi(mem_dc, text, small_font);
+        assert!(large_w > small_w && small_w > 0);
+
+        // 1. 空字型清單不截斷並安全回傳 false
+        let wide_rc = RECT {
+            left: 0,
+            top: 0,
+            right: large_w + 20,
+            bottom: 40,
+        };
+        assert!(!draw_text_fit(
+            mem_dc,
+            text,
+            &wide_rc,
+            rgb(255, 255, 255),
+            &[],
+            DT_LEFT,
+        ));
+
+        // 2. 寬度介於 small_w 與 large_w 之間時，應成功回退至小字型且不觸發截斷
+        let mid_rc = RECT {
+            left: 0,
+            top: 0,
+            right: small_w,
+            bottom: 40,
+        };
+        assert!(!draw_text_fit(
+            mem_dc,
+            text,
+            &mid_rc,
+            rgb(255, 255, 255),
+            &[large_font, small_font],
+            DT_LEFT,
+        ));
+
+        // 3. 寬度小於最小字型所需寬度時，須回傳 true（DT_END_ELLIPSIS）
+        let narrow_rc = RECT {
+            left: 0,
+            top: 0,
+            right: (small_w / 2).max(1),
+            bottom: 40,
+        };
+        assert!(draw_text_fit(
+            mem_dc,
+            text,
+            &narrow_rc,
+            rgb(255, 255, 255),
+            &[large_font, small_font],
+            DT_LEFT,
+        ));
+
+        unsafe {
+            DeleteObject(large_font as _);
+            DeleteObject(small_font as _);
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+        }
+    }
 }

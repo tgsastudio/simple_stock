@@ -3187,4 +3187,226 @@ mod tests {
             .is_none()
         );
     }
+
+    #[test]
+    fn test_parse_mis_tw_stock_response_rtcode_and_missing_msg_array() {
+        let item = StockItem {
+            symbol: "2330".into(),
+            name: "台積電".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+
+        // 1. rtcode != "0000"
+        let mut acc_bad_rt = TwBatchAcc::new(&[&item]);
+        let bad_rt = serde_json::json!({ "rtcode": "9999", "msgArray": [] });
+        parse_mis_tw_stock_response(&bad_rt, &mut acc_bad_rt);
+        assert!(!acc_bad_rt.any_source_responded);
+        assert!(acc_bad_rt.result.is_empty());
+        assert_eq!(acc_bad_rt.details, vec!["TWSE: rtcode=9999"]);
+        assert_eq!(
+            acc_bad_rt.last_err.as_ref().map(|e| e.kind),
+            Some(QuoteErrorKind::InvalidResponse)
+        );
+
+        // 2. 缺少 rtcode
+        let mut acc_missing_rt = TwBatchAcc::new(&[&item]);
+        let no_rt = serde_json::json!({});
+        parse_mis_tw_stock_response(&no_rt, &mut acc_missing_rt);
+        assert!(!acc_missing_rt.any_source_responded);
+        assert_eq!(acc_missing_rt.details, vec!["TWSE: rtcode=missing"]);
+
+        // 3. rtcode == "0000" 但缺少 msgArray
+        let mut acc_no_arr = TwBatchAcc::new(&[&item]);
+        let no_arr = serde_json::json!({ "rtcode": "0000" });
+        parse_mis_tw_stock_response(&no_arr, &mut acc_no_arr);
+        assert!(acc_no_arr.any_source_responded);
+        assert!(acc_no_arr.result.is_empty());
+        assert_eq!(acc_no_arr.details, vec!["TWSE: missing msgArray"]);
+        assert_eq!(
+            acc_no_arr.last_err.as_ref().map(|e| e.kind),
+            Some(QuoteErrorKind::InvalidResponse)
+        );
+    }
+
+    #[test]
+    fn test_parse_trading_period_valid_partial_and_invalid() {
+        let full = serde_json::json!({
+            "currentTradingPeriod": {
+                "pre": { "start": 100, "end": 200 },
+                "regular": { "start": 200, "end": 300 },
+                "post": { "start": 300, "end": 400 }
+            }
+        });
+        assert_eq!(
+            parse_trading_period(&full),
+            Some(TradingPeriod {
+                pre_start: 100,
+                pre_end: 200,
+                reg_start: 200,
+                reg_end: 300,
+                post_start: 300,
+                post_end: 400,
+            })
+        );
+
+        let reg_only = serde_json::json!({
+            "currentTradingPeriod": {
+                "regular": { "start": 1000, "end": 2000 }
+            }
+        });
+        assert_eq!(
+            parse_trading_period(&reg_only),
+            Some(TradingPeriod {
+                pre_start: 0,
+                pre_end: 0,
+                reg_start: 1000,
+                reg_end: 2000,
+                post_start: 0,
+                post_end: 0,
+            })
+        );
+
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({ "currentTradingPeriod": null }),
+            serde_json::json!({
+                "currentTradingPeriod": { "regular": { "start": 0, "end": 200 } }
+            }),
+            serde_json::json!({
+                "currentTradingPeriod": { "regular": { "start": 100, "end": 0 } }
+            }),
+        ] {
+            assert_eq!(parse_trading_period(&invalid), None);
+        }
+    }
+
+    #[test]
+    fn test_is_timeout_error_offline_loopback() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        // 1. 連上本機 loopback 後刻意不回應，觸發 read timeout
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback failed");
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            }
+        });
+
+        let timeout_agent = ureq::AgentBuilder::new()
+            .timeout_read(Duration::from_millis(50))
+            .build();
+        let err_timeout = timeout_agent
+            .get(&format!("http://{addr}/"))
+            .call()
+            .expect_err("loopback silent server should time out");
+        let _ = done_tx.send(());
+        let _ = srv.join();
+
+        match err_timeout {
+            ureq::Error::Transport(ref t) => {
+                assert!(is_timeout_error(t), "expected timeout transport error: {t}");
+            }
+            other => panic!("expected Transport error, got {other:?}"),
+        }
+        let qe_timeout = ureq_err_to_quote_error(err_timeout, Some("Yahoo"), None, false);
+        assert_eq!(qe_timeout.kind, QuoteErrorKind::NetworkTimeout);
+
+        // 2. 連線到立即中斷連線的 loopback 伺服器，觸發非 timeout 的 Transport 錯誤（避免 Windows 關閉埠 SYN 重試超時）
+        let eof_listener = TcpListener::bind("127.0.0.1:0").expect("bind eof port failed");
+        let eof_addr = eof_listener.local_addr().unwrap();
+        let eof_srv = std::thread::spawn(move || {
+            if let Ok((stream, _)) = eof_listener.accept() {
+                drop(stream);
+            }
+        });
+
+        let conn_agent = ureq::AgentBuilder::new()
+            .timeout_read(Duration::from_secs(2))
+            .build();
+        let err_refused = conn_agent
+            .get(&format!("http://{eof_addr}/"))
+            .call()
+            .expect_err("immediately closed server should fail");
+        let _ = eof_srv.join();
+        match err_refused {
+            ureq::Error::Transport(ref t) => {
+                assert!(
+                    !is_timeout_error(t),
+                    "immediate EOF must not be treated as timeout: {t}"
+                );
+            }
+            other => panic!("expected Transport error, got {other:?}"),
+        }
+        let qe_search = ureq_err_to_quote_error(err_refused, Some("Yahoo"), None, true);
+        assert_eq!(qe_search.kind, QuoteErrorKind::SearchConnect);
+    }
+
+    #[test]
+    fn test_parse_cnyes_session_period_us_regular_and_half_day_clamp() {
+        use chrono::{TimeZone, Utc};
+
+        // 1. 美股一般交易日 2026-12-23 09:30 EST (14:30 UTC)：Cnyes 緩衝 6h50m 須裁切為 6.5h
+        let normal_start = Utc
+            .with_ymd_and_hms(2026, 12, 23, 14, 30, 0)
+            .unwrap()
+            .timestamp();
+        let normal_raw_end = normal_start + 6 * 3600 + 50 * 60;
+        let normal_data = serde_json::json!({
+            "session": [[normal_start, normal_raw_end]]
+        });
+        let tp_normal = parse_cnyes_session_period(&normal_data, Market::Us)
+            .expect("normal US session should parse");
+        assert_eq!(tp_normal.reg_start, normal_start);
+        assert_eq!(tp_normal.reg_end, normal_start + 6 * 3600 + 30 * 60);
+
+        // 2. 美股半日市 2026-12-24 09:30 EST (14:30 UTC)：須裁切為 3.5h
+        let half_start = Utc
+            .with_ymd_and_hms(2026, 12, 24, 14, 30, 0)
+            .unwrap()
+            .timestamp();
+        let half_raw_end = half_start + 6 * 3600 + 50 * 60;
+        let half_data = serde_json::json!({
+            "session": [[half_start, half_raw_end]]
+        });
+        let tp_half = parse_cnyes_session_period(&half_data, Market::Us)
+            .expect("half-day US session should parse");
+        assert_eq!(tp_half.reg_start, half_start);
+        assert_eq!(tp_half.reg_end, half_start + 3 * 3600 + 30 * 60);
+
+        // 3. 無效或反轉區間回傳 None
+        let invalid_data = serde_json::json!({ "session": [[normal_start, normal_start]] });
+        assert_eq!(parse_cnyes_session_period(&invalid_data, Market::Us), None);
+        let zero_start = serde_json::json!({ "session": [[0, normal_raw_end]] });
+        assert_eq!(parse_cnyes_session_period(&zero_start, Market::Us), None);
+    }
+
+    #[test]
+    fn test_parse_cnyes_intraday_points_us_volume_not_multiplied() {
+        let us_item = StockItem {
+            symbol: "NVDA".into(),
+            name: "NVIDIA".into(),
+            market: Market::Us,
+            shares: 0.0,
+            avg_cost: 0.0,
+        };
+        let data = serde_json::json!({
+            "t": [1796740260, 1796740200],
+            "o": [141.0, 140.0],
+            "c": [142.5, 140.8],
+            "v": [2500.0, 10.0]
+        });
+        let (points, open) =
+            parse_cnyes_intraday_points(&data, &us_item).expect("US intraday points should parse");
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].ts, 1796740200);
+        assert_eq!(points[0].volume, 10);
+        assert_eq!(points[1].ts, 1796740260);
+        assert_eq!(points[1].volume, 2500);
+        assert!(open.is_some_and(|v| (v - 140.0).abs() < 1e-9));
+    }
 }

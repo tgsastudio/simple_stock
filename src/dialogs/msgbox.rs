@@ -1204,6 +1204,10 @@ mod tests {
                 let upd_up_to_date = lang.update_up_to_date("99.99.99");
                 let upd_available = lang.update_available("99.99.99");
                 let upd_fail_net = lang.update_failed(&UpdateError::Network.summary(lang));
+                let upd_fail_http = lang.update_failed(&UpdateError::HttpStatus(503).summary(lang));
+                let upd_fail_timeout = lang.update_failed(&UpdateError::Timeout.summary(lang));
+                let upd_fail_invalid =
+                    lang.update_failed(&UpdateError::InvalidResponse.summary(lang));
                 let upd_fail_store = lang.update_failed(lang.store_unavailable());
                 for upd_msg in [
                     lang.store_update_note(),
@@ -1211,6 +1215,9 @@ mod tests {
                     upd_available.as_str(),
                     upd_checking,
                     upd_fail_net.as_str(),
+                    upd_fail_http.as_str(),
+                    upd_fail_timeout.as_str(),
+                    upd_fail_invalid.as_str(),
                     upd_fail_store.as_str(),
                 ] {
                     let (uw, _) = measure(lang, dpi, 12, upd_status_box, upd_msg);
@@ -1224,6 +1231,136 @@ mod tests {
                         upd_status_box
                     );
                 }
+
+                //    - 設定分頁靜態標籤 (150x22, regular 13px)、下拉選單選項 (w=248 扣箭頭剩 220px, regular 13px) 與勾選框 (w=408 扣方框剩 384px, regular 13px)
+                let set_lbl_w = sc(dpi, 150);
+                let set_lbl_h = sc(dpi, 22);
+                for (lname, llbl) in [
+                    ("label_language", lang.label_language()),
+                    ("label_color_scheme", lang.label_color_scheme()),
+                    ("slider_opacity", lang.slider_opacity()),
+                    ("label_loss_alert", lang.label_loss_alert()),
+                    ("sec_refresh", lang.sec_refresh()),
+                ] {
+                    let (lw, lh) = measure(lang, dpi, 13, set_lbl_w, llbl);
+                    check!(
+                        lw <= set_lbl_w && lh <= set_lbl_h,
+                        "設定標籤 {} '{}' 超出 150x22 @{}dpi {:?}: {}x{} > {}x{}",
+                        lname,
+                        llbl,
+                        dpi,
+                        lang,
+                        lw,
+                        lh,
+                        set_lbl_w,
+                        set_lbl_h
+                    );
+                }
+                let cb_avail_w = sc(dpi, 248 - 28);
+                for ls in [
+                    LanguageSetting::Auto,
+                    LanguageSetting::ZhTw,
+                    LanguageSetting::ZhCn,
+                    LanguageSetting::En,
+                    LanguageSetting::Ja,
+                ] {
+                    let opt = lang.lang_setting_label(ls);
+                    let (ow, _) = measure(lang, dpi, 13, cb_avail_w, opt);
+                    check!(
+                        ow <= cb_avail_w,
+                        "語系選項 '{}' 超出 220px @{}dpi {:?}: {} > {}",
+                        opt,
+                        dpi,
+                        lang,
+                        ow,
+                        cb_avail_w
+                    );
+                }
+                for cs in [
+                    ColorScheme::TwRedUp,
+                    ColorScheme::UsGreenUp,
+                    ColorScheme::AutoByMarket,
+                ] {
+                    let opt = lang.color_scheme_label(cs);
+                    let (ow, _) = measure(lang, dpi, 13, cb_avail_w, opt);
+                    check!(
+                        ow <= cb_avail_w,
+                        "配色選項 '{}' 超出 220px @{}dpi {:?}: {} > {}",
+                        opt,
+                        dpi,
+                        lang,
+                        ow,
+                        cb_avail_w
+                    );
+                }
+                for rm in RefreshMode::all() {
+                    let opt = lang.refresh_label(rm);
+                    let (ow, _) = measure(lang, dpi, 13, cb_avail_w, opt);
+                    check!(
+                        ow <= cb_avail_w,
+                        "刷新下拉選項 '{}' 超出 220px @{}dpi {:?}: {} > {}",
+                        opt,
+                        dpi,
+                        lang,
+                        ow,
+                        cb_avail_w
+                    );
+                }
+                let chk_avail_w = sc(dpi, 408 - 24);
+                let chk_h = sc(dpi, 24);
+                for (cname, clbl) in [
+                    ("chk_always_on_top", lang.chk_always_on_top()),
+                    ("chk_autostart", lang.chk_autostart()),
+                    ("chk_dark", lang.chk_dark()),
+                    ("chk_smart_hours", lang.chk_smart_hours()),
+                    ("chk_pause_min", lang.chk_pause_min()),
+                    ("chk_us_ext", lang.chk_us_ext()),
+                ] {
+                    let (cw, ch) = measure(lang, dpi, 13, chk_avail_w, clbl);
+                    check!(
+                        cw <= chk_avail_w && ch <= chk_h,
+                        "勾選框 {} '{}' 超出 384x24 @{}dpi {:?}: {}x{} > {}x{}",
+                        cname,
+                        clbl,
+                        dpi,
+                        lang,
+                        cw,
+                        ch,
+                        chk_avail_w,
+                        chk_h
+                    );
+                }
+                //    - 「關於」分頁子標題 (408x20, semibold 13px) 與設定檔前綴標籤 (SS_PATHELLIPSIS, 408x20, regular 12px)
+                let about_ttl_w = sc(dpi, 408);
+                let about_ttl_h = sc(dpi, 20);
+                for (tname, tlbl) in [
+                    ("about_author_title", lang.about_author_title()),
+                    ("about_faq_title", lang.about_faq_title()),
+                ] {
+                    let (tw, th) = measure_w(lang, dpi, 13, 600, about_ttl_w, tlbl);
+                    check!(
+                        tw <= about_ttl_w && th <= about_ttl_h,
+                        "關於標題 {} '{}' 超出 408x20 @{}dpi {:?}: {}x{} > {}x{}",
+                        tname,
+                        tlbl,
+                        dpi,
+                        lang,
+                        tw,
+                        th,
+                        about_ttl_w,
+                        about_ttl_h
+                    );
+                }
+                let (cf_w, cf_h) = measure(lang, dpi, 12, about_ttl_w, lang.config_file_label());
+                check!(
+                    cf_w <= sc(dpi, 160) && cf_h <= about_ttl_h,
+                    "config_file_label '{}' 過寬或溢高 @{}dpi {:?}: {}x{}",
+                    lang.config_file_label(),
+                    dpi,
+                    lang,
+                    cf_w,
+                    cf_h
+                );
 
                 // 6) 設定視窗「一般」分頁 Store 版開機自動啟動多行 Checkbox (w~384, h=42)
                 let store_chk_h = sc(dpi, 42);
@@ -1292,6 +1429,19 @@ mod tests {
                 let add_status_h = sc(dpi, 34);
                 let search_conn_err =
                     QuoteError::new(crate::i18n::QuoteErrorKind::SearchConnect).summary(lang);
+                let net_timeout_err = QuoteError::new(QuoteErrorKind::NetworkTimeout)
+                    .with_source("Yahoo")
+                    .with_target("AAPL")
+                    .summary(lang);
+                let net_conn_err = QuoteError::new(QuoteErrorKind::NetworkConnect)
+                    .with_source("Yahoo")
+                    .with_target("AAPL")
+                    .summary(lang);
+                let tw_conn_err = QuoteError::new(QuoteErrorKind::TwConnectionFailed).summary(lang);
+                let http_err = QuoteError::new(QuoteErrorKind::HttpStatus(503))
+                    .with_source("Yahoo")
+                    .with_target("AAPL")
+                    .summary(lang);
                 for st_msg in [
                     lang.invalid_symbol_format_msg(),
                     lang.invalid_number_msg(),
@@ -1302,6 +1452,10 @@ mod tests {
                     lang.search_no_results(),
                     lang.add_err_duplicate(),
                     search_conn_err.as_str(),
+                    net_timeout_err.as_str(),
+                    net_conn_err.as_str(),
+                    tw_conn_err.as_str(),
+                    http_err.as_str(),
                 ] {
                     let (_, mh) = measure(lang, dpi, 12, sc(dpi, 406), st_msg);
                     check!(
@@ -1312,6 +1466,24 @@ mod tests {
                         mh,
                         add_status_h,
                         st_msg
+                    );
+                }
+                // cb_mkt 市場下拉選單選項 (w=136 扣下拉箭頭剩 ~108px, regular 13px)
+                let add_mkt_avail = sc(dpi, 136 - 28);
+                for (mname, mlbl) in [
+                    ("market_tw", lang.market_tw()),
+                    ("market_us", lang.market_us()),
+                ] {
+                    let (mw, _) = measure(lang, dpi, 13, add_mkt_avail, mlbl);
+                    check!(
+                        mw <= add_mkt_avail,
+                        "AddStock cb_mkt {} '{}' 超出 108px @{}dpi {:?}: {} > {}",
+                        mname,
+                        mlbl,
+                        dpi,
+                        lang,
+                        mw,
+                        add_mkt_avail
                     );
                 }
                 // AddStock 其餘窄控制項（label_avg_cost=82px, label_market=90px, label_shares=90px, btn_close=84px）
@@ -1473,6 +1645,72 @@ mod tests {
                         hh,
                         fx_hint_w,
                         fx_hint_h
+                    );
+                }
+                // AddFx 常用快速新增標題 (200x20, 12px) 與快捷按鈕 "{b}/{q}" (98x28, 12px)
+                let (fp_w, fp_h) = measure(lang, dpi, 12, sc(dpi, 200), lang.fx_popular_pairs());
+                check!(
+                    fp_w <= sc(dpi, 200) && fp_h <= sc(dpi, 20),
+                    "fx_popular_pairs '{}' 超出 200x20 @{}dpi {:?}: {}x{}",
+                    lang.fx_popular_pairs(),
+                    dpi,
+                    lang,
+                    fp_w,
+                    fp_h
+                );
+                let fx_quick_box = sc(dpi, 98 - 6);
+                for (b, q) in [
+                    ("USD", "TWD"),
+                    ("JPY", "TWD"),
+                    ("CNY", "TWD"),
+                    ("EUR", "TWD"),
+                    ("KRW", "TWD"),
+                    ("USD", "JPY"),
+                ] {
+                    let lbl = format!("{b}/{q}");
+                    let (qw, _) = measure(lang, dpi, 12, fx_quick_box, &lbl);
+                    check!(
+                        qw <= fx_quick_box,
+                        "FX 快捷鈕 '{}' 超出 98px @{}dpi {:?}: {} > {}",
+                        lbl,
+                        dpi,
+                        lang,
+                        qw,
+                        fx_quick_box
+                    );
+                }
+                // FxConverter 台銀牌告按鈕 (316x28, 12px) 與 ID_FXC_INFO 資訊列 (318x22, 12px)
+                let bot_btn_box = sc(dpi, 316 - 6);
+                let (bot_w, _) = measure(lang, dpi, 12, bot_btn_box, lang.ctx_fx_open_bot_web());
+                check!(
+                    bot_w <= bot_btn_box,
+                    "ctx_fx_open_bot_web '{}' 超出 316px @{}dpi {:?}: {} > {}",
+                    lang.ctx_fx_open_bot_web(),
+                    dpi,
+                    lang,
+                    bot_w,
+                    bot_btn_box
+                );
+                let fxc_info_w = sc(dpi, 318);
+                let fxc_info_h = sc(dpi, 22);
+                let spot_sample = format!("{} 1 USD = 32.5000 TWD", lang.fx_spot_short());
+                for (iname, imsg) in [
+                    ("fx_rate_unavailable", lang.fx_rate_unavailable()),
+                    ("fx_invalid_amount", lang.fx_invalid_amount()),
+                    ("fx_spot_short", spot_sample.as_str()),
+                ] {
+                    let (iw, ih) = measure(lang, dpi, 12, fxc_info_w, imsg);
+                    check!(
+                        iw <= fxc_info_w && ih <= fxc_info_h,
+                        "ID_FXC_INFO {} '{}' 超出 318x22 @{}dpi {:?}: {}x{} > {}x{}",
+                        iname,
+                        imsg,
+                        dpi,
+                        lang,
+                        iw,
+                        ih,
+                        fxc_info_w,
+                        fxc_info_h
                     );
                 }
 
@@ -1731,12 +1969,18 @@ mod tests {
     /// 確保對話框不會過矮（截斷）或過高（超出螢幕）。
     #[test]
     fn themed_msgbox_body_sizing_bounded() {
-        let cases = [
-            (Lang::ZhTw, Lang::ZhTw.save_failed_msg("disk full")),
-            (Lang::ZhCn, Lang::ZhCn.save_failed_msg("disk full")),
-            (Lang::En, Lang::En.save_failed_msg("disk full")),
-            (Lang::Ja, Lang::Ja.save_failed_msg("disk full")),
-        ];
+        let long_save_err = "A long filesystem permission / sharing violation error from Windows CreateFileW / ReplaceFileW\r\nLine 2: Access is denied (os error 5) while writing encrypted config.dat.tmp";
+        let mut cases: Vec<(Lang, String)> = Vec::new();
+        for lang in [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
+            cases.push((lang, lang.save_failed_msg("disk full")));
+            cases.push((lang, lang.save_failed_msg(long_save_err)));
+            cases.push((lang, lang.config_read_failed_msg().to_string()));
+            cases.push((
+                lang,
+                lang.config_corrupted_backed_up_msg("config.dat.corrupt.20261226-120000"),
+            ));
+            cases.push((lang, lang.config_corrupted_unbacked_msg().to_string()));
+        }
         for &dpi in &[96u32, 120, 144, 168, 192, 240, 288] {
             let scale = dpi as f32 / 96.0;
             // text_avail = 380 - 16*2 - 40 - 12（邏輯）→ 實體
@@ -1746,14 +1990,16 @@ mod tests {
                 let logical = h as f32 / scale;
                 assert!(
                     logical >= 13.0,
-                    "msgbox body 過矮 @{}dpi: 邏輯高 {} < 13",
+                    "msgbox body 過矮 @{}dpi {:?}: 邏輯高 {} < 13",
                     dpi,
+                    lang,
                     logical
                 );
                 assert!(
-                    logical <= 150.0,
-                    "msgbox body 過高 @{}dpi: 邏輯高 {} > 150（對話框會超出螢幕）",
+                    logical <= 240.0,
+                    "msgbox body 過高 @{}dpi {:?}: 邏輯高 {} > 240（對話框會超出螢幕）",
                     dpi,
+                    lang,
                     logical
                 );
             }

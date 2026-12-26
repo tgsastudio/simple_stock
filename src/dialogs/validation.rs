@@ -115,6 +115,10 @@ mod tests {
         assert!(parse_optional_nonneg_decimal("1e5").is_err());
         assert!(parse_optional_nonneg_decimal("NaN").is_err());
         assert!(parse_optional_nonneg_decimal("inf").is_err());
+        // 負零、尾端小數點與連續逗號邊界
+        assert!(parse_optional_nonneg_decimal("-0").is_err());
+        assert_eq!(parse_optional_nonneg_decimal("10."), Ok(10.0));
+        assert_eq!(parse_optional_nonneg_decimal("1,,000"), Ok(1000.0));
     }
 
     #[test]
@@ -126,6 +130,29 @@ mod tests {
         assert!(is_valid_stock_symbol_format("BRK-B", Market::Us));
         assert!(is_valid_stock_symbol_format("BRK.B", Market::Us));
         assert!(is_valid_stock_symbol_format("^GSPC", Market::Us));
+
+        // 長度邊界（20 字元合法，21 字元拒絕）與前後空白修整
+        let sym20 = "ABCDEFGHIJ1234567890";
+        let sym21 = "ABCDEFGHIJ12345678901";
+        assert_eq!(sym20.len(), 20);
+        assert_eq!(sym21.len(), 21);
+        assert!(is_valid_stock_symbol_format(sym20, Market::Tw));
+        assert!(is_valid_stock_symbol_format(sym20, Market::Us));
+        assert!(!is_valid_stock_symbol_format(sym21, Market::Tw));
+        assert!(!is_valid_stock_symbol_format(sym21, Market::Us));
+        assert!(is_valid_stock_symbol_format("  2330  ", Market::Tw));
+        assert!(is_valid_stock_symbol_format("  AAPL  ", Market::Us));
+        assert!(is_valid_stock_symbol_format(
+            "  ABCDEFGHIJ1234567890  ",
+            Market::Us
+        ));
+
+        // 台股禁止 '-' / '^'，美股允許 '-' / '^'
+        assert!(!is_valid_stock_symbol_format("BRK-B", Market::Tw));
+        assert!(!is_valid_stock_symbol_format("^TWII", Market::Tw));
+        assert!(!is_valid_stock_symbol_format("^GSPC", Market::Tw));
+        assert!(is_valid_stock_symbol_format("^GSPC", Market::Us));
+        assert!(is_valid_stock_symbol_format("BRK-B", Market::Us));
 
         assert!(!is_valid_stock_symbol_format("", Market::Tw));
         assert!(!is_valid_stock_symbol_format("台積電", Market::Tw));

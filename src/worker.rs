@@ -2021,4 +2021,282 @@ mod tests {
         st.emit_indices_fetch_failed(&evt_tx, Some(err));
         assert!(matches!(evt_rx.try_recv(), Ok(WorkerEvent::Error(_))));
     }
+
+    fn make_test_quote(symbol: &str, market: Market, tp: Option<TradingPeriod>) -> QuoteData {
+        QuoteData {
+            symbol: symbol.into(),
+            display_name: symbol.into(),
+            market,
+            price: 100.0,
+            prev_close: 99.0,
+            change: 1.0,
+            change_percent: 1.01,
+            open: Some(99.5),
+            high: Some(101.0),
+            low: Some(99.0),
+            volume: Some(1000),
+            updated_at: "12:00:00".into(),
+            source: "Test",
+            trading_period: tp,
+            intraday_points: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn apply_fetch_results_handle_success_failure_and_index_periods() {
+        let agent = build_agent();
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
+        let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let shutdown = AtomicBool::new(false);
+        let wake = || {};
+        let ctx = WorkerCtx {
+            agent: &agent,
+            cmd_rx: &cmd_rx,
+            evt_tx: &evt_tx,
+            shutdown: &shutdown,
+            wake_ui: &wake,
+        };
+        let mut st = WorkerState::new(AppConfig::default());
+
+        // 1. TW 成功（含 ^TWII period）：清除 tw_consecutive_errors 並回寫 tw_period
+        st.tw_consecutive_errors = 3;
+        let tw_tp = TradingPeriod {
+            reg_start: 1_700_000_000,
+            reg_end: 1_700_016_200,
+            ..TradingPeriod::default()
+        };
+        let mut tw_quotes = HashMap::new();
+        tw_quotes.insert("Tw:2330".into(), make_test_quote("2330", Market::Tw, None));
+        let mut tw_idx = HashMap::new();
+        tw_idx.insert(
+            "^TWII".into(),
+            make_test_quote("^TWII", Market::Tw, Some(tw_tp)),
+        );
+        apply_tw_fetch_result(&ctx, &mut st, Ok(tw_quotes), tw_idx, true, true);
+        assert_eq!(st.tw_consecutive_errors, 0);
+        assert!(st.tw_indices_attempted);
+        assert!(st.tw_indices_initial_done);
+        assert_eq!(st.tw_period, Some(tw_tp));
+        assert!(st.last_tw_probe_utc.is_some());
+        let evts: Vec<_> = evt_rx.try_iter().collect();
+        assert!(
+            evts.iter()
+                .any(|e| matches!(e, WorkerEvent::MarketPeriods(_)))
+        );
+        assert!(
+            evts.iter()
+                .any(|e| matches!(e, WorkerEvent::IndicesUpdated(_)))
+        );
+        assert!(
+            evts.iter()
+                .any(|e| matches!(e, WorkerEvent::QuotesUpdated(_)))
+        );
+        assert!(
+            evts.iter()
+                .any(|e| matches!(e, WorkerEvent::Status(WorkerStatus::Updated)))
+        );
+
+        // 2. TW 失敗：遞增 tw_consecutive_errors 並發出 Error
+        apply_tw_fetch_result(
+            &ctx,
+            &mut st,
+            Err(QuoteError::new(crate::i18n::QuoteErrorKind::NetworkTimeout)),
+            HashMap::new(),
+            true,
+            false,
+        );
+        assert_eq!(st.tw_consecutive_errors, 1);
+        assert!(matches!(evt_rx.try_recv(), Ok(WorkerEvent::Error(_))));
+
+        // 3. US 成功（含 ^GSPC period）：清除 us_consecutive_errors 並回寫 us_period
+        st.us_consecutive_errors = 2;
+        let us_tp = TradingPeriod {
+            reg_start: 1_700_040_000,
+            reg_end: 1_700_063_400,
+            ..TradingPeriod::default()
+        };
+        let mut us_quotes = HashMap::new();
+        us_quotes.insert("Us:NVDA".into(), make_test_quote("NVDA", Market::Us, None));
+        let mut us_idx = HashMap::new();
+        us_idx.insert(
+            "^GSPC".into(),
+            make_test_quote("^GSPC", Market::Us, Some(us_tp)),
+        );
+        apply_us_fetch_result(
+            &ctx,
+            &mut st,
+            UsFetchOutcome {
+                quotes: us_quotes,
+                indices: us_idx,
+                err: None,
+                has_us: true,
+                should_fetch_indices: true,
+                periods_dirty: false,
+            },
+        );
+        assert_eq!(st.us_consecutive_errors, 0);
+        assert!(st.us_indices_attempted);
+        assert!(st.us_indices_initial_done);
+        assert!(st.last_us_indices_fetch.is_some());
+        assert_eq!(st.us_period, Some(us_tp));
+        let us_evts: Vec<_> = evt_rx.try_iter().collect();
+        assert!(
+            us_evts
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::MarketPeriods(_)))
+        );
+        assert!(
+            us_evts
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::IndicesUpdated(_)))
+        );
+        assert!(
+            us_evts
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::QuotesUpdated(_)))
+        );
+
+        // 4. US 失敗：遞增 us_consecutive_errors 並發出 Error
+        apply_us_fetch_result(
+            &ctx,
+            &mut st,
+            UsFetchOutcome {
+                quotes: HashMap::new(),
+                indices: HashMap::new(),
+                err: Some(QuoteError::new(crate::i18n::QuoteErrorKind::NetworkConnect)),
+                has_us: true,
+                should_fetch_indices: false,
+                periods_dirty: false,
+            },
+        );
+        assert_eq!(st.us_consecutive_errors, 1);
+        assert!(matches!(evt_rx.try_recv(), Ok(WorkerEvent::Error(_))));
+
+        // 5. FX 成功與失敗
+        st.fx_consecutive_errors = 4;
+        let mut fx_map = HashMap::new();
+        fx_map.insert(
+            "USD/TWD".into(),
+            FxQuoteData {
+                key: "USD/TWD".into(),
+                rate: 32.5,
+                prev_close: 32.4,
+                change: 0.1,
+                change_percent: 0.31,
+                updated_at: "12:00:00".into(),
+            },
+        );
+        apply_fx_fetch_result(&ctx, &mut st, fx_map, None);
+        assert_eq!(st.fx_consecutive_errors, 0);
+        let fx_evts: Vec<_> = evt_rx.try_iter().collect();
+        assert!(
+            fx_evts
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::FxUpdated(_)))
+        );
+
+        apply_fx_fetch_result(
+            &ctx,
+            &mut st,
+            HashMap::new(),
+            Some(QuoteError::new(crate::i18n::QuoteErrorKind::NetworkTimeout)),
+        );
+        assert_eq!(st.fx_consecutive_errors, 1);
+        assert!(matches!(evt_rx.try_recv(), Ok(WorkerEvent::Error(_))));
+    }
+
+    #[test]
+    fn update_config_resets_only_the_market_whose_watchlist_changed() {
+        let base_cfg = AppConfig::default();
+        let mut st = WorkerState::new(base_cfg.clone());
+        let mark_all_done = |s: &mut WorkerState| {
+            s.tw_initial_done = true;
+            s.tw_indices_attempted = true;
+            s.tw_consecutive_errors = 2;
+            s.us_initial_done = true;
+            s.us_indices_attempted = true;
+            s.us_consecutive_errors = 3;
+            s.fx_initial_done = true;
+            s.fx_consecutive_errors = 4;
+        };
+
+        // 1. 僅新增台股標的 -> 僅重設 TW，US/FX 保持不變
+        mark_all_done(&mut st);
+        let mut cfg_tw = base_cfg.clone();
+        cfg_tw.watchlist.push(StockItem {
+            symbol: "2454".into(),
+            name: "聯發科".into(),
+            market: Market::Tw,
+            shares: 0.0,
+            avg_cost: 0.0,
+        });
+        st.update_config(cfg_tw.clone());
+        assert!(!st.tw_initial_done);
+        assert!(!st.tw_indices_attempted);
+        assert_eq!(st.tw_consecutive_errors, 0);
+        assert!(st.us_initial_done);
+        assert!(st.us_indices_attempted);
+        assert_eq!(st.us_consecutive_errors, 3);
+        assert!(st.fx_initial_done);
+        assert_eq!(st.fx_consecutive_errors, 4);
+
+        // 2. 僅移除美股標的 -> 僅重設 US，TW/FX 保持不變
+        mark_all_done(&mut st);
+        let mut cfg_us = cfg_tw;
+        cfg_us.watchlist.retain(|s| s.symbol != "NVDA");
+        st.update_config(cfg_us.clone());
+        assert!(st.tw_initial_done);
+        assert!(st.tw_indices_attempted);
+        assert_eq!(st.tw_consecutive_errors, 2);
+        assert!(!st.us_initial_done);
+        assert!(!st.us_indices_attempted);
+        assert_eq!(st.us_consecutive_errors, 0);
+        assert!(st.fx_initial_done);
+        assert_eq!(st.fx_consecutive_errors, 4);
+
+        // 3. 僅變動外匯清單 -> 僅重設 FX，TW/US 保持不變
+        mark_all_done(&mut st);
+        let mut cfg_fx = cfg_us;
+        cfg_fx.fx_watchlist.push(FxPair::new("EUR", "TWD"));
+        st.update_config(cfg_fx);
+        assert!(st.tw_initial_done);
+        assert_eq!(st.tw_consecutive_errors, 2);
+        assert!(st.us_initial_done);
+        assert_eq!(st.us_consecutive_errors, 3);
+        assert!(!st.fx_initial_done);
+        assert_eq!(st.fx_consecutive_errors, 0);
+    }
+
+    #[test]
+    fn emit_updated_if_changed_and_drain_pending_channel_disconnect() {
+        let mut st = WorkerState::new(AppConfig::default());
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let wakes = std::sync::atomic::AtomicUsize::new(0);
+        let wake = || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        };
+
+        // 連續呼叫 emit_updated_if_changed 僅送出一次
+        st.emit_updated_if_changed(&evt_tx, &wake);
+        st.emit_updated_if_changed(&evt_tx, &wake);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(evt_rx.try_iter().count(), 1);
+
+        st.emit_updating(&evt_tx, &wake);
+        st.emit_updated_if_changed(&evt_tx, &wake);
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+        assert_eq!(evt_rx.try_iter().count(), 2);
+
+        // drain_pending: 正常清空佇列後回傳 true；通道斷線時設定 shutdown 並回傳 false
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
+        let shutdown = AtomicBool::new(false);
+        cmd_tx.send(WorkerCommand::SetMinimized(true)).unwrap();
+        assert!(st.drain_pending(&cmd_rx, &shutdown));
+        assert!(st.minimized);
+        assert!(!shutdown.load(Ordering::Acquire));
+
+        drop(cmd_tx);
+        assert!(!st.drain_pending(&cmd_rx, &shutdown));
+        assert!(shutdown.load(Ordering::Acquire));
+    }
 }

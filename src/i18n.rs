@@ -1971,4 +1971,152 @@ mod tests {
             assert_eq!(lang.index_name_short("UNKNOWN"), "");
         }
     }
+
+    #[test]
+    fn parameterized_formatters_and_labels_cover_all_four_languages() {
+        let codes = [
+            "TWD", "USD", "JPY", "CNY", "EUR", "HKD", "GBP", "KRW", "AUD", "CAD", "SGD", "CHF",
+            "THB", "VND", "MYR", "NZD",
+        ];
+
+        for lang in [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
+            let src_upd = lang.source_updated("Cnyes", "12:34:56");
+            assert!(src_upd.contains("Cnyes") && src_upd.contains("12:34:56"));
+
+            let save_err = lang.save_failed_msg("disk full");
+            assert!(save_err.contains("disk full"));
+
+            let bak_msg = lang.config_corrupted_backed_up_msg("config.dat.bak");
+            assert!(bak_msg.contains("config.dat.bak"));
+
+            for mode in RefreshMode::all() {
+                assert!(!lang.refresh_label(mode).trim().is_empty());
+            }
+            for cs in [
+                ColorScheme::TwRedUp,
+                ColorScheme::UsGreenUp,
+                ColorScheme::AutoByMarket,
+            ] {
+                assert!(!lang.color_scheme_label(cs).trim().is_empty());
+            }
+            for ls in [
+                LanguageSetting::Auto,
+                LanguageSetting::ZhTw,
+                LanguageSetting::ZhCn,
+                LanguageSetting::En,
+                LanguageSetting::Ja,
+            ] {
+                assert!(!lang.lang_setting_label(ls).trim().is_empty());
+            }
+
+            assert!(lang.update_up_to_date("1.6.1").contains("1.6.1"));
+            assert!(lang.update_available("1.7.0").contains("1.7.0"));
+            assert!(lang.update_failed("timeout").contains("timeout"));
+            let body = lang.update_prompt_body("1.6.1", "1.7.0");
+            assert!(body.contains("1.6.1") && body.contains("1.7.0"));
+
+            let det_open = lang.detail_window_title("2330", "台積電");
+            assert!(det_open.contains("2330") && det_open.contains("台積電"));
+            let det_closed = lang.detail_window_title_closed("NVDA", "NVIDIA");
+            assert!(det_closed.contains("NVDA") && det_closed.contains("NVIDIA"));
+            assert!(lang.detail_trading_day_tag("04/08").contains("04/08"));
+            let det_footer = lang.detail_footer_source("Yahoo", "09:30:00");
+            assert!(det_footer.contains("Yahoo") && det_footer.contains("09:30:00"));
+
+            for code in codes {
+                assert!(
+                    !lang.currency_name(code).is_empty(),
+                    "missing currency_name({code}) for {lang:?}"
+                );
+            }
+            assert_eq!(lang.currency_name("ZZZ"), "");
+            assert!(!lang.fx_pair_name("USD", "TWD").is_empty());
+            assert_eq!(lang.fx_pair_name("XXX", "YYY"), "XXX / YYY");
+
+            assert!(lang.about_version_label("1.6.1", true).contains("Store"));
+            assert!(lang.about_version_label("1.6.1", false).contains("GitHub"));
+
+            let del_pos = lang.confirm_delete_stock_msg("2330", "台積電", true);
+            assert!(del_pos.contains("2330") && del_pos.contains("台積電"));
+            let del_no_pos = lang.confirm_delete_stock_msg("NVDA", "NVDA", false);
+            assert!(del_no_pos.contains("NVDA") && !del_no_pos.contains("(NVDA)"));
+            let del_empty_name = lang.confirm_delete_stock_msg("AAPL", "", false);
+            assert!(del_empty_name.contains("AAPL"));
+            assert!(lang.confirm_delete_fx_msg("USD/TWD").contains("USD/TWD"));
+        }
+    }
+
+    #[test]
+    fn all_quote_update_save_errors_and_resolve_lang_covered() {
+        let all_quote_kinds = [
+            (QuoteErrorKind::TwConnectionFailed, true),
+            (QuoteErrorKind::NetworkTimeout, true),
+            (QuoteErrorKind::NetworkConnect, true),
+            (QuoteErrorKind::HttpStatus(408), true),
+            (QuoteErrorKind::HttpStatus(429), true),
+            (QuoteErrorKind::HttpStatus(500), true),
+            (QuoteErrorKind::HttpStatus(599), true),
+            (QuoteErrorKind::HttpStatus(404), false),
+            (QuoteErrorKind::InvalidResponse, false),
+            (QuoteErrorKind::QuoteNotFound, false),
+            (QuoteErrorKind::NoCurrentPrice, false),
+            (QuoteErrorKind::NoIntradayData, false),
+            (QuoteErrorKind::InvalidSymbol, false),
+            (QuoteErrorKind::InvalidFxPair, false),
+            (QuoteErrorKind::SearchConnect, true),
+            (QuoteErrorKind::SearchParse, false),
+        ];
+
+        for (kind, expect_net) in all_quote_kinds {
+            let qe = QuoteError::new(kind);
+            assert_eq!(qe.is_network_error(), expect_net, "kind={kind:?}");
+            for lang in [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
+                let s = qe.summary(lang);
+                assert!(!s.trim().is_empty());
+                // 無 prefix 時，英文摘要首字必須大寫
+                if lang == Lang::En {
+                    let first = s.chars().next().unwrap();
+                    assert!(
+                        !first.is_ascii_lowercase(),
+                        "English summary without prefix must be capitalized: {s}"
+                    );
+                }
+                // detail 為 None 時 diagnostic 須等於 summary（不附帶技術詳情標題）
+                assert_eq!(qe.diagnostic(lang), s);
+                let qe_blank_det = QuoteError::new(kind).with_detail("   ");
+                assert_eq!(qe_blank_det.diagnostic(lang), s);
+            }
+        }
+
+        let all_update_errors = [
+            UpdateError::Timeout,
+            UpdateError::Network,
+            UpdateError::HttpStatus(502),
+            UpdateError::InvalidResponse,
+        ];
+        let all_save_errors = [
+            SaveError::RefuseOverwriteUnbacked,
+            SaveError::SerializeFailed("json".into()),
+            SaveError::InputTooLarge,
+            SaveError::DpapiFailed,
+            SaveError::CreateDirFailed("perm".into()),
+            SaveError::WriteTempFailed("io".into()),
+            SaveError::RenameFailed("lock".into()),
+            SaveError::TargetNotFound,
+        ];
+        for lang in [Lang::ZhTw, Lang::ZhCn, Lang::En, Lang::Ja] {
+            for ue in &all_update_errors {
+                assert!(!ue.summary(lang).trim().is_empty());
+            }
+            for se in &all_save_errors {
+                assert!(!se.describe(lang).trim().is_empty());
+            }
+        }
+
+        assert_eq!(resolve_lang(LanguageSetting::Auto), detect_os_lang());
+        assert_eq!(resolve_lang(LanguageSetting::ZhTw), Lang::ZhTw);
+        assert_eq!(resolve_lang(LanguageSetting::ZhCn), Lang::ZhCn);
+        assert_eq!(resolve_lang(LanguageSetting::En), Lang::En);
+        assert_eq!(resolve_lang(LanguageSetting::Ja), Lang::Ja);
+    }
 }

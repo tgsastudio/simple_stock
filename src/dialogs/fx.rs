@@ -28,6 +28,23 @@ const ID_FX_ADD_OK: i32 = 505;
 const ID_FX_ADD_CANCEL: i32 = 506;
 const ID_FX_ADD_QUICK_BASE: i32 = 510;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FxPairCheckError {
+    SameCurrency,
+    Duplicate,
+}
+
+/// 驗證新增貨幣對是否合法（不同幣別且尚未重複加入）
+fn validate_new_fx_pair(pair: &FxPair, existing_keys: &[String]) -> Result<(), FxPairCheckError> {
+    if !pair.is_valid() {
+        Err(FxPairCheckError::SameCurrency)
+    } else if existing_keys.iter().any(|k| k == &pair.key()) {
+        Err(FxPairCheckError::Duplicate)
+    } else {
+        Ok(())
+    }
+}
+
 struct AddFxState<'a> {
     theme: DlgTheme,
     lang: Lang,
@@ -116,39 +133,49 @@ unsafe extern "system" fn add_fx_wndproc(
             {
                 let (b, q) = POPULAR_FX_PAIRS[(id - ID_FX_ADD_QUICK_BASE) as usize];
                 let pair = FxPair::new(b, q);
-                if st.existing_keys.iter().any(|k| k == &pair.key()) {
-                    set_ctrl_text(hwnd, ID_FX_ADD_HINT, st.lang.fx_err_duplicate());
-                } else {
-                    let save_res = {
-                        let mut cb = st.save_fn.borrow_mut();
-                        cb(&pair)
-                    };
-                    if let Err((lang, err)) = save_res {
-                        show_save_failed_alert(hwnd, st.dark, lang, &err);
-                        return 0;
+                match validate_new_fx_pair(&pair, &st.existing_keys) {
+                    Err(FxPairCheckError::SameCurrency) => {
+                        set_ctrl_text(hwnd, ID_FX_ADD_HINT, st.lang.fx_err_same_currency());
                     }
-                    *st.result.borrow_mut() = Some(pair);
-                    st.done.store(true, Ordering::Release);
+                    Err(FxPairCheckError::Duplicate) => {
+                        set_ctrl_text(hwnd, ID_FX_ADD_HINT, st.lang.fx_err_duplicate());
+                    }
+                    Ok(()) => {
+                        let save_res = {
+                            let mut cb = st.save_fn.borrow_mut();
+                            cb(&pair)
+                        };
+                        if let Err((lang, err)) = save_res {
+                            show_save_failed_alert(hwnd, st.dark, lang, &err);
+                            return 0;
+                        }
+                        *st.result.borrow_mut() = Some(pair);
+                        st.done.store(true, Ordering::Release);
+                    }
                 }
             } else if id == ID_FX_ADD_OK || id == IDOK {
                 let b_idx = combo_sel_index(hwnd, ID_FX_ADD_BASE).min(COMMON_CURRENCIES.len() - 1);
                 let q_idx = combo_sel_index(hwnd, ID_FX_ADD_QUOTE).min(COMMON_CURRENCIES.len() - 1);
                 let pair = FxPair::new(COMMON_CURRENCIES[b_idx], COMMON_CURRENCIES[q_idx]);
-                if !pair.is_valid() {
-                    set_ctrl_text(hwnd, ID_FX_ADD_HINT, st.lang.fx_err_same_currency());
-                } else if st.existing_keys.iter().any(|k| k == &pair.key()) {
-                    set_ctrl_text(hwnd, ID_FX_ADD_HINT, st.lang.fx_err_duplicate());
-                } else {
-                    let save_res = {
-                        let mut cb = st.save_fn.borrow_mut();
-                        cb(&pair)
-                    };
-                    if let Err((lang, err)) = save_res {
-                        show_save_failed_alert(hwnd, st.dark, lang, &err);
-                        return 0;
+                match validate_new_fx_pair(&pair, &st.existing_keys) {
+                    Err(FxPairCheckError::SameCurrency) => {
+                        set_ctrl_text(hwnd, ID_FX_ADD_HINT, st.lang.fx_err_same_currency());
                     }
-                    *st.result.borrow_mut() = Some(pair);
-                    st.done.store(true, Ordering::Release);
+                    Err(FxPairCheckError::Duplicate) => {
+                        set_ctrl_text(hwnd, ID_FX_ADD_HINT, st.lang.fx_err_duplicate());
+                    }
+                    Ok(()) => {
+                        let save_res = {
+                            let mut cb = st.save_fn.borrow_mut();
+                            cb(&pair)
+                        };
+                        if let Err((lang, err)) = save_res {
+                            show_save_failed_alert(hwnd, st.dark, lang, &err);
+                            return 0;
+                        }
+                        *st.result.borrow_mut() = Some(pair);
+                        st.done.store(true, Ordering::Release);
+                    }
                 }
             } else if id == ID_FX_ADD_CANCEL || id == IDCANCEL {
                 st.done.store(true, Ordering::Release);
@@ -560,6 +587,23 @@ fn format_amount_input_live(raw: &str) -> Option<String> {
     Some(out)
 }
 
+/// 依原始字串與格式化後字串計算維持相同非逗號字元數的新游標位置
+fn remap_caret_for_thousands(raw: &str, formatted: &str, sel_end: usize) -> usize {
+    let non_comma_before = raw.chars().take(sel_end).filter(|&c| c != ',').count();
+    let mut new_pos: usize = 0;
+    let mut seen: usize = 0;
+    for ch in formatted.chars() {
+        if seen >= non_comma_before {
+            break;
+        }
+        new_pos += ch.len_utf16();
+        if ch != ',' {
+            seen += 1;
+        }
+    }
+    new_pos
+}
+
 /// 格式化指定金額輸入欄的千分位並精準保留游標位置（須在 `st.updating == true` 下呼叫）
 fn format_edit_thousands_keep_caret(hwnd: HWND, id: i32) {
     let raw = get_ctrl_text(hwnd, id);
@@ -582,26 +626,11 @@ fn format_edit_thousands_keep_caret(hwnd: HWND, id: i32) {
             (&mut sel_start as *mut u32) as usize,
             (&mut sel_end as *mut u32) as LPARAM,
         );
-        let non_comma_before = raw
-            .chars()
-            .take(sel_end as usize)
-            .filter(|&c| c != ',')
-            .count();
 
         let w = to_wide(&formatted);
         SetWindowTextW(ctrl, w.as_ptr());
 
-        let mut new_pos: usize = 0;
-        let mut seen: usize = 0;
-        for ch in formatted.chars() {
-            if seen >= non_comma_before {
-                break;
-            }
-            new_pos += ch.len_utf16();
-            if ch != ',' {
-                seen += 1;
-            }
-        }
+        let new_pos = remap_caret_for_thousands(&raw, &formatted, sel_end as usize);
         SendMessageW(ctrl, EM_SETSEL, new_pos, new_pos as LPARAM);
     }
 }
@@ -1056,5 +1085,41 @@ mod tests {
         assert_eq!(format_amount_input_live("0.25").as_deref(), Some("0.25"));
         assert_eq!(format_amount_input_live("").as_deref(), Some(""));
         assert_eq!(format_amount_input_live("abc"), None);
+
+        // 1e15 上限邊界測試
+        assert_eq!(
+            parse_amount_input("1000000000000000"),
+            Some(1_000_000_000_000_000.0)
+        );
+        assert_eq!(parse_amount_input("1000000000000001"), None);
+
+        // 千分位格式化游標保留測試
+        // "1000" 在尾端(4) -> "1,000" 尾端(5)
+        assert_eq!(remap_caret_for_thousands("1000", "1,000", 4), 5);
+        // "1000" 在 '1' 後(1 -> 非逗號1字元) -> "1,000" 在 '1' 後 ',' 前(1)
+        assert_eq!(remap_caret_for_thousands("1000", "1,000", 1), 1);
+        // "1000" 在第 1 個 '0' 後(2 -> 非逗號2字元) -> "1,000" 在 "1,0" 後(3)
+        assert_eq!(remap_caret_for_thousands("1000", "1,000", 2), 3);
+        // "1,2345" 在 '5' 前(5 -> 非逗號4字元) -> "12,345" 在 '5' 前(5)
+        assert_eq!(remap_caret_for_thousands("1,2345", "12,345", 5), 5);
+        // "1000.25" 在小數點後(6 -> 5非逗號) -> "1,000.25"(7)
+        assert_eq!(remap_caret_for_thousands("1000.25", "1,000.25", 6), 7);
+    }
+
+    #[test]
+    fn test_validate_new_fx_pair() {
+        let existing = vec!["USD/TWD".to_string(), "JPY/TWD".to_string()];
+        assert_eq!(
+            validate_new_fx_pair(&FxPair::new("USD", "USD"), &existing),
+            Err(FxPairCheckError::SameCurrency)
+        );
+        assert_eq!(
+            validate_new_fx_pair(&FxPair::new("usd", "twd"), &existing),
+            Err(FxPairCheckError::Duplicate)
+        );
+        assert_eq!(
+            validate_new_fx_pair(&FxPair::new("EUR", "TWD"), &existing),
+            Ok(())
+        );
     }
 }

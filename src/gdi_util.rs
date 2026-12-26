@@ -106,6 +106,10 @@ mod tests {
         assert_eq!(scale_px(192, 10), 20);
         assert_eq!(scale_px(288, 10), 30);
         assert_eq!(scale_px(192, 0), 0);
+        assert_eq!(scale_px(96, -10), -10);
+        assert_eq!(scale_px(120, -10), -13);
+        assert_eq!(scale_px(144, -10), -15);
+        assert_eq!(scale_px(192, -10), -20);
     }
 
     #[test]
@@ -141,6 +145,20 @@ mod tests {
 
         unsafe {
             ReleaseDC(ptr::null_mut(), screen_dc);
+        }
+    }
+
+    #[test]
+    fn back_buffer_handles_null_hdc_overflow_size_and_drop() {
+        let mut bb = BackBuffer::empty();
+        // 傳入 null HDC 且尺寸超出 bitmap 限制時，CreateCompatibleBitmap 失敗並安全退回空狀態
+        bb.ensure(ptr::null_mut(), i32::MAX, i32::MAX);
+        assert!(bb.dc().is_null());
+
+        // 傳入 null HDC 且正常尺寸不會 panic，離開作用域時由 Drop 安全釋放
+        {
+            let mut scoped = BackBuffer::empty();
+            scoped.ensure(ptr::null_mut(), 32, 32);
         }
     }
 }

@@ -354,13 +354,14 @@ impl AppState {
             y = self.paint_filter_tabs(&ctx, y, tw_is_open, us_phase, &mut hits);
 
             // 3. 自選股／匯率捲動清單卡片（帶裁切區域與細緻捲軸）
-            let bottom_bar_h = if ctx.mode == ViewMode::FloatingWidget
-                && self.last_error.is_none()
-                && !self.config.skip_save_on_unbacked
-            {
-                0
-            } else {
+            let bottom_bar_h = if should_show_bottom_bar(
+                ctx.mode,
+                self.last_error.is_some(),
+                self.config.skip_save_on_unbacked,
+            ) {
                 self.sc(24)
+            } else {
+                0
             };
             self.paint_list_area(&ctx, y, bottom_bar_h, &mut hits);
 

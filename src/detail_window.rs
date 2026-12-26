@@ -739,31 +739,48 @@ impl DetailState {
 
     fn map_mouse_to_point(&self, x: i32, y: i32) -> Option<usize> {
         let chart = self.chart.as_ref()?;
-        let n = chart.points.len();
-        if n == 0 {
-            return None;
-        }
-        let pr = &self.plot_rect;
-        if x < pr.left || x > pr.right || y < pr.top || y > pr.bottom {
-            return None;
-        }
-        let plot_w = (pr.right - pr.left).max(1);
-        let axis = resolve_chart_time_axis(
-            self.item.market,
+        map_chart_point_at_pos(
             chart,
+            self.item.market,
             self.config.include_us_extended && !self.is_index,
-        );
-        map_x_to_point_index(
+            &self.plot_rect,
             x,
-            pr.left,
-            plot_w,
-            &chart.points,
-            axis.start_ts,
-            axis.end_ts,
+            y,
             self.sc(12),
         )
-        .filter(|&idx| chart.points.get(idx).is_some_and(|pt| pt.price.is_finite()))
     }
+}
+
+/// 依游標位置映射至走勢圖資料點索引，並過濾非有限價格 (`NaN` / `Inf`)
+fn map_chart_point_at_pos(
+    chart: &IntradayChartData,
+    market: Market,
+    include_ext: bool,
+    plot_rect: &RECT,
+    x: i32,
+    y: i32,
+    tol: i32,
+) -> Option<usize> {
+    if chart.points.is_empty()
+        || x < plot_rect.left
+        || x > plot_rect.right
+        || y < plot_rect.top
+        || y > plot_rect.bottom
+    {
+        return None;
+    }
+    let plot_w = (plot_rect.right - plot_rect.left).max(1);
+    let axis = resolve_chart_time_axis(market, chart, include_ext);
+    map_x_to_point_index(
+        x,
+        plot_rect.left,
+        plot_w,
+        &chart.points,
+        axis.start_ts,
+        axis.end_ts,
+        tol,
+    )
+    .filter(|&idx| chart.points.get(idx).is_some_and(|pt| pt.price.is_finite()))
 }
 
 struct KvCell<'a> {

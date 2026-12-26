@@ -325,6 +325,11 @@ fn should_prevent_sleep(view_mode: ViewMode, is_focused: bool, minimized: bool) 
     view_mode == ViewMode::Standard && is_focused && !minimized
 }
 
+/// 判斷底部狀態列是否應顯示（標準模式一律顯示；浮動模式僅於有錯誤或唯讀防護時顯示）
+fn should_show_bottom_bar(mode: ViewMode, has_error: bool, skip_save_on_unbacked: bool) -> bool {
+    mode != ViewMode::FloatingWidget || has_error || skip_save_on_unbacked
+}
+
 /// 主視窗底部狀態列可顯示的錯誤類型（報價網路／解析錯誤或設定檔寫入錯誤）
 #[derive(Debug, Clone)]
 enum AppError {
