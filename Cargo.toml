@@ -1,6 +1,6 @@
 [package]
 name = "simple_stock"
-version = "1.6.1"
+version = "1.6.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Lightweight Windows real-time stock dashboard for Taiwan and US markets"
