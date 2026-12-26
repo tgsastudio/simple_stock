@@ -292,6 +292,10 @@ struct TwBatchAcc<'a> {
     any_source_responded: bool,
     last_err: Option<QuoteError>,
     by_code: HashMap<String, Vec<&'a StockItem>>,
+    /// 本輪批次中 TWSE/TPEx MIS 已因逾時／連線失敗而短路，後續大盤備援不再重試
+    mis_short_circuited: bool,
+    /// 本輪批次中 Yahoo 已因逾時／連線失敗而短路，後續大盤備援不再重試
+    yahoo_short_circuited: bool,
 }
 
 impl<'a> TwBatchAcc<'a> {
@@ -311,6 +315,8 @@ impl<'a> TwBatchAcc<'a> {
             any_source_responded: false,
             last_err: None,
             by_code,
+            mis_short_circuited: false,
+            yahoo_short_circuited: false,
         }
     }
 
@@ -487,6 +493,7 @@ fn fetch_mis_tw_missing_into(
                 let stop = should_short_circuit_batch(&qe);
                 acc.last_err = Some(qe);
                 if stop {
+                    acc.mis_short_circuited = true;
                     break;
                 }
             }
@@ -585,6 +592,7 @@ fn fetch_yahoo_tw_missing_into(
                 acc.details.push(detail);
                 acc.last_err = Some(err);
                 if stop {
+                    acc.yahoo_short_circuited = true;
                     break;
                 }
             }
@@ -639,7 +647,13 @@ pub fn fetch_tw_batch_with_indices_and_cancel(
 
     if items.is_empty() {
         if include_indices
-            && let Some(fb_err) = fetch_tw_indices_fallbacks(agent, &mut acc.indices_result, cancel)
+            && let Some(fb_err) = fetch_tw_indices_fallbacks(
+                agent,
+                &mut acc.indices_result,
+                acc.mis_short_circuited,
+                acc.yahoo_short_circuited,
+                cancel,
+            )
         {
             acc.last_err = Some(fb_err);
         }
@@ -675,7 +689,13 @@ pub fn fetch_tw_batch_with_indices_and_cancel(
     }
 
     if include_indices && !cancel.load(Ordering::Acquire) {
-        let _ = fetch_tw_indices_fallbacks(agent, &mut acc.indices_result, cancel);
+        let _ = fetch_tw_indices_fallbacks(
+            agent,
+            &mut acc.indices_result,
+            acc.mis_short_circuited,
+            acc.yahoo_short_circuited,
+            cancel,
+        );
     }
 
     acc.into_results(items.is_empty())
@@ -803,6 +823,8 @@ fn fetch_yahoo_missing_indices(
 fn fetch_tw_indices_fallbacks(
     agent: &ureq::Agent,
     indices_result: &mut HashMap<String, QuoteData>,
+    skip_mis: bool,
+    skip_yahoo: bool,
     cancel: &AtomicBool,
 ) -> Option<QuoteError> {
     let mut last_err: Option<QuoteError> = None;
@@ -813,7 +835,7 @@ fn fetch_tw_indices_fallbacks(
         .filter(|spec| !indices_result.contains_key(spec.id))
         .filter_map(|spec| spec.mis_channel.map(str::to_string))
         .collect();
-    if !channels.is_empty() && !cancel.load(Ordering::Acquire) {
+    if !skip_mis && !channels.is_empty() && !cancel.load(Ordering::Acquire) {
         match fetch_mis_json(agent, &channels) {
             Ok(body) => parse_mis_tw_indices_response(&body, indices_result),
             Err(e) => last_err = Some(e),
@@ -821,8 +843,9 @@ fn fetch_tw_indices_fallbacks(
     }
 
     // Step 3: Yahoo Finance fallback for any still-missing TW market indices
-    if let Some(yahoo_err) =
-        fetch_yahoo_missing_indices(agent, TW_MARKET_INDICES, indices_result, cancel)
+    if !skip_yahoo
+        && let Some(yahoo_err) =
+            fetch_yahoo_missing_indices(agent, TW_MARKET_INDICES, indices_result, cancel)
     {
         last_err = Some(yahoo_err);
     }
@@ -1811,17 +1834,22 @@ pub fn fetch_us_batch_with_indices_and_cancel(
         .copied()
         .filter(|i| !stock_map.contains_key(&i.key()))
         .collect();
+    let mut yahoo_short_circuited = false;
     if !missing_stocks.is_empty() {
         let (fallback_map, fb_err) =
             fetch_us_quotes_with_cancel(agent, &missing_stocks, false, cancel);
         stock_map.extend(fallback_map);
+        if fb_err.as_ref().is_some_and(should_short_circuit_batch) {
+            yahoo_short_circuited = true;
+        }
         if fb_err.is_some() {
             last_err = fb_err;
         }
     }
 
-    // 缺漏的美股大盤指數退回 Yahoo Finance v8 chart 備援
+    // 缺漏的美股大盤指數退回 Yahoo Finance v8 chart 備援（Yahoo 本輪已短路則不再重試）
     if include_indices
+        && !yahoo_short_circuited
         && let Some(idx_fb_err) =
             fetch_yahoo_missing_indices(agent, US_MARKET_INDICES, &mut indices_map, cancel)
     {

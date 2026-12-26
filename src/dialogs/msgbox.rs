@@ -677,19 +677,11 @@ unsafe extern "system" fn msgbox_wndproc(
         }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
-            st.result.set(match id {
-                ID_MSG_OK => match st.kind {
-                    MsgKind::Warn => MsgResult::Ok,
-                    MsgKind::Confirm => MsgResult::No,
-                },
-                ID_MSG_YES => MsgResult::Yes,
-                IDCANCEL => match st.kind {
-                    MsgKind::Warn => MsgResult::Ok,    // Esc 關閉警示＝確定
-                    MsgKind::Confirm => MsgResult::No, // Esc＝否（安全）
-                },
-                _ => MsgResult::No,
-            });
-            st.done.store(true, Ordering::Release);
+            let notify = ((wparam >> 16) & 0xFFFF) as u16;
+            if let Some(res) = resolve_msgbox_command(st.kind, id, notify) {
+                st.result.set(res);
+                st.done.store(true, Ordering::Release);
+            }
             0
         }
         WM_CLOSE => {
@@ -708,6 +700,96 @@ unsafe extern "system" fn msgbox_wndproc(
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn resolve_msgbox_command(kind: MsgKind, id: i32, notify: u16) -> Option<MsgResult> {
+    if notify != 0 {
+        return None;
+    }
+    match id {
+        ID_MSG_OK => Some(match kind {
+            MsgKind::Warn => MsgResult::Ok,
+            MsgKind::Confirm => MsgResult::No,
+        }),
+        ID_MSG_YES => Some(MsgResult::Yes),
+        ID_MSG_NO => Some(MsgResult::No),
+        IDCANCEL => Some(match kind {
+            MsgKind::Warn => MsgResult::Ok,    // Esc 關閉警示＝確定
+            MsgKind::Confirm => MsgResult::No, // Esc＝否（安全）
+        }),
+        _ => None,
+    }
+}
+
+/// Win32 原生多行 EDIT 控制項僅辨識 `\r\n` 換行，將獨立 `\n` 正規化為 `\r\n`。
+fn normalize_edit_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+const MSG_CLIENT_W_L: i32 = 380;
+const MSG_PAD_L: i32 = 16;
+const MSG_ICON_W_L: i32 = 40;
+const MSG_GAP_L: i32 = 12;
+const MSG_BTN_W_L: i32 = 64;
+const MSG_BTN_H_L: i32 = 22;
+const MSG_CONTENT_TOP_L: i32 = 16;
+const MSG_BTN_GAP_L: i32 = 14;
+const MSG_BOTTOM_L: i32 = 16;
+const MSG_MIN_BODY_H_L: i32 = 19;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThemedMessageLayout {
+    client_h_l: i32,
+    body_h_l: i32,
+    body_area_h_l: i32,
+    buttons_y_l: i32,
+    outer_w: i32,
+    outer_h: i32,
+    body_scrollable: bool,
+}
+
+/// 依 DPI 與螢幕工作區高度夾限主題訊息框高度；超長訊息改以可捲動編輯區呈現，
+/// 確保底部按鈕永遠落在工作區內且內容不被截斷。
+fn compute_themed_message_layout(
+    dpi: u32,
+    work_area_h: i32,
+    ideal_body_h_l: i32,
+) -> ThemedMessageLayout {
+    let body_h_l = ideal_body_h_l.max(MSG_MIN_BODY_H_L);
+    let ideal_body_area_h_l = body_h_l.max(MSG_ICON_W_L);
+    let ideal_buttons_y_l = MSG_CONTENT_TOP_L + ideal_body_area_h_l + MSG_BTN_GAP_L;
+    let ideal_client_h_l = ideal_buttons_y_l + MSG_BTN_H_L + MSG_BOTTOM_L;
+    let (outer_w, ideal_outer_h) = dlg_outer_size(dpi, MSG_CLIENT_W_L, ideal_client_h_l);
+    let max_outer_h = work_area_h - sc(dpi, 16);
+    if ideal_outer_h <= max_outer_h || ideal_body_area_h_l <= MSG_ICON_W_L {
+        return ThemedMessageLayout {
+            client_h_l: ideal_client_h_l,
+            body_h_l,
+            body_area_h_l: ideal_body_area_h_l,
+            buttons_y_l: ideal_buttons_y_l,
+            outer_w,
+            outer_h: ideal_outer_h,
+            body_scrollable: false,
+        };
+    }
+
+    let excess_px = ideal_outer_h - max_outer_h;
+    let scale = dpi as f32 / 96.0;
+    let shrink_l =
+        ((excess_px as f32 / scale).ceil() as i32).clamp(0, ideal_body_area_h_l - MSG_ICON_W_L);
+    let body_area_h_l = ideal_body_area_h_l - shrink_l;
+    let buttons_y_l = MSG_CONTENT_TOP_L + body_area_h_l + MSG_BTN_GAP_L;
+    let client_h_l = buttons_y_l + MSG_BTN_H_L + MSG_BOTTOM_L;
+    let (_, outer_h) = dlg_outer_size(dpi, MSG_CLIENT_W_L, client_h_l);
+    ThemedMessageLayout {
+        client_h_l,
+        body_h_l: body_area_h_l,
+        body_area_h_l,
+        buttons_y_l,
+        outer_w,
+        outer_h,
+        body_scrollable: true,
     }
 }
 
@@ -740,38 +822,23 @@ pub fn show_themed_message(
     // 版面一律以「邏輯座標」配置（create_ctrl 內部會做一次 sc() 縮放，不可再傳實體座標）。
     // 僅「視窗外框尺寸」與「WM_PAINT 圖示座標」使用實體像素。
     let scale = dpi as f32 / 96.0;
-    let client_w_l = 380i32;
-    let pad_l = 16i32;
-    let icon_w_l = 40i32;
-    let gap_l = 12i32;
-    let btn_w_l = 64i32;
-    let btn_h_l = 22i32;
+    let client_w_l = MSG_CLIENT_W_L;
+    let pad_l = MSG_PAD_L;
+    let icon_w_l = MSG_ICON_W_L;
+    let gap_l = MSG_GAP_L;
+    let btn_w_l = MSG_BTN_W_L;
+    let btn_h_l = MSG_BTN_H_L;
     let text_avail_l = client_w_l - pad_l * 2 - icon_w_l - gap_l;
     // body 靜態文字（邏輯）：先以實體量測再換回邏輯，至少一行高
     let body_h_phys = wrap_height(lang, dpi, 13, s(text_avail_l), body);
-    let body_h_l = ((body_h_phys as f32 / scale).ceil() as i32).max(19);
-    let content_top_l = 16i32;
-    let body_area_h_l = body_h_l.max(icon_w_l);
-    let buttons_y_l = content_top_l + body_area_h_l + 14;
-    let client_h_l = buttons_y_l + btn_h_l + 16;
-    // 客戶區 → 視窗外框（含標題列/邊框）
-    let mut wr = RECT {
-        left: 0,
-        top: 0,
-        right: s(client_w_l),
-        bottom: s(client_h_l),
-    };
-    unsafe {
-        AdjustWindowRectExForDpi(
-            &mut wr,
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            0,
-            WS_EX_DLGMODALFRAME,
-            dpi,
-        );
-    }
-    let dlg_w = wr.right - wr.left;
-    let dlg_h = wr.bottom - wr.top;
+    let ideal_body_h_l = ((body_h_phys as f32 / scale).ceil() as i32).max(MSG_MIN_BODY_H_L);
+    let (_, _, _, wa_h) = parent_work_area(parent);
+    let layout = compute_themed_message_layout(dpi, wa_h, ideal_body_h_l);
+    let body_h_l = layout.body_h_l;
+    let content_top_l = MSG_CONTENT_TOP_L;
+    let body_area_h_l = layout.body_area_h_l;
+    let buttons_y_l = layout.buttons_y_l;
+    let (dlg_w, dlg_h) = (layout.outer_w, layout.outer_h);
     let (px, py) = center_pos(parent, dlg_w, dlg_h);
     let title_w = to_wide(title);
 
@@ -804,21 +871,41 @@ pub fn show_themed_message(
     let btn_font = font_semibold_for_lang(lang, s(12));
     let icon_font = font_bold_for_lang(lang, s(20));
 
-    // body 靜態文字（邏輯座標；自動換行、主題色）
-    create_ctrl(
-        dlg,
-        dpi,
-        dark,
-        "STATIC",
-        body,
-        SS_NOPREFIX,
-        pad_l + icon_w_l + gap_l,
-        content_top_l + (body_area_h_l - body_h_l) / 2,
-        text_avail_l,
-        body_h_l,
-        0,
-        body_font,
-    );
+    // body 靜態文字（邏輯座標；自動換行、主題色）；超長訊息改為唯讀可捲動編輯區
+    let body_x_l = pad_l + icon_w_l + gap_l;
+    if layout.body_scrollable {
+        let edit_body = normalize_edit_newlines(body);
+        let body_edit = create_ctrl(
+            dlg,
+            dpi,
+            dark,
+            "EDIT",
+            &edit_body,
+            WS_BORDER | WS_VSCROLL | ES_MULTILINE_STYLE | ES_READONLY_STYLE | WS_TABSTOP,
+            body_x_l,
+            content_top_l,
+            text_avail_l,
+            body_h_l,
+            0,
+            body_font,
+        );
+        apply_multiline_edit_padding(body_edit, dpi);
+    } else {
+        create_ctrl(
+            dlg,
+            dpi,
+            dark,
+            "STATIC",
+            body,
+            SS_NOPREFIX,
+            body_x_l,
+            content_top_l + (body_area_h_l - body_h_l) / 2,
+            text_avail_l,
+            body_h_l,
+            0,
+            body_font,
+        );
+    }
 
     // 按鈕（owner-draw，邏輯座標）
     let by = buttons_y_l;
@@ -1984,6 +2071,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 超長錯誤訊息（如 OS 長路徑／權限錯誤）於矮工作區須被夾限並改為可捲動，
+    /// 確保對話框不超出工作區且底部按鈕仍可見；一般短訊息維持原本靜態版面。
+    #[test]
+    fn themed_msgbox_layout_clamps_long_body_to_work_area() {
+        for &dpi in &[96u32, 120, 168, 192, 240, 288] {
+            let work_area_h = 700;
+            let layout = compute_themed_message_layout(dpi, work_area_h, 1200);
+            assert!(layout.body_scrollable, "極長訊息應改為可捲動 @{}dpi", dpi);
+            assert_eq!(layout.body_h_l, layout.body_area_h_l);
+            assert!(layout.body_area_h_l >= MSG_ICON_W_L);
+            assert!(
+                layout.outer_h <= work_area_h - sc(dpi, 16),
+                "對話框外框應夾限於工作區 @{}dpi: {} > {}",
+                dpi,
+                layout.outer_h,
+                work_area_h - sc(dpi, 16)
+            );
+            let btn_bottom_px = sc(dpi, layout.buttons_y_l + MSG_BTN_H_L);
+            let client_h_px = sc(dpi, layout.client_h_l);
+            assert!(
+                btn_bottom_px <= client_h_px,
+                "按鈕底部超出客戶區 @{}dpi: {} > {}",
+                dpi,
+                btn_bottom_px,
+                client_h_px
+            );
+        }
+
+        let normal = compute_themed_message_layout(96, 1080, MSG_MIN_BODY_H_L);
+        assert!(!normal.body_scrollable);
+        assert_eq!(normal.body_h_l, MSG_MIN_BODY_H_L);
+        assert_eq!(normal.body_area_h_l, MSG_ICON_W_L);
+    }
+
+    #[test]
+    fn themed_msgbox_command_ignores_edit_notifications_and_normalizes_newlines() {
+        // 可捲動唯讀 EDIT 控制項（id = 0 或非 0 通知碼如 EN_SETFOCUS = 0x0100）不得關閉訊息框
+        assert_eq!(resolve_msgbox_command(MsgKind::Warn, 0, 0x0100), None);
+        assert_eq!(resolve_msgbox_command(MsgKind::Confirm, 0, 0x0200), None);
+        assert_eq!(resolve_msgbox_command(MsgKind::Warn, 0, 0), None);
+        assert_eq!(
+            resolve_msgbox_command(MsgKind::Warn, ID_MSG_OK, 0x0100),
+            None
+        );
+
+        // 按鈕點擊與 Esc 快捷鍵（notify == 0）應回傳正確結果
+        assert_eq!(
+            resolve_msgbox_command(MsgKind::Warn, ID_MSG_OK, 0),
+            Some(MsgResult::Ok)
+        );
+        assert_eq!(
+            resolve_msgbox_command(MsgKind::Warn, IDCANCEL, 0),
+            Some(MsgResult::Ok)
+        );
+        assert_eq!(
+            resolve_msgbox_command(MsgKind::Confirm, ID_MSG_YES, 0),
+            Some(MsgResult::Yes)
+        );
+        assert_eq!(
+            resolve_msgbox_command(MsgKind::Confirm, ID_MSG_NO, 0),
+            Some(MsgResult::No)
+        );
+        assert_eq!(
+            resolve_msgbox_command(MsgKind::Confirm, IDCANCEL, 0),
+            Some(MsgResult::No)
+        );
+
+        assert_eq!(normalize_edit_newlines("a\nb\r\nc"), "a\r\nb\r\nc");
     }
 
     /// 多解析度「幾何」驗證：對 96–288 DPI 逐一以 AdjustWindowRectExForDpi 換算外框，
