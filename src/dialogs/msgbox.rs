@@ -1245,23 +1245,23 @@ mod tests {
                     loss_hint_w,
                     loss_hint_h
                 );
-                //    - 「關於」分頁：Check Updates (semibold 13, w=108) 與 Download/Website (regular 13, w=104)
-                let chk_upd_box = sc(dpi, 108 - 4);
+                //    - 「關於」分頁：Check Updates (semibold 13, w=104) 與 Download/Website (regular 13, w=88)
+                let chk_upd_box = sc(dpi, 104 - 4);
                 let (cu_w, _) = measure_w(lang, dpi, 13, 600, chk_upd_box, lang.btn_check_update());
                 check!(
                     cu_w <= chk_upd_box,
-                    "btn_check_update 超出 108px 按鈕 @{}dpi {:?}: {} > {}",
+                    "btn_check_update 超出 104px 按鈕 @{}dpi {:?}: {} > {}",
                     dpi,
                     lang,
                     cu_w,
                     chk_upd_box
                 );
                 for dl_lbl in [lang.btn_download_update(), lang.btn_go_website()] {
-                    let dl_box = sc(dpi, 104 - 4);
+                    let dl_box = sc(dpi, 88 - 4);
                     let (dl_w, _) = measure(lang, dpi, 13, dl_box, dl_lbl);
                     check!(
                         dl_w <= dl_box,
-                        "關於分頁右側按鈕 '{}' 超出 104px @{}dpi {:?}: {} > {}",
+                        "關於分頁右側按鈕 '{}' 超出 88px @{}dpi {:?}: {} > {}",
                         dl_lbl,
                         dpi,
                         lang,
@@ -1269,13 +1269,13 @@ mod tests {
                         dl_box
                     );
                 }
-                let ver_box = sc(dpi, 188);
+                let ver_box = sc(dpi, 208);
                 for is_store in [true, false] {
                     let ver_lbl = lang.about_version_label("99.99.99", is_store);
-                    let (vw, _) = measure(lang, dpi, 13, ver_box, &ver_lbl);
+                    let (vw, _) = measure_w(lang, dpi, 13, 600, ver_box, &ver_lbl);
                     check!(
                         vw <= ver_box,
-                        "about_version_label '{}' 超出 188px @{}dpi {:?}: {} > {}",
+                        "about_version_label '{}' 超出 208px @{}dpi {:?}: {} > {}",
                         ver_lbl,
                         dpi,
                         lang,

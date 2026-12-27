@@ -33,12 +33,13 @@ const ID_SET_REPORT_ISSUE: i32 = 329;
 
 const OPACITY_STEPS: [f32; 8] = [1.0, 0.92, 0.85, 0.75, 0.65, 0.50, 0.35, 0.25];
 
-const ABOUT_MID_DIV_Y: i32 = 174;
-const ABOUT_AUTHOR_LBL_Y: i32 = 182;
-const ABOUT_AUTHOR_EDIT_Y: i32 = 204;
+const ABOUT_VER_DIV_Y: i32 = 112;
+const ABOUT_MID_DIV_Y: i32 = 181;
+const ABOUT_AUTHOR_LBL_Y: i32 = 189;
+const ABOUT_AUTHOR_EDIT_Y: i32 = 211;
 const ABOUT_AUTHOR_EDIT_W: i32 = 408;
 const ABOUT_AUTHOR_MIN_IDEAL_H: i32 = 56;
-const ABOUT_FAQ_EDIT_H: i32 = 68;
+const ABOUT_FAQ_EDIT_H: i32 = 84;
 const ABOUT_MIN_AUTHOR_H: i32 = 20;
 const ABOUT_MIN_FAQ_H: i32 = 24;
 const ABOUT_LBL_H: i32 = 20;
@@ -713,13 +714,15 @@ fn handle_settings_erase_bkgnd(hwnd: HWND, hdc: HDC, st: &SettingsState<'_>) {
         };
         FillRect(hdc, &top_div, div_brush);
         if active_tab == 3 {
-            let mid_div = RECT {
-                left: sc(st.dpi, 18),
-                top: sc(st.dpi, ABOUT_MID_DIV_Y),
-                right: rc.right - sc(st.dpi, 18),
-                bottom: sc(st.dpi, ABOUT_MID_DIV_Y) + div_h,
-            };
-            FillRect(hdc, &mid_div, div_brush);
+            for div_y_l in [ABOUT_VER_DIV_Y, ABOUT_MID_DIV_Y] {
+                let div_r = RECT {
+                    left: sc(st.dpi, 18),
+                    top: sc(st.dpi, div_y_l),
+                    right: rc.right - sc(st.dpi, 18),
+                    bottom: sc(st.dpi, div_y_l) + div_h,
+                };
+                FillRect(hdc, &div_r, div_brush);
+            }
         }
         let bot_y = st.bot_div_y.get();
         let bot_div = RECT {
@@ -1493,10 +1496,10 @@ fn build_settings_tab_about(
         SS_NOPREFIX,
         18,
         61,
-        188,
+        208,
         22,
         0,
-        font,
+        font_semi,
     ));
     ctrls.push(create_ctrl(
         dlg,
@@ -1505,9 +1508,9 @@ fn build_settings_tab_about(
         "BUTTON",
         lang.btn_check_update(),
         BS_OWNERDRAW as u32 | WS_TABSTOP,
-        210,
+        230,
         58,
-        108,
+        104,
         26,
         ID_SET_CHECK_UPD,
         font,
@@ -1520,9 +1523,9 @@ fn build_settings_tab_about(
             "BUTTON",
             lang.btn_go_website(),
             BS_OWNERDRAW as u32 | WS_TABSTOP,
-            322,
+            338,
             58,
-            104,
+            88,
             26,
             ID_SET_WEBSITE,
             font,
@@ -1535,9 +1538,9 @@ fn build_settings_tab_about(
             "BUTTON",
             lang.btn_download_update(),
             BS_OWNERDRAW as u32 | WS_TABSTOP,
-            322,
+            338,
             58,
-            104,
+            88,
             26,
             ID_SET_DOWNLOAD,
             font,
@@ -1573,7 +1576,7 @@ fn build_settings_tab_about(
         lang.dpapi_encrypted_note(),
         SS_NOPREFIX,
         18,
-        112,
+        119,
         408,
         34,
         0,
@@ -1592,7 +1595,7 @@ fn build_settings_tab_about(
         &cfg_path_str,
         SS_PATHELLIPSIS | SS_NOPREFIX,
         18,
-        148,
+        155,
         408,
         20,
         0,
