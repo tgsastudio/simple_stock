@@ -33,10 +33,10 @@ const ID_SET_REPORT_ISSUE: i32 = 329;
 
 const OPACITY_STEPS: [f32; 8] = [1.0, 0.92, 0.85, 0.75, 0.65, 0.50, 0.35, 0.25];
 
-const ABOUT_VER_DIV_Y: i32 = 107;
-const ABOUT_MID_DIV_Y: i32 = 176;
-const ABOUT_AUTHOR_LBL_Y: i32 = 184;
-const ABOUT_AUTHOR_EDIT_Y: i32 = 206;
+const ABOUT_VER_DIV_Y: i32 = 105;
+const ABOUT_MID_DIV_Y: i32 = 174;
+const ABOUT_AUTHOR_LBL_Y: i32 = 182;
+const ABOUT_AUTHOR_EDIT_Y: i32 = 204;
 const ABOUT_AUTHOR_EDIT_W: i32 = 408;
 const ABOUT_AUTHOR_MIN_IDEAL_H: i32 = 56;
 const ABOUT_FAQ_EDIT_H: i32 = 84;
@@ -1495,7 +1495,7 @@ fn build_settings_tab_about(
         &ver_str,
         SS_NOPREFIX,
         18,
-        57,
+        55,
         208,
         22,
         0,
@@ -1509,7 +1509,7 @@ fn build_settings_tab_about(
         lang.btn_check_update(),
         BS_OWNERDRAW as u32 | WS_TABSTOP,
         230,
-        54,
+        52,
         104,
         26,
         ID_SET_CHECK_UPD,
@@ -1524,7 +1524,7 @@ fn build_settings_tab_about(
             lang.btn_go_website(),
             BS_OWNERDRAW as u32 | WS_TABSTOP,
             338,
-            54,
+            52,
             88,
             26,
             ID_SET_WEBSITE,
@@ -1539,7 +1539,7 @@ fn build_settings_tab_about(
             lang.btn_download_update(),
             BS_OWNERDRAW as u32 | WS_TABSTOP,
             338,
-            54,
+            52,
             88,
             26,
             ID_SET_DOWNLOAD,
@@ -1562,7 +1562,7 @@ fn build_settings_tab_about(
         },
         SS_NOPREFIX | SS_ENDELLIPSIS,
         18,
-        85,
+        83,
         408,
         20,
         ID_SET_UPD_STATUS,
@@ -1576,7 +1576,7 @@ fn build_settings_tab_about(
         lang.dpapi_encrypted_note(),
         SS_NOPREFIX,
         18,
-        114,
+        112,
         408,
         34,
         0,
@@ -1595,7 +1595,7 @@ fn build_settings_tab_about(
         &cfg_path_str,
         SS_PATHELLIPSIS | SS_NOPREFIX,
         18,
-        150,
+        148,
         408,
         20,
         0,
