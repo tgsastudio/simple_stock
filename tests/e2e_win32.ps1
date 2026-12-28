@@ -456,7 +456,7 @@ try {
     [void][E2EFull.U32]::SendMessageW($hAuto, 0x00F1, [IntPtr]1, [IntPtr]::Zero) # BM_SETCHECK = BST_CHECKED
     [void][E2EFull.U32]::SendMessageW($hLang, 0x014E, [IntPtr]3, [IntPtr]::Zero) # CB_SETCURSEL = English
 
-    # 切換分頁 1（外觀）：調整浮動透明度為 75% (index 3) 並取消勾選深色主題
+    # 切換分頁 1（外觀）：調整浮動透明度為 75% (index 3) 並選擇淺色主題
     [void][E2EFull.U32]::PostMessageW($setDlg, 0x0111, [IntPtr]321, [IntPtr]::Zero) # ID_SET_TAB_APPEARANCE
     Start-Sleep -Milliseconds 120
     if (-not [E2EFull.U32]::IsWindowVisible($hColor) -or [E2EFull.U32]::IsWindowVisible($hLang)) {
@@ -464,9 +464,11 @@ try {
     }
     $hOpacity = [E2EFull.U32]::GetDlgItem($setDlg, 307) # ID_SET_OPACITY
     [void][E2EFull.U32]::SendMessageW($hOpacity, 0x014E, [IntPtr]3, [IntPtr]::Zero) # CB_SETCURSEL = 3 (75%)
-    # 取消勾選「深色主題」(ID_SET_DARK=308) → 切換為淺色主題（後續步驟於淺色下驗證）
+    # 切換「介面顏色」單選鈕至「淺色」(ID_SET_DARK=308 取消、ID_SET_LIGHT=330 選取，後續步驟於淺色下驗證)
     $hDark = [E2EFull.U32]::GetDlgItem($setDlg, 308)
+    $hLight = [E2EFull.U32]::GetDlgItem($setDlg, 330)
     [void][E2EFull.U32]::SendMessageW($hDark, 0x00F1, [IntPtr]0, [IntPtr]::Zero) # BM_SETCHECK = BST_UNCHECKED
+    [void][E2EFull.U32]::SendMessageW($hLight, 0x00F1, [IntPtr]1, [IntPtr]::Zero) # BM_SETCHECK = BST_CHECKED
 
     # 切換分頁 2（刷新）
     [void][E2EFull.U32]::PostMessageW($setDlg, 0x0111, [IntPtr]322, [IntPtr]::Zero) # ID_SET_TAB_REFRESH

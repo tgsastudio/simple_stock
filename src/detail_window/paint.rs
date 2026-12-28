@@ -1,21 +1,14 @@
 use super::*;
 
 pub(super) fn build_detail_palette(dark: bool, is_red_up: bool) -> ChartPalette {
+    let light = crate::win32_util::LIGHT_SURFACE;
     ChartPalette {
-        bg_col: if dark {
-            rgb(18, 21, 28)
-        } else {
-            rgb(243, 246, 251)
-        },
-        card_bg: if dark {
-            rgb(24, 28, 36)
-        } else {
-            rgb(255, 255, 255)
-        },
+        bg_col: if dark { rgb(18, 21, 28) } else { light.bg },
+        card_bg: if dark { rgb(24, 28, 36) } else { light.card_bg },
         card_border: if dark {
             rgb(40, 48, 64)
         } else {
-            rgb(214, 222, 234)
+            light.card_border
         },
         text_primary: if dark {
             rgb(241, 245, 249)
@@ -25,23 +18,15 @@ pub(super) fn build_detail_palette(dark: bool, is_red_up: bool) -> ChartPalette 
         text_muted: if dark {
             rgb(148, 163, 184)
         } else {
-            rgb(100, 116, 139)
+            light.text_muted
         },
         text_dim: if dark {
             rgb(100, 116, 139)
         } else {
-            rgb(148, 163, 184)
+            light.text_dim
         },
-        div_col: if dark {
-            rgb(38, 45, 61)
-        } else {
-            rgb(226, 232, 240)
-        },
-        grid_col: if dark {
-            rgb(35, 41, 54)
-        } else {
-            rgb(236, 240, 247)
-        },
+        div_col: if dark { rgb(38, 45, 61) } else { light.divider },
+        grid_col: if dark { rgb(35, 41, 54) } else { light.grid },
         up_col: crate::win32_util::price_colors(dark, is_red_up).fg,
         down_col: crate::win32_util::price_colors(dark, !is_red_up).fg,
         up_fill: crate::win32_util::price_colors(dark, is_red_up).fill,
@@ -160,13 +145,13 @@ impl DetailState {
                 if dark {
                     rgb(45, 55, 72)
                 } else {
-                    rgb(226, 232, 240)
+                    crate::win32_util::LIGHT_SURFACE.pill_hover
                 }
             } else {
                 if dark {
                     rgb(30, 36, 48)
                 } else {
-                    rgb(241, 245, 249)
+                    crate::win32_util::LIGHT_SURFACE.pill_idle
                 }
             },
             card_border,
@@ -238,13 +223,13 @@ impl DetailState {
                 if dark {
                     rgb(45, 55, 72)
                 } else {
-                    rgb(226, 232, 240)
+                    crate::win32_util::LIGHT_SURFACE.pill_hover
                 }
             } else {
                 if dark {
                     rgb(30, 36, 48)
                 } else {
-                    rgb(241, 245, 249)
+                    crate::win32_util::LIGHT_SURFACE.pill_idle
                 }
             };
             let border = if active {
@@ -1803,13 +1788,13 @@ impl DetailState {
                 if dark {
                     rgb(45, 55, 72)
                 } else {
-                    rgb(226, 232, 240)
+                    crate::win32_util::LIGHT_SURFACE.pill_hover
                 }
             } else {
                 if dark {
                     rgb(30, 41, 59)
                 } else {
-                    rgb(241, 245, 249)
+                    crate::win32_util::LIGHT_SURFACE.pill_idle
                 }
             },
             card_border,

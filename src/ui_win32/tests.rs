@@ -1205,3 +1205,48 @@ fn summary_bar_text_three_tier_fallback_across_dpi_and_langs() {
         ReleaseDC(ptr::null_mut(), screen_dc);
     }
 }
+
+#[test]
+fn pin_button_dark_unselected_matches_idle_pill_and_contrasts_active() {
+    let (idle_bg, idle_hov, idle_bd, idle_fg) = paint::pin_button_colors(true, false);
+    let (act_bg, _, act_bd, act_fg) = paint::pin_button_colors(true, true);
+
+    // 深色模式未選中底色與一般 pill_idle 一致，避免誤認為已點選
+    assert_eq!(idle_bg, rgb(28, 34, 46));
+    assert_eq!(idle_hov, rgb(46, 44, 36));
+    assert_eq!(idle_bd, rgb(78, 66, 40));
+    assert_eq!(idle_fg, rgb(172, 148, 96));
+
+    // 與已點選狀態（亮琥珀金）維持明確視覺落差
+    assert_ne!(idle_bg, act_bg);
+    assert_ne!(idle_bd, act_bd);
+    assert_ne!(idle_fg, act_fg);
+}
+
+#[test]
+fn main_light_surface_and_well_palette_maintain_distinct_contrast() {
+    use crate::win32_util::LIGHT_SURFACE;
+
+    let well = paint::well_palette(false);
+    assert_eq!(paint::main_light_bg(), LIGHT_SURFACE.bg);
+    assert_eq!(well.bg, LIGHT_SURFACE.well_bg);
+    assert_eq!(well.hover, LIGHT_SURFACE.well_hover);
+    assert_eq!(well.border, LIGHT_SURFACE.well_border);
+    assert_eq!(well.line, LIGHT_SURFACE.well_line);
+
+    let surfaces = [
+        LIGHT_SURFACE.bg,
+        LIGHT_SURFACE.card_bg,
+        LIGHT_SURFACE.pill_idle,
+        well.bg,
+        LIGHT_SURFACE.card_border,
+    ];
+    for i in 0..surfaces.len() {
+        for j in (i + 1)..surfaces.len() {
+            assert_ne!(
+                surfaces[i], surfaces[j],
+                "light surface colors at indices {i} and {j} must remain distinct"
+            );
+        }
+    }
+}

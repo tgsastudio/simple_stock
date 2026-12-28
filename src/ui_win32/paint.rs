@@ -1,4 +1,5 @@
 use super::*;
+use crate::win32_util::LIGHT_SURFACE;
 
 #[derive(Clone, Copy)]
 pub(super) struct ListBounds {
@@ -35,11 +36,11 @@ struct PnlTextInput {
 }
 
 #[derive(Clone, Copy)]
-struct WellPalette {
-    bg: u32,
-    hover: u32,
-    border: u32,
-    line: u32,
+pub(super) struct WellPalette {
+    pub(super) bg: u32,
+    pub(super) hover: u32,
+    pub(super) border: u32,
+    pub(super) line: u32,
 }
 
 struct IndicesBarCtx<'a> {
@@ -72,6 +73,35 @@ fn market_filter_dot_color(
     }
 }
 
+pub(super) fn pin_button_colors(dark: bool, pinned: bool) -> (u32, u32, u32, u32) {
+    match (dark, pinned) {
+        (true, true) => (
+            rgb(132, 88, 18),
+            rgb(156, 106, 24),
+            rgb(235, 178, 52),
+            rgb(255, 240, 180),
+        ),
+        (true, false) => (
+            rgb(28, 34, 46),
+            rgb(46, 44, 36),
+            rgb(78, 66, 40),
+            rgb(172, 148, 96),
+        ),
+        (false, true) => (
+            rgb(254, 226, 146),
+            rgb(252, 214, 118),
+            rgb(217, 152, 24),
+            rgb(138, 78, 8),
+        ),
+        (false, false) => (
+            rgb(254, 245, 220),
+            rgb(252, 236, 194),
+            rgb(224, 190, 110),
+            rgb(162, 104, 18),
+        ),
+    }
+}
+
 fn indices_toggle_colors(dark: bool, is_on: bool) -> (u32, u32, u32, u32) {
     match (dark, is_on) {
         (true, true) => (
@@ -93,15 +123,19 @@ fn indices_toggle_colors(dark: bool, is_on: bool) -> (u32, u32, u32, u32) {
             rgb(255, 255, 255),
         ),
         (false, false) => (
-            rgb(130, 140, 155),
-            rgb(203, 213, 225),
-            rgb(176, 188, 204),
-            rgb(248, 250, 252),
+            LIGHT_SURFACE.text_muted,
+            rgb(186, 198, 214),
+            rgb(158, 172, 192),
+            rgb(255, 255, 255),
         ),
     }
 }
 
-fn well_palette(dark: bool) -> WellPalette {
+pub(super) fn main_light_bg() -> u32 {
+    LIGHT_SURFACE.bg
+}
+
+pub(super) fn well_palette(dark: bool) -> WellPalette {
     if dark {
         WellPalette {
             bg: rgb(13, 17, 24),
@@ -111,10 +145,10 @@ fn well_palette(dark: bool) -> WellPalette {
         }
     } else {
         WellPalette {
-            bg: rgb(235, 240, 248),
-            hover: rgb(226, 233, 244),
-            border: rgb(210, 218, 232),
-            line: rgb(216, 223, 235),
+            bg: LIGHT_SURFACE.well_bg,
+            hover: LIGHT_SURFACE.well_hover,
+            border: LIGHT_SURFACE.well_border,
+            line: LIGHT_SURFACE.well_line,
         }
     }
 }
@@ -281,27 +315,27 @@ impl AppState {
             let bg_col = if dark {
                 rgb(18, 22, 30)
             } else {
-                rgb(246, 248, 252)
+                main_light_bg()
             };
             let card_col = if dark {
                 rgb(28, 33, 44)
             } else {
-                rgb(255, 255, 255)
+                LIGHT_SURFACE.card_bg
             };
             let card_hover = if dark {
                 rgb(34, 41, 55)
             } else {
-                rgb(249, 251, 255)
+                LIGHT_SURFACE.card_hover
             };
             let card_border = if dark {
                 rgb(42, 50, 66)
             } else {
-                rgb(222, 228, 238)
+                LIGHT_SURFACE.card_border
             };
             let divider_col = if dark {
                 rgb(36, 43, 56)
             } else {
-                rgb(226, 232, 240)
+                LIGHT_SURFACE.divider
             };
             let text_primary = if dark {
                 rgb(236, 241, 249)
@@ -311,22 +345,22 @@ impl AppState {
             let text_muted = if dark {
                 rgb(140, 150, 168)
             } else {
-                rgb(105, 114, 128)
+                LIGHT_SURFACE.text_muted
             };
             let pill_active = if dark {
                 rgb(43, 76, 126)
             } else {
-                rgb(214, 232, 255)
+                LIGHT_SURFACE.pill_active
             };
             let pill_hover = if dark {
                 rgb(42, 51, 68)
             } else {
-                rgb(228, 236, 248)
+                LIGHT_SURFACE.pill_hover
             };
             let pill_idle = if dark {
                 rgb(28, 34, 46)
             } else {
-                rgb(236, 240, 247)
+                LIGHT_SURFACE.pill_idle
             };
             let tw_badge_bg = if dark {
                 rgb(26, 49, 82)
@@ -620,33 +654,9 @@ impl AppState {
                 hits,
             );
             if !is_compact {
-                // 「頂」按鈕：獨立琥珀金黃色系（Amber/Gold），開啟置頂時更加醒目
-                let (pin_bg, pin_hov, pin_bd, pin_fg) = match (dark, self.config.always_on_top) {
-                    (true, true) => (
-                        rgb(132, 88, 18),
-                        rgb(156, 106, 24),
-                        rgb(235, 178, 52),
-                        rgb(255, 240, 180),
-                    ),
-                    (true, false) => (
-                        rgb(58, 44, 22),
-                        rgb(78, 58, 26),
-                        rgb(122, 92, 38),
-                        rgb(235, 188, 88),
-                    ),
-                    (false, true) => (
-                        rgb(254, 226, 146),
-                        rgb(252, 214, 118),
-                        rgb(217, 152, 24),
-                        rgb(138, 78, 8),
-                    ),
-                    (false, false) => (
-                        rgb(254, 245, 220),
-                        rgb(252, 236, 194),
-                        rgb(224, 190, 110),
-                        rgb(162, 104, 18),
-                    ),
-                };
+                // 「頂」按鈕：獨立琥珀金黃色系（Amber/Gold），未選中時採低調底色，開啟置頂時更加醒目
+                let (pin_bg, pin_hov, pin_bd, pin_fg) =
+                    pin_button_colors(dark, self.config.always_on_top);
                 push_btn_styled(
                     &mut rx,
                     lang.btn_top_pin(),

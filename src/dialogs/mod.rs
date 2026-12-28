@@ -20,10 +20,11 @@ use crate::updater::{
 #[cfg(test)]
 use crate::win32_util::create_ui_font_for_lang;
 use crate::win32_util::{
-    apply_dark_title_bar, copy_to_clipboard, font_bold_for_lang, font_regular_for_lang,
-    font_semibold_for_lang, format_number, format_shares, is_autostart_supported,
-    is_windows_autostart_enabled, measure_text_width_gdi, monitor_work_area, open_url_in_browser,
-    rgb, set_windows_autostart, to_wide, virtual_screen_bounds,
+    LIGHT_SURFACE, apply_dark_title_bar, copy_to_clipboard, font_bold_for_lang,
+    font_regular_for_lang, font_semibold_for_lang, format_number, format_shares,
+    is_autostart_supported, is_windows_autostart_enabled, measure_text_width_gdi,
+    monitor_work_area, open_url_in_browser, rgb, set_windows_autostart, to_wide,
+    virtual_screen_bounds,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -33,14 +34,14 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject,
     DrawTextW, EndPaint, FillRect, GetDC, GetStockObject, GetTextMetricsW, GetWindowDC, HBRUSH,
     HDC, HFONT, InvalidateRect, NULL_BRUSH, OPAQUE, PAINTSTRUCT, PS_DOT, PS_SOLID, Polygon,
     RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, RoundRect, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -51,8 +52,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, IsWindowEnabled, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, CBS_DROPDOWNLIST, CallWindowProcW, CreateWindowExW, DefWindowProcW,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_OWNERDRAW, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CallWindowProcW, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
     GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetPropW, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsDialogMessageW,
@@ -62,9 +63,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENABLE,
-    WM_ERASEBKGND, WM_KILLFOCUS, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCPAINT, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_PRINTCLIENT,
+    WM_SETFOCUS, WM_SETFONT, WM_SETICON, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_DLGMODALFRAME, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_DLG_ASYNC: u32 = WM_APP + 10;
@@ -76,6 +78,13 @@ const IDOK: i32 = 1;
 const IDNO: i32 = 7;
 const IDYES: i32 = 6;
 const BST_UNCHECKED: usize = 0;
+const BM_GETSTATE_MSG: u32 = 0x00F2;
+const BM_SETSTATE_MSG: u32 = 0x00F3;
+const BST_CHECKED_FLAG: usize = 0x0001;
+const BST_PUSHED_FLAG: usize = 0x0004;
+const BST_FOCUS_FLAG: usize = 0x0008;
+const WM_QUERYUISTATE_MSG: u32 = 0x0129;
+const UISF_HIDEFOCUS_FLAG: usize = 0x0001;
 const BST_CHECKED: usize = 1;
 const EN_CHANGE: u16 = 0x0300;
 const LBN_DBLCLK: u16 = 2;
@@ -128,7 +137,7 @@ fn dlg_bg_color(dark: bool) -> u32 {
     if dark {
         rgb(24, 29, 39)
     } else {
-        rgb(246, 248, 252)
+        LIGHT_SURFACE.bg
     }
 }
 
@@ -403,6 +412,312 @@ unsafe extern "system" fn ownerdraw_btn_wndproc(
     }
 }
 
+struct DarkRadioState {
+    orig_proc: isize,
+    dpi: u32,
+}
+
+fn dark_radio_state_prop() -> *const u16 {
+    static PROP: OnceLock<Vec<u16>> = OnceLock::new();
+    PROP.get_or_init(|| to_wide("SSTK_DARK_RADIO")).as_ptr()
+}
+
+/// 繪製深色模式 Radio 按鈕：優先使用 `OpenThemeData(hwnd, "BUTTON")` 繪製 Windows 11 原生深色圓點，
+/// 若無主題則以 GDI 繪製，文字一律以深色高對比白字輸出（繞過 `DarkMode_Explorer` `BP_RADIOBUTTON` 黑字 Bug）。
+unsafe fn paint_dark_radio(hwnd: HWND, hdc: HDC, dpi: u32) {
+    #[link(name = "uxtheme")]
+    unsafe extern "system" {
+        fn OpenThemeData(hwnd: HWND, psz_class_list: *const u16) -> isize;
+        fn CloseThemeData(htheme: isize) -> i32;
+        fn GetThemePartSize(
+            htheme: isize,
+            hdc: HDC,
+            part_id: i32,
+            state_id: i32,
+            prc: *const RECT,
+            e_size: i32,
+            psz: *mut SIZE,
+        ) -> i32;
+        fn DrawThemeBackground(
+            htheme: isize,
+            hdc: HDC,
+            part_id: i32,
+            state_id: i32,
+            prect: *const RECT,
+            pclip_rect: *const RECT,
+        ) -> i32;
+    }
+
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let bg_brush = CreateSolidBrush(dlg_bg_color(true));
+        FillRect(hdc, &rc, bg_brush);
+        DeleteObject(bg_brush as _);
+
+        let enabled = IsWindowEnabled(hwnd) != 0;
+        let st_bits = SendMessageW(hwnd, BM_GETSTATE_MSG, 0, 0) as usize;
+        let checked = (st_bits & BST_CHECKED_FLAG) != 0;
+        let pressed = (st_bits & BST_PUSHED_FLAG) != 0;
+        let focused = (st_bits & BST_FOCUS_FLAG) != 0;
+        let hovered = enabled && is_btn_hovered(hwnd);
+
+        // BP_RADIOBUTTON = 2; RBS_UNCHECKED*=1..4, RBS_CHECKED*=5..8
+        let base = if checked { 5 } else { 1 };
+        let state_id = if !enabled {
+            base + 3
+        } else if pressed {
+            base + 2
+        } else if hovered {
+            base + 1
+        } else {
+            base
+        };
+
+        let cls = to_wide("BUTTON");
+        let htheme = OpenThemeData(hwnd, cls.as_ptr());
+        let mut glyph_sz = SIZE {
+            cx: sc(dpi, 14),
+            cy: sc(dpi, 14),
+        };
+        if htheme != 0 {
+            let _ = GetThemePartSize(
+                htheme,
+                hdc,
+                2,
+                state_id,
+                ptr::null(),
+                1, // TS_TRUE
+                &mut glyph_sz,
+            );
+        }
+        let gw = glyph_sz.cx.max(sc(dpi, 12));
+        let gh = glyph_sz.cy.max(sc(dpi, 12));
+        let gy = rc.top + ((rc.bottom - rc.top - gh) / 2).max(0);
+        let glyph_rc = RECT {
+            left: rc.left,
+            top: gy,
+            right: rc.left + gw,
+            bottom: gy + gh,
+        };
+        if htheme != 0 {
+            DrawThemeBackground(htheme, hdc, 2, state_id, &glyph_rc, ptr::null());
+            CloseThemeData(htheme);
+        } else {
+            // 無系統視覺主題時的 GDI 備援圓點
+            let ring_col = if checked {
+                rgb(96, 184, 255)
+            } else {
+                rgb(154, 166, 188)
+            };
+            let fill_col = if checked {
+                rgb(96, 184, 255)
+            } else {
+                rgb(35, 42, 56)
+            };
+            let pen = CreatePen(PS_SOLID, 1, ring_col);
+            let br = CreateSolidBrush(fill_col);
+            let old_p = SelectObject(hdc, pen as _);
+            let old_b = SelectObject(hdc, br as _);
+            windows_sys::Win32::Graphics::Gdi::Ellipse(
+                hdc,
+                glyph_rc.left,
+                glyph_rc.top,
+                glyph_rc.right,
+                glyph_rc.bottom,
+            );
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            DeleteObject(br as _);
+            DeleteObject(pen as _);
+            if checked {
+                let inset = (gw / 4).max(3);
+                let dot_br = CreateSolidBrush(rgb(18, 22, 30));
+                let dot_pen = CreatePen(PS_SOLID, 1, rgb(18, 22, 30));
+                let old_p2 = SelectObject(hdc, dot_pen as _);
+                let old_b2 = SelectObject(hdc, dot_br as _);
+                windows_sys::Win32::Graphics::Gdi::Ellipse(
+                    hdc,
+                    glyph_rc.left + inset,
+                    glyph_rc.top + inset,
+                    glyph_rc.right - inset,
+                    glyph_rc.bottom - inset,
+                );
+                SelectObject(hdc, old_b2);
+                SelectObject(hdc, old_p2);
+                DeleteObject(dot_br as _);
+                DeleteObject(dot_pen as _);
+            }
+        }
+
+        let len = GetWindowTextLengthW(hwnd);
+        if len > 0 {
+            let mut buf = vec![0u16; len as usize + 1];
+            let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if got > 0 {
+                let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+                let old_f = if !font.is_null() {
+                    SelectObject(hdc, font as _)
+                } else {
+                    ptr::null_mut()
+                };
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(
+                    hdc,
+                    if enabled {
+                        rgb(232, 238, 246)
+                    } else {
+                        rgb(120, 132, 152)
+                    },
+                );
+                let mut txt_rc = RECT {
+                    left: glyph_rc.right + sc(dpi, 6),
+                    top: rc.top,
+                    right: rc.right,
+                    bottom: rc.bottom,
+                };
+                DrawTextW(
+                    hdc,
+                    buf.as_ptr(),
+                    got,
+                    &mut txt_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                let ui_state = SendMessageW(hwnd, WM_QUERYUISTATE_MSG, 0, 0) as usize;
+                if focused && enabled && (ui_state & UISF_HIDEFOCUS_FLAG) == 0 {
+                    let mut meas = txt_rc;
+                    DrawTextW(
+                        hdc,
+                        buf.as_ptr(),
+                        got,
+                        &mut meas,
+                        DT_CALCRECT | DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let th = (meas.bottom - meas.top).max(1);
+                    let ty = rc.top + ((rc.bottom - rc.top - th) / 2).max(0);
+                    let foc_rc = RECT {
+                        left: (txt_rc.left - 2).max(glyph_rc.right + 1),
+                        top: (ty - 1).max(rc.top),
+                        right: (meas.right + 2).min(rc.right),
+                        bottom: (ty + th + 1).min(rc.bottom),
+                    };
+                    let pen = CreatePen(PS_DOT, 1, rgb(147, 197, 253));
+                    let old_p = SelectObject(hdc, pen as _);
+                    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
+                    RoundRect(
+                        hdc,
+                        foc_rc.left,
+                        foc_rc.top,
+                        foc_rc.right,
+                        foc_rc.bottom,
+                        3,
+                        3,
+                    );
+                    SelectObject(hdc, old_b);
+                    SelectObject(hdc, old_p);
+                    DeleteObject(pen as _);
+                }
+
+                if !old_f.is_null() {
+                    SelectObject(hdc, old_f);
+                }
+            }
+        }
+    }
+}
+
+/// Windows 11 `DarkMode_Explorer` 主題下 `BP_RADIOBUTTON` 漏設文字色（會強制畫成黑字），
+/// 此 subclass 保留 `BS_AUTORADIOBUTTON` 全部原生互動與原生圓點，僅接管繪製以輸出清晰深色白字。
+unsafe extern "system" fn dark_radio_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let state_ptr = GetPropW(hwnd, dark_radio_state_prop()) as *mut DarkRadioState;
+        let (orig, dpi) = if !state_ptr.is_null() {
+            ((*state_ptr).orig_proc, (*state_ptr).dpi)
+        } else {
+            (0, 96)
+        };
+
+        match msg {
+            WM_ERASEBKGND => return 1,
+            WM_MOUSEMOVE => {
+                if GetPropW(hwnd, btn_hover_prop()).is_null() {
+                    SetPropW(hwnd, btn_hover_prop(), 1usize as _);
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            WM_MOUSELEAVE => {
+                if !GetPropW(hwnd, btn_hover_prop()).is_null() {
+                    RemovePropW(hwnd, btn_hover_prop());
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_null() {
+                    paint_dark_radio(hwnd, hdc, dpi);
+                }
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            WM_PRINTCLIENT => {
+                let hdc = wparam as HDC;
+                if !hdc.is_null() {
+                    paint_dark_radio(hwnd, hdc, dpi);
+                    return 0;
+                }
+            }
+            WM_NCDESTROY => {
+                RemovePropW(hwnd, btn_hover_prop());
+                let raw = RemovePropW(hwnd, dark_radio_state_prop()) as *mut DarkRadioState;
+                if !raw.is_null() {
+                    drop(Box::from_raw(raw));
+                }
+            }
+            _ => {}
+        }
+
+        let res = if orig != 0 {
+            let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(orig);
+            CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        };
+
+        // 原生 BUTTON 在點擊／切換／失焦時會繞過 WM_PAINT 直接 GetDC 繪製黑字，立即強制走自繪覆蓋
+        if matches!(
+            msg,
+            BM_SETCHECK
+                | BM_SETSTATE_MSG
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_KEYDOWN
+                | WM_KEYUP
+                | WM_SETFOCUS
+                | WM_KILLFOCUS
+                | WM_ENABLE
+        ) {
+            InvalidateRect(hwnd, ptr::null(), 0);
+            UpdateWindow(hwnd);
+        }
+        res
+    }
+}
+
 /// 繪製主題化對話框按鈕（支援停用態 `ODS_DISABLED`、懸停態、按下態 `ODS_SELECTED` 與鍵盤焦點框 `ODS_FOCUS`）
 #[allow(clippy::too_many_arguments)]
 fn draw_themed_dlg_button(
@@ -421,7 +736,11 @@ fn draw_themed_dlg_button(
         if dark {
             (rgb(30, 36, 48), rgb(46, 54, 72), rgb(94, 106, 128))
         } else {
-            (rgb(234, 238, 244), rgb(208, 214, 224), rgb(150, 160, 176))
+            (
+                LIGHT_SURFACE.dlg_btn_disabled_bg,
+                LIGHT_SURFACE.dlg_btn_disabled_border,
+                LIGHT_SURFACE.dlg_btn_disabled_txt,
+            )
         }
     } else if primary {
         (
@@ -458,18 +777,18 @@ fn draw_themed_dlg_button(
     } else {
         (
             if pressed {
-                rgb(220, 228, 240)
+                LIGHT_SURFACE.dlg_btn_pressed
             } else if hovered {
-                rgb(226, 234, 246)
+                LIGHT_SURFACE.dlg_btn_hover
             } else {
-                rgb(238, 242, 248)
+                LIGHT_SURFACE.dlg_btn_idle
             },
             if hovered {
-                rgb(146, 166, 198)
+                rgb(132, 154, 190)
             } else {
-                rgb(192, 204, 222)
+                LIGHT_SURFACE.dlg_btn_border
             },
-            rgb(32, 42, 58),
+            rgb(28, 36, 52),
         )
     };
     let focus_col = if dark || primary {
@@ -798,6 +1117,23 @@ fn create_ctrl(
                 );
                 if orig != 0 {
                     SetPropW(ctrl, btn_orig_proc_prop(), orig as _);
+                }
+            }
+            if dark
+                && class.eq_ignore_ascii_case("BUTTON")
+                && (style & 0xF) == BS_AUTORADIOBUTTON as u32
+            {
+                let orig = SetWindowLongPtrW(
+                    ctrl,
+                    GWLP_WNDPROC,
+                    dark_radio_wndproc as *const () as usize as isize,
+                );
+                if orig != 0 {
+                    let st = Box::new(DarkRadioState {
+                        orig_proc: orig,
+                        dpi,
+                    });
+                    SetPropW(ctrl, dark_radio_state_prop(), Box::into_raw(st) as _);
                 }
             }
             if is_single_line_edit {

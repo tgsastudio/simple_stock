@@ -1487,3 +1487,18 @@ fn detail_palette_matches_price_colors_across_themes() {
     assert_ne!(light_pal.bg_col, dark_pal.bg_col);
     assert_ne!(light_pal.card_bg, dark_pal.card_bg);
 }
+
+#[test]
+fn detail_light_palette_uses_light_surface_tokens() {
+    let light = crate::win32_util::LIGHT_SURFACE;
+    for is_red_up in [false, true] {
+        let pal = super::paint::build_detail_palette(false, is_red_up);
+        assert_eq!(pal.bg_col, light.bg);
+        assert_eq!(pal.card_bg, light.card_bg);
+        assert_eq!(pal.card_border, light.card_border);
+        assert_eq!(pal.text_muted, light.text_muted);
+        assert_eq!(pal.text_dim, light.text_dim);
+        assert_eq!(pal.div_col, light.divider);
+        assert_eq!(pal.grid_col, light.grid);
+    }
+}

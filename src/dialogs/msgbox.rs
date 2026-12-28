@@ -1395,7 +1395,6 @@ mod tests {
                 for (cname, clbl) in [
                     ("chk_always_on_top", lang.chk_always_on_top()),
                     ("chk_autostart", lang.chk_autostart()),
-                    ("chk_dark", lang.chk_dark()),
                     ("chk_smart_hours", lang.chk_smart_hours()),
                     ("chk_pause_min", lang.chk_pause_min()),
                     ("chk_us_ext", lang.chk_us_ext()),
@@ -1411,6 +1410,37 @@ mod tests {
                         cw,
                         ch,
                         chk_avail_w,
+                        chk_h
+                    );
+                }
+                let (tlw, tlh) = measure(lang, dpi, 13, set_lbl_w, lang.label_theme_color());
+                check!(
+                    tlw <= set_lbl_w && tlh <= chk_h,
+                    "設定標籤 label_theme_color '{}' 超出 150x24 @{}dpi {:?}: {}x{} > {}x{}",
+                    lang.label_theme_color(),
+                    dpi,
+                    lang,
+                    tlw,
+                    tlh,
+                    set_lbl_w,
+                    chk_h
+                );
+                let radio_avail_w = sc(dpi, 90);
+                for (rname, rlbl) in [
+                    ("theme_dark", lang.theme_dark()),
+                    ("theme_light", lang.theme_light()),
+                ] {
+                    let (rw, rh) = measure(lang, dpi, 13, radio_avail_w, rlbl);
+                    check!(
+                        rw <= radio_avail_w && rh <= chk_h,
+                        "單選鈕 {} '{}' 超出 90x24 @{}dpi {:?}: {}x{} > {}x{}",
+                        rname,
+                        rlbl,
+                        dpi,
+                        lang,
+                        rw,
+                        rh,
+                        radio_avail_w,
                         chk_h
                     );
                 }

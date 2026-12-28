@@ -30,6 +30,7 @@ const ID_SET_ABOUT_FAQ_LBL: i32 = 326;
 const ID_SET_ABOUT_FAQ: i32 = 327;
 const ID_SET_WEBSITE: i32 = 328;
 const ID_SET_REPORT_ISSUE: i32 = 329;
+const ID_SET_LIGHT: i32 = 330;
 
 const OPACITY_STEPS: [f32; 8] = [1.0, 0.92, 0.85, 0.75, 0.65, 0.50, 0.35, 0.25];
 
@@ -361,24 +362,24 @@ fn draw_settings_tab(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, tab_idx: usiz
     } else {
         (
             if is_disabled {
-                rgb(246, 248, 252)
+                LIGHT_SURFACE.bg
             } else if is_active {
-                rgb(255, 255, 255)
+                LIGHT_SURFACE.card_bg
             } else if is_pressed {
-                rgb(234, 240, 249)
+                LIGHT_SURFACE.dlg_btn_hover
             } else if is_hovered {
-                rgb(236, 242, 250)
+                LIGHT_SURFACE.dlg_btn_idle
             } else {
-                rgb(246, 248, 252)
+                LIGHT_SURFACE.bg
             },
             if is_disabled {
-                rgb(150, 160, 176)
+                LIGHT_SURFACE.dlg_btn_disabled_txt
             } else if is_active {
                 rgb(22, 92, 192)
             } else if is_hovered {
                 rgb(48, 66, 98)
             } else {
-                rgb(94, 104, 122)
+                LIGHT_SURFACE.text_muted
             },
             rgb(28, 110, 214),
         )
@@ -476,7 +477,11 @@ fn draw_green_issue_button(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, label: 
         if st.dark {
             (rgb(30, 36, 48), rgb(46, 54, 72), rgb(94, 106, 128))
         } else {
-            (rgb(234, 238, 244), rgb(208, 214, 224), rgb(150, 160, 176))
+            (
+                LIGHT_SURFACE.dlg_btn_disabled_bg,
+                LIGHT_SURFACE.dlg_btn_disabled_border,
+                LIGHT_SURFACE.dlg_btn_disabled_txt,
+            )
         }
     } else if st.dark {
         (
@@ -497,11 +502,11 @@ fn draw_green_issue_button(st: &SettingsState<'_>, dis: &DRAWITEMSTRUCT, label: 
     } else {
         (
             if is_pressed {
-                rgb(214, 234, 220)
+                rgb(204, 228, 212)
             } else if is_hovered {
-                rgb(222, 242, 228)
+                rgb(214, 236, 221)
             } else {
-                rgb(238, 246, 240)
+                rgb(228, 242, 232)
             },
             if is_hovered {
                 rgb(118, 172, 138)
@@ -1357,17 +1362,46 @@ fn build_settings_tab_appearance(
         dlg,
         dpi,
         dark,
-        "BUTTON",
-        lang.chk_dark(),
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        "STATIC",
+        lang.label_theme_color(),
+        SS_NOPREFIX | SS_CENTERIMAGE,
         18,
         164,
-        408,
+        150,
+        24,
+        0,
+        font,
+    ));
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.theme_dark(),
+        BS_AUTORADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP,
+        178,
+        164,
+        110,
         24,
         ID_SET_DARK,
         font,
     ));
+    ctrls.push(create_ctrl(
+        dlg,
+        dpi,
+        dark,
+        "BUTTON",
+        lang.theme_light(),
+        BS_AUTORADIOBUTTON as u32,
+        294,
+        164,
+        110,
+        24,
+        ID_SET_LIGHT,
+        font,
+    ));
     set_checked(dlg, ID_SET_DARK, cfg.dark_mode);
+    set_checked(dlg, ID_SET_LIGHT, !cfg.dark_mode);
     ctrls
 }
 
@@ -1990,7 +2024,7 @@ mod tests {
 
         // 非「關於」分頁所有控制項最底緣：
         // Tab 0: Store版 autostart checkbox y=130, h=42 -> 172 (一般版 h=24 -> 154)
-        // Tab 1: chk_dark y=164, h=24 -> 188
+        // Tab 1: theme radio row (label_theme_color / ID_SET_DARK / ID_SET_LIGHT) y=164, h=24 -> 188
         // Tab 2: chk_us_ext y=150, h=24 -> 174
         for max_ctrl_bottom in [172, 188, 174] {
             assert!(max_ctrl_bottom < BOT_DIV_Y);

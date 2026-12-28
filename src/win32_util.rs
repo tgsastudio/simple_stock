@@ -431,6 +431,59 @@ pub struct PriceColors {
     pub fill: u32,
 }
 
+/// 全專案淺色模式表面與對比度調色盤（單一真相來源：主視窗、詳情子視窗與所有對話框共用）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightSurfacePalette {
+    pub bg: u32,
+    pub card_bg: u32,
+    pub card_hover: u32,
+    pub card_border: u32,
+    pub divider: u32,
+    pub grid: u32,
+    pub text_muted: u32,
+    pub text_dim: u32,
+    pub pill_idle: u32,
+    pub pill_hover: u32,
+    pub pill_active: u32,
+    pub well_bg: u32,
+    pub well_hover: u32,
+    pub well_border: u32,
+    pub well_line: u32,
+    pub dlg_btn_idle: u32,
+    pub dlg_btn_hover: u32,
+    pub dlg_btn_pressed: u32,
+    pub dlg_btn_border: u32,
+    pub dlg_btn_disabled_bg: u32,
+    pub dlg_btn_disabled_border: u32,
+    pub dlg_btn_disabled_txt: u32,
+}
+
+/// 方案 1（柔和冷灰）淺色模式統一調色盤
+pub const LIGHT_SURFACE: LightSurfacePalette = LightSurfacePalette {
+    bg: rgb(235, 239, 245),
+    card_bg: rgb(255, 255, 255),
+    card_hover: rgb(248, 250, 254),
+    card_border: rgb(210, 218, 230),
+    divider: rgb(214, 221, 233),
+    grid: rgb(228, 233, 241),
+    text_muted: rgb(84, 94, 110),
+    text_dim: rgb(122, 134, 152),
+    pill_idle: rgb(223, 229, 239),
+    pill_hover: rgb(212, 221, 235),
+    pill_active: rgb(206, 226, 255),
+    well_bg: rgb(224, 230, 240),
+    well_hover: rgb(215, 223, 236),
+    well_border: rgb(198, 208, 224),
+    well_line: rgb(204, 213, 227),
+    dlg_btn_idle: rgb(224, 230, 240),
+    dlg_btn_hover: rgb(214, 222, 236),
+    dlg_btn_pressed: rgb(204, 214, 230),
+    dlg_btn_border: rgb(184, 196, 214),
+    dlg_btn_disabled_bg: rgb(224, 229, 237),
+    dlg_btn_disabled_border: rgb(200, 208, 220),
+    dlg_btn_disabled_txt: rgb(138, 148, 164),
+};
+
 /// 依深／淺色主題與是否使用紅色，回傳全專案統一的漲跌前景色與淡底色
 pub fn price_colors(dark: bool, use_red: bool) -> PriceColors {
     match (dark, use_red) {

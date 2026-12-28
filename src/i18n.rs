@@ -375,8 +375,14 @@ impl Lang {
             "浮動モード透明度"
         )
     }
-    pub fn chk_dark(self) -> &'static str {
-        l10n!(self, "深色主題", "深色主题", "Dark Theme", "ダークテーマ")
+    pub fn label_theme_color(self) -> &'static str {
+        l10n!(self, "介面顏色", "界面颜色", "Theme Color", "テーマカラー")
+    }
+    pub fn theme_dark(self) -> &'static str {
+        l10n!(self, "深色", "深色", "Dark", "ダーク")
+    }
+    pub fn theme_light(self) -> &'static str {
+        l10n!(self, "淺色", "浅色", "Light", "ライト")
     }
     pub fn label_loss_alert(self) -> &'static str {
         l10n!(
@@ -1829,7 +1835,9 @@ mod tests {
             ("label_language", Lang::label_language),
             ("label_color_scheme", Lang::label_color_scheme),
             ("slider_opacity", Lang::slider_opacity),
-            ("chk_dark", Lang::chk_dark),
+            ("label_theme_color", Lang::label_theme_color),
+            ("theme_dark", Lang::theme_dark),
+            ("theme_light", Lang::theme_light),
             ("label_loss_alert", Lang::label_loss_alert),
             ("loss_alert_hint", Lang::loss_alert_hint),
             ("chk_always_on_top", Lang::chk_always_on_top),
