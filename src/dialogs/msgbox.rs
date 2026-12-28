@@ -1271,17 +1271,19 @@ mod tests {
                 }
                 let ver_box = sc(dpi, 208);
                 for is_store in [true, false] {
-                    let ver_lbl = lang.about_version_label("99.99.99", is_store);
-                    let (vw, _) = measure_w(lang, dpi, 13, 600, ver_box, &ver_lbl);
-                    check!(
-                        vw <= ver_box,
-                        "about_version_label '{}' 超出 208px @{}dpi {:?}: {} > {}",
-                        ver_lbl,
-                        dpi,
-                        lang,
-                        vw,
-                        ver_box
-                    );
+                    for is_dev in [false, true] {
+                        let ver_lbl = lang.about_version_label("99.99.99", is_store, is_dev);
+                        let (vw, _) = measure_w(lang, dpi, 13, 600, ver_box, &ver_lbl);
+                        check!(
+                            vw <= ver_box,
+                            "about_version_label '{}' 超出 208px @{}dpi {:?}: {} > {}",
+                            ver_lbl,
+                            dpi,
+                            lang,
+                            vw,
+                            ver_box
+                        );
+                    }
                 }
                 let upd_status_box = sc(dpi, 408);
                 let upd_checking = lang.update_checking();

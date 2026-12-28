@@ -81,10 +81,62 @@ fn find_windres() -> Option<PathBuf> {
     None
 }
 
+fn detect_dev_build() -> bool {
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let release_tag = format!("v{pkg_ver}");
+
+    // GitHub Actions 正式 tag 發布時，GITHUB_REF 為 refs/tags/vX.Y.Z
+    if let Ok(gh_ref) = env::var("GITHUB_REF") {
+        if gh_ref == format!("refs/tags/{release_tag}") {
+            return false;
+        }
+    }
+
+    // 追蹤 HEAD / 當前分支 / tag 異動，讓切換 commit 或打 tag 時自動重跑 build.rs
+    let git_dir = Path::new(".git");
+    if !git_dir.exists() {
+        return false;
+    }
+    let head_path = git_dir.join("HEAD");
+    if head_path.is_file() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
+        if let Ok(head_content) = fs::read_to_string(&head_path) {
+            if let Some(ref_path) = head_content.trim().strip_prefix("ref: ") {
+                let full_ref = git_dir.join(ref_path);
+                if full_ref.is_file() {
+                    println!("cargo:rerun-if-changed=.git/{ref_path}");
+                }
+            }
+        }
+    }
+    if git_dir.join("packed-refs").is_file() {
+        println!("cargo:rerun-if-changed=.git/packed-refs");
+    }
+    if git_dir.join("refs").join("tags").is_dir() {
+        println!("cargo:rerun-if-changed=.git/refs/tags");
+    }
+
+    let Ok(out) = Command::new("git")
+        .args(["tag", "--points-at", "HEAD"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let tags = String::from_utf8_lossy(&out.stdout);
+    !tags.lines().any(|line| line.trim() == release_tag)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/app.manifest");
+    println!(
+        "cargo:rustc-env=STOCK_TW_IS_DEV={}",
+        if detect_dev_build() { "1" } else { "0" }
+    );
 
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "windows" {
         return;

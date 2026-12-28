@@ -1520,7 +1520,8 @@ fn build_settings_tab_about(
     small_font: HFONT,
 ) -> Vec<HWND> {
     let mut ctrls = Vec::new();
-    let ver_str = lang.about_version_label(env!("CARGO_PKG_VERSION"), is_store);
+    let is_dev = option_env!("STOCK_TW_IS_DEV") == Some("1");
+    let ver_str = lang.about_version_label(env!("CARGO_PKG_VERSION"), is_store, is_dev);
     ctrls.push(create_ctrl(
         dlg,
         dpi,

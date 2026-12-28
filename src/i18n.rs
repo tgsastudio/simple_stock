@@ -1307,24 +1307,14 @@ impl Lang {
     }
 
     /// 設定 → 關於分頁版本與安裝管道標籤
-    pub fn about_version_label(self, ver: &str, is_store: bool) -> String {
-        if is_store {
-            l10n!(
-                self,
-                format!("Stock TW v{ver} (Store)"),
-                format!("Stock TW v{ver} (Store)"),
-                format!("Stock TW v{ver} (Store)"),
-                format!("Stock TW v{ver} (Store)")
-            )
+    pub fn about_version_label(self, ver: &str, is_store: bool, is_dev: bool) -> String {
+        let channel = if is_store { "Store" } else { "GitHub" };
+        let text = if is_dev {
+            format!("v{ver}-dev ({channel})")
         } else {
-            l10n!(
-                self,
-                format!("Stock TW v{ver} (GitHub)"),
-                format!("Stock TW v{ver} (GitHub)"),
-                format!("Stock TW v{ver} (GitHub)"),
-                format!("Stock TW v{ver} (GitHub)")
-            )
-        }
+            format!("Stock TW v{ver} ({channel})")
+        };
+        l10n!(self, text.clone(), text.clone(), text.clone(), text)
     }
 
     /// Microsoft Store 無法喚起提示
@@ -2035,8 +2025,22 @@ mod tests {
             assert!(!lang.fx_pair_name("USD", "TWD").is_empty());
             assert_eq!(lang.fx_pair_name("XXX", "YYY"), "XXX / YYY");
 
-            assert!(lang.about_version_label("1.6.1", true).contains("Store"));
-            assert!(lang.about_version_label("1.6.1", false).contains("GitHub"));
+            assert_eq!(
+                lang.about_version_label("1.6.1", true, false),
+                "Stock TW v1.6.1 (Store)"
+            );
+            assert_eq!(
+                lang.about_version_label("1.6.1", true, true),
+                "v1.6.1-dev (Store)"
+            );
+            assert_eq!(
+                lang.about_version_label("1.6.1", false, false),
+                "Stock TW v1.6.1 (GitHub)"
+            );
+            assert_eq!(
+                lang.about_version_label("1.6.1", false, true),
+                "v1.6.1-dev (GitHub)"
+            );
 
             let del_pos = lang.confirm_delete_stock_msg("2330", "台積電", true);
             assert!(del_pos.contains("2330") && del_pos.contains("台積電"));
