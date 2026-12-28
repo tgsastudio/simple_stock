@@ -91,6 +91,32 @@ var
   InitialHasStartupReg: Boolean;
   StartupTaskInitialized: Boolean;
   StartupTaskTouchedByPage: Boolean;
+  SyncingTaskChecks: Boolean;
+  DesktopIconCheck: TNewCheckBox;
+  StartupCheck: TNewCheckBox;
+  RunCheck: TNewCheckBox;
+
+procedure OnTaskCheckClick(Sender: TObject);
+begin
+  if SyncingTaskChecks then
+    Exit;
+  if DesktopIconCheck.Checked then
+    WizardSelectTasks('desktopicon')
+  else
+    WizardSelectTasks('!desktopicon');
+  if StartupCheck.Checked then
+    WizardSelectTasks('startup')
+  else
+    WizardSelectTasks('!startup');
+end;
+
+procedure OnRunCheckClick(Sender: TObject);
+begin
+  if SyncingTaskChecks then
+    Exit;
+  if WizardForm.RunList.Items.Count > 0 then
+    WizardForm.RunList.Checked[0] := RunCheck.Checked;
+end;
 
 function GetInstalledVersion(): String;
 var
@@ -108,12 +134,15 @@ end;
 procedure InitializeWizard();
 var
   PrevVer: String;
+  Group1Label: TNewStaticText;
+  Group2Label: TNewStaticText;
 begin
   PrevVer := GetInstalledVersion();
   IsUpgradeInstall := (PrevVer <> '');
   InitialHasStartupReg := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Stock TW');
   StartupTaskInitialized := False;
   StartupTaskTouchedByPage := False;
+  SyncingTaskChecks := False;
 
   if PrevVer <> '' then
   begin
@@ -121,17 +150,107 @@ begin
       FmtMessage(CustomMessage('UpgradeNote'), [PrevVer]) + #13#10#13#10 +
       WizardForm.WelcomeLabel2.Caption;
   end;
+
+  { Use native Win32 TNewCheckBox on SelectTasks and Finished pages to avoid
+    TNewCheckListBox left-edge checkbox clipping under high DPI (e.g. 200%). }
+  WizardForm.TasksList.Visible := False;
+  WizardForm.TasksList.TabStop := False;
+
+  Group1Label := TNewStaticText.Create(WizardForm);
+  Group1Label.Parent := WizardForm.SelectTasksPage;
+  Group1Label.ParentColor := True;
+  Group1Label.Left := WizardForm.TasksList.Left;
+  Group1Label.Top := WizardForm.TasksList.Top;
+  Group1Label.Width := WizardForm.TasksList.Width;
+  Group1Label.AutoSize := True;
+  Group1Label.Caption := CustomMessage('AdditionalIcons');
+
+  DesktopIconCheck := TNewCheckBox.Create(WizardForm);
+  DesktopIconCheck.Parent := WizardForm.SelectTasksPage;
+  DesktopIconCheck.ParentColor := True;
+  DesktopIconCheck.Left := WizardForm.TasksList.Left + ScaleX(4);
+  DesktopIconCheck.Top := Group1Label.Top + Group1Label.Height + ScaleY(6);
+  DesktopIconCheck.Width := WizardForm.TasksList.Width - ScaleX(4);
+  DesktopIconCheck.Height := ScaleY(24);
+  DesktopIconCheck.Anchors := [akLeft, akTop, akRight];
+  DesktopIconCheck.Caption := CustomMessage('CreateDesktopIcon');
+  DesktopIconCheck.OnClick := @OnTaskCheckClick;
+
+  Group2Label := TNewStaticText.Create(WizardForm);
+  Group2Label.Parent := WizardForm.SelectTasksPage;
+  Group2Label.ParentColor := True;
+  Group2Label.Left := WizardForm.TasksList.Left;
+  Group2Label.Top := DesktopIconCheck.Top + DesktopIconCheck.Height + ScaleY(14);
+  Group2Label.Width := WizardForm.TasksList.Width;
+  Group2Label.AutoSize := True;
+  Group2Label.Caption := CustomMessage('StartupGroup');
+
+  StartupCheck := TNewCheckBox.Create(WizardForm);
+  StartupCheck.Parent := WizardForm.SelectTasksPage;
+  StartupCheck.ParentColor := True;
+  StartupCheck.Left := WizardForm.TasksList.Left + ScaleX(4);
+  StartupCheck.Top := Group2Label.Top + Group2Label.Height + ScaleY(6);
+  StartupCheck.Width := WizardForm.TasksList.Width - ScaleX(4);
+  StartupCheck.Height := ScaleY(24);
+  StartupCheck.Anchors := [akLeft, akTop, akRight];
+  StartupCheck.Caption := CustomMessage('StartupTask');
+  StartupCheck.OnClick := @OnTaskCheckClick;
+
+  RunCheck := TNewCheckBox.Create(WizardForm);
+  RunCheck.Parent := WizardForm.FinishedPage;
+  RunCheck.ParentColor := True;
+  RunCheck.Left := WizardForm.RunList.Left + ScaleX(4);
+  RunCheck.Top := WizardForm.RunList.Top;
+  RunCheck.Width := WizardForm.RunList.Width - ScaleX(4);
+  RunCheck.Height := ScaleY(24);
+  RunCheck.Anchors := [akLeft, akTop, akRight];
+  RunCheck.Visible := False;
+  RunCheck.OnClick := @OnRunCheckClick;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpSelectTasks) and IsUpgradeInstall and (not StartupTaskInitialized) then
+  if CurPageID = wpSelectTasks then
   begin
-    StartupTaskInitialized := True;
-    if InitialHasStartupReg then
-      WizardSelectTasks('startup')
+    if IsUpgradeInstall and (not StartupTaskInitialized) then
+    begin
+      StartupTaskInitialized := True;
+      if InitialHasStartupReg then
+        WizardSelectTasks('startup')
+      else
+        WizardSelectTasks('!startup');
+    end;
+    SyncingTaskChecks := True;
+    try
+      DesktopIconCheck.Checked := WizardIsTaskSelected('desktopicon');
+      StartupCheck.Checked := WizardIsTaskSelected('startup');
+    finally
+      SyncingTaskChecks := False;
+    end;
+  end
+  else if CurPageID = wpFinished then
+  begin
+    if WizardForm.RunList.Visible and (WizardForm.RunList.Items.Count > 0) then
+    begin
+      WizardForm.RunList.Visible := False;
+      WizardForm.RunList.TabStop := False;
+      RunCheck.SetBounds(
+        WizardForm.RunList.Left + ScaleX(4),
+        WizardForm.RunList.Top,
+        WizardForm.RunList.Width - ScaleX(4),
+        ScaleY(24)
+      );
+      RunCheck.Caption := WizardForm.RunList.ItemCaption[0];
+      SyncingTaskChecks := True;
+      try
+        RunCheck.Checked := WizardForm.RunList.Checked[0];
+      finally
+        SyncingTaskChecks := False;
+      end;
+      RunCheck.Visible := True;
+    end
     else
-      WizardSelectTasks('!startup');
+      RunCheck.Visible := False;
   end;
 end;
 
@@ -176,7 +295,7 @@ var
   R: TRect;
 begin
   Result := False;
-  Form := CreateCustomForm(ScaleX(420), ScaleY(145), False, True);
+  Form := CreateCustomForm(400, 140, True, True);
   try
     Form.Caption := CustomMessage('DeleteDataTitle');
     Form.BorderStyle := bsDialog;
@@ -186,7 +305,7 @@ begin
     BottomPanel := TPanel.Create(Form);
     BottomPanel.Parent := Form;
     BottomPanel.Align := alBottom;
-    BottomPanel.Height := ScaleY(46);
+    BottomPanel.Height := ScaleY(44);
     BottomPanel.Color := clBtnFace;
     BottomPanel.BevelOuter := bvNone;
 
@@ -205,7 +324,7 @@ begin
     IconSize := ScaleY(32);
     IconImg := TBitmapImage.Create(Form);
     IconImg.Parent := TopPanel;
-    IconImg.SetBounds(ScaleX(22), ScaleY(24), IconSize, IconSize);
+    IconImg.SetBounds(ScaleX(20), ScaleY(22), IconSize, IconSize);
     IconImg.Bitmap.Width := IconSize;
     IconImg.Bitmap.Height := IconSize;
     R.Left := 0;
@@ -218,26 +337,26 @@ begin
     IconImg.Bitmap.Canvas.Pen.Color := $00D77800;
     IconImg.Bitmap.Canvas.Ellipse(0, 0, IconSize, IconSize);
     IconImg.Bitmap.Canvas.Font.Name := 'Segoe UI';
-    IconImg.Bitmap.Canvas.Font.Size := 16;
+    IconImg.Bitmap.Canvas.Font.Height := -((IconSize * 62) div 100);
     IconImg.Bitmap.Canvas.Font.Style := [fsBold];
     IconImg.Bitmap.Canvas.Font.Color := clWhite;
     IconImg.Bitmap.Canvas.Brush.Style := bsClear;
     TextW := IconImg.Bitmap.Canvas.TextWidth('?');
     TextH := IconImg.Bitmap.Canvas.TextHeight('?');
-    IconImg.Bitmap.Canvas.TextOut((IconSize - TextW) div 2, (IconSize - TextH) div 2 - ScaleY(1), '?');
+    IconImg.Bitmap.Canvas.TextOut((IconSize - TextW) div 2, (IconSize - TextH) div 2, '?');
 
     PromptLabel := TNewStaticText.Create(Form);
     PromptLabel.Parent := TopPanel;
-    PromptLabel.Left := ScaleX(68);
-    PromptLabel.Top := ScaleY(24);
-    PromptLabel.Width := Form.ClientWidth - ScaleX(88);
+    PromptLabel.Left := ScaleX(64);
+    PromptLabel.Top := ScaleY(22);
+    PromptLabel.Width := Form.ClientWidth - ScaleX(84);
     PromptLabel.WordWrap := True;
     PromptLabel.AutoSize := True;
     PromptLabel.Caption := CustomMessage('DeleteDataPrompt');
 
-    ContentHeight := PromptLabel.Top + PromptLabel.Height + ScaleY(24);
-    if ContentHeight < ScaleY(96) then
-      ContentHeight := ScaleY(96);
+    ContentHeight := PromptLabel.Top + PromptLabel.Height + ScaleY(22);
+    if ContentHeight < ScaleY(88) then
+      ContentHeight := ScaleY(88);
     Form.ClientHeight := ContentHeight + BottomPanel.Height;
 
     KeepBtn := TNewButton.Create(Form);
@@ -254,34 +373,37 @@ begin
       MeasureLbl.WordWrap := False;
       MeasureLbl.AutoSize := True;
       MeasureLbl.Caption := KeepBtn.Caption;
-      BtnW := MeasureLbl.Width + ScaleX(28);
+      BtnW := MeasureLbl.Width + ScaleX(26);
       MeasureLbl.Caption := DeleteBtn.Caption;
-      if MeasureLbl.Width + ScaleX(28) > BtnW then
-        BtnW := MeasureLbl.Width + ScaleX(28);
+      if MeasureLbl.Width + ScaleX(26) > BtnW then
+        BtnW := MeasureLbl.Width + ScaleX(26);
     finally
       MeasureLbl.Free;
     end;
-    if BtnW < ScaleX(104) then
-      BtnW := ScaleX(104);
-    MaxBtnW := (Form.ClientWidth - ScaleX(38)) div 2;
+    if BtnW < ScaleX(96) then
+      BtnW := ScaleX(96);
+    MaxBtnW := (Form.ClientWidth - ScaleX(36)) div 2;
     if BtnW > MaxBtnW then
       BtnW := MaxBtnW;
 
     KeepBtn.Width := BtnW;
     KeepBtn.Height := ScaleY(26);
     KeepBtn.Left := Form.ClientWidth - KeepBtn.Width - ScaleX(14);
-    KeepBtn.Top := ScaleY(10);
+    KeepBtn.Top := ScaleY(9);
+    KeepBtn.Anchors := [akRight, akBottom];
     KeepBtn.ModalResult := mrNo;
     KeepBtn.Cancel := True;
     KeepBtn.Default := True;
 
     DeleteBtn.Width := BtnW;
     DeleteBtn.Height := ScaleY(26);
-    DeleteBtn.Left := KeepBtn.Left - DeleteBtn.Width - ScaleX(10);
-    DeleteBtn.Top := ScaleY(10);
+    DeleteBtn.Left := KeepBtn.Left - DeleteBtn.Width - ScaleX(8);
+    DeleteBtn.Top := ScaleY(9);
+    DeleteBtn.Anchors := [akRight, akBottom];
     DeleteBtn.ModalResult := mrYes;
 
     Form.ActiveControl := KeepBtn;
+    Form.FlipAndCenterIfNeeded(True, nil, False);
     Result := (Form.ShowModal = mrYes);
   finally
     Form.Free;
