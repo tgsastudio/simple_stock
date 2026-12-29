@@ -1502,3 +1502,29 @@ fn detail_light_palette_uses_light_surface_tokens() {
         assert_eq!(pal.grid_col, light.grid);
     }
 }
+
+#[test]
+fn chart_volume_scale_cap_handles_empty_short_flat_and_closing_spike() {
+    use super::paint::chart_volume_scale_cap;
+
+    // 空輸入與全 0 成交量保底回傳 1
+    assert_eq!(chart_volume_scale_cap(Vec::<u64>::new()), 1);
+    assert_eq!(chart_volume_scale_cap([0, 0, 0]), 1);
+
+    // 樣本數 < 10（開盤初期）不觸發封頂，維持純線性最大值
+    assert_eq!(chart_volume_scale_cap([50, 40, 60, 5000]), 5000);
+
+    // 平穩個股（最高根未超過 p98 的 1.5 倍）不觸發封頂
+    let flat: Vec<u64> = (1..=60).map(|i| 100 + (i % 40) * 5).collect();
+    let flat_max = *flat.iter().max().unwrap();
+    assert_eq!(chart_volume_scale_cap(flat), flat_max);
+
+    // 台股／美股通用：單根極端爆量（盤中 100..200、開/尾盤 12,000）→ 依 p98 * 1.15 封頂
+    let mut with_spike: Vec<u64> = (0..269).map(|i| 100 + (i % 101)).collect();
+    with_spike.push(12_000);
+    let cap = chart_volume_scale_cap(with_spike);
+    assert!(
+        (200..=240).contains(&cap),
+        "extreme spike should be capped near p98*1.15 (~230), got {cap}"
+    );
+}

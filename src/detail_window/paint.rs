@@ -49,6 +49,28 @@ pub(super) fn build_detail_palette(dark: bool, is_red_up: bool) -> ChartPalette 
     }
 }
 
+/// 計算成交量柱狀圖的 Y 軸上限：
+/// 當樣本數 ≥ 10 且最高單根顯著高於 98 百分位（> 1.5x，例如台股 13:30 尾盤搓合爆量）時，
+/// 以 `ceil(p98 * 1.15)` 封頂，避免單根極端爆量把全天盤中量能壓扁；
+/// 平穩個股或開盤初期（< 10 根）則維持純線性最大值。
+pub(super) fn chart_volume_scale_cap(volumes: impl IntoIterator<Item = u64>) -> u64 {
+    let mut vols: Vec<u64> = volumes.into_iter().filter(|&v| v > 0).collect();
+    if vols.is_empty() {
+        return 1;
+    }
+    vols.sort_unstable();
+    let max_v = *vols.last().unwrap();
+    if vols.len() >= 10 {
+        let p98_idx = ((vols.len() - 1) * 98) / 100;
+        let p98 = vols[p98_idx];
+        if p98 > 0 && max_v > p98.saturating_mul(3) / 2 {
+            let cap = ((p98 as f64) * 1.15).ceil() as u64;
+            return cap.max(1).min(max_v);
+        }
+    }
+    max_v.max(1)
+}
+
 impl DetailState {
     pub(super) fn paint(&mut self, hdc: HDC, w: i32, h: i32) {
         self.backbuf.ensure(hdc, w, h);
@@ -827,14 +849,13 @@ impl DetailState {
                         .filter(|o| o.is_finite() && *o > 0.0)
                 })
         };
-        let max_vol = chart
-            .points
-            .iter()
-            .filter(|pt| pt.price.is_finite())
-            .map(|pt| pt.volume)
-            .max()
-            .unwrap_or(1)
-            .max(1);
+        let max_vol = chart_volume_scale_cap(
+            chart
+                .points
+                .iter()
+                .filter(|pt| pt.price.is_finite())
+                .map(|pt| pt.volume),
+        );
         let axis = resolve_chart_time_axis(
             self.item.market,
             chart,
@@ -1384,11 +1405,15 @@ impl DetailState {
             ..
         } = ctx.geom;
         let ChartPalette {
-            up_col, down_col, ..
+            up_col,
+            down_col,
+            amber_col,
+            ..
         } = ctx.pal;
         let plot_w = ctx.plot_w;
         let axis = ctx.axis;
         let max_vol = ctx.max_vol;
+        let cap_h = self.sc(2).max(2);
 
         // 成交量柱狀圖（依完整開市分鐘數計算固定柱寬，開盤初期不會過寬重疊）
         let vol_h = vol_b - vol_t;
@@ -1400,19 +1425,26 @@ impl DetailState {
         unsafe {
             let up_br = CreateSolidBrush(up_col);
             let down_br = CreateSolidBrush(down_col);
+            let cap_br = CreateSolidBrush(amber_col);
             for (_, pt, p) in valid_pts {
                 if p.volume == 0 {
                     continue;
                 }
-                let vh = ((p.volume as f64 / max_vol as f64) * vol_h as f64)
-                    .round()
-                    .max(1.0) as i32;
+                let is_capped = p.volume > max_vol;
+                let vh = if is_capped {
+                    vol_h
+                } else {
+                    ((p.volume as f64 / max_vol as f64) * vol_h as f64)
+                        .round()
+                        .clamp(1.0, vol_h as f64) as i32
+                };
                 let cx = pt.x;
                 let left = (cx - bar_w / 2).max(plot_l);
                 let right = (cx + (bar_w - bar_w / 2).max(1)).min(plot_r).max(left + 1);
+                let top = vol_b - vh;
                 let rc = RECT {
                     left,
-                    top: vol_b - vh,
+                    top,
                     right,
                     bottom: vol_b,
                 };
@@ -1425,9 +1457,19 @@ impl DetailState {
                         down_br
                     },
                 );
+                if is_capped && vol_h >= cap_h * 2 {
+                    let cap_rc = RECT {
+                        left,
+                        top,
+                        right,
+                        bottom: (top + cap_h).min(vol_b),
+                    };
+                    FillRect(dc, &cap_rc, cap_br);
+                }
             }
             DeleteObject(up_br as _);
             DeleteObject(down_br as _);
+            DeleteObject(cap_br as _);
         }
     }
 
