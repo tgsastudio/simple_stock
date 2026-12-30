@@ -111,9 +111,33 @@ fn create_agent() -> ureq::Agent {
     builder.build()
 }
 
+fn shared_agent_lock() -> &'static std::sync::RwLock<Option<ureq::Agent>> {
+    static SHARED_AGENT: std::sync::OnceLock<std::sync::RwLock<Option<ureq::Agent>>> =
+        std::sync::OnceLock::new();
+    SHARED_AGENT.get_or_init(|| std::sync::RwLock::new(None))
+}
+
 pub fn build_agent() -> ureq::Agent {
-    static SHARED_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    SHARED_AGENT.get_or_init(create_agent).clone()
+    let lock = shared_agent_lock();
+    if let Ok(guard) = lock.read()
+        && let Some(agent) = guard.as_ref()
+    {
+        return agent.clone();
+    }
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(agent) = guard.as_ref() {
+        return agent.clone();
+    }
+    let agent = create_agent();
+    *guard = Some(agent.clone());
+    agent
+}
+
+pub fn reset_shared_agent() {
+    let mut guard = shared_agent_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = None;
 }
 
 fn parse_f64_opt(v: Option<&Value>) -> Option<f64> {
@@ -3436,5 +3460,156 @@ mod tests {
         assert_eq!(points[1].ts, 1796740260);
         assert_eq!(points[1].volume, 2500);
         assert!(open.is_some_and(|v| (v - 140.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn test_reset_shared_agent_rebuilds_cleanly() {
+        let _first = build_agent();
+        reset_shared_agent();
+        let rebuilt = build_agent();
+        assert!(
+            shared_agent_lock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        );
+        drop(rebuilt);
+        reset_shared_agent();
+        let _rebuilt_again = build_agent();
+        assert!(
+            shared_agent_lock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_tcp_mock_disconnect_half_open_and_recovery_after_agent_reset() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+        const MODE_OK: u8 = 0;
+        const MODE_DROP: u8 = 1;
+        const MODE_BLACKHOLE: u8 = 2;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock tcp listener failed");
+        let addr = listener.local_addr().unwrap();
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking failed");
+
+        let mode = Arc::new(AtomicU8::new(MODE_OK));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let stop_srv = Arc::clone(&stop);
+        let accepted_srv = Arc::clone(&accepted_conns);
+
+        let srv = std::thread::spawn(move || {
+            let mut held_sockets = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let conn_id = accepted_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                        let cur_mode = mode_srv.load(Ordering::Acquire);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut req_buf = [0u8; 1024];
+                        let _ = stream.read(&mut req_buf);
+                        match cur_mode {
+                            MODE_OK => {
+                                let body = format!("{{\"ok\":true,\"conn\":{conn_id}}}");
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.flush();
+                                // 刻意保留 socket 不回應第二筆請求，模擬休眠後連線池內殘留的 half-open TCP 連線
+                                held_sockets.push(stream);
+                            }
+                            MODE_DROP => {
+                                // 立即斷開連線（模擬網路中斷 / Connection Reset / EOF）
+                                drop(stream);
+                            }
+                            MODE_BLACKHOLE => {
+                                // 保持靜默不回應，模擬路由器靜默丟包直到 client read timeout
+                                held_sockets.push(stream);
+                            }
+                            _ => drop(stream),
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held_sockets);
+        });
+
+        let url = format!("http://{addr}/quote");
+
+        // 階段 1：休眠前正常連線（Keep-Alive 進入全域共用連線池）
+        reset_shared_agent();
+        let resp1 = build_agent()
+            .get(&url)
+            .call()
+            .expect("initial mock request should succeed");
+        let json1 = read_json_limited(resp1, 4096).expect("initial json should parse");
+        assert_eq!(json1["ok"], serde_json::json!(true));
+        assert_eq!(accepted_conns.load(Ordering::Acquire), 1);
+
+        // 階段 2：模擬網路中斷（遠端立即斷線 EOF）-> 正確回報 NetworkConnect 且不卡死
+        mode.store(MODE_DROP, Ordering::Release);
+        reset_shared_agent();
+        let err_drop = build_agent()
+            .get(&url)
+            .call()
+            .expect_err("dropped network request must fail");
+        let qe_drop = ureq_err_to_quote_error(err_drop, Some("Mock"), None, false);
+        assert_eq!(qe_drop.kind, QuoteErrorKind::NetworkConnect);
+
+        // 階段 3：模擬 Half-Open 靜默黑洞逾時 -> 於讀逾時內乾淨返回 NetworkTimeout
+        mode.store(MODE_BLACKHOLE, Ordering::Release);
+        let fast_timeout_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(1))
+            .timeout_read(Duration::from_millis(250))
+            .timeout(Duration::from_secs(1))
+            .build();
+        let started = std::time::Instant::now();
+        let err_blackhole = fast_timeout_agent
+            .get(&url)
+            .call()
+            .expect_err("blackhole socket must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "half-open timeout took too long: {:?}",
+            started.elapsed()
+        );
+        let qe_timeout = ureq_err_to_quote_error(err_blackhole, Some("Mock"), None, false);
+        assert_eq!(qe_timeout.kind, QuoteErrorKind::NetworkTimeout);
+
+        // 階段 4：模擬喚醒／網路恢復 + reset_shared_agent() -> 拋棄失效連線池並立即以新 TCP 連線恢復成功
+        mode.store(MODE_OK, Ordering::Release);
+        reset_shared_agent();
+        let resp_recovered = build_agent()
+            .get(&url)
+            .call()
+            .expect("request after agent reset and network recovery should succeed");
+        let json_recovered =
+            read_json_limited(resp_recovered, 4096).expect("recovered json should parse");
+        assert_eq!(json_recovered["ok"], serde_json::json!(true));
+        assert!(
+            accepted_conns.load(Ordering::Acquire) >= 4,
+            "recovery must establish a fresh TCP connection"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
     }
 }

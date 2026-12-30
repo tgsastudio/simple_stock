@@ -7,11 +7,15 @@ use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
     DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DrawTextW, FF_DONTCARE, FW_BOLD,
-    FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, SelectObject, SetTextColor,
+    FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HDC, HFONT, HGDIOBJ, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, OUT_DEFAULT_PRECIS,
+    SelectObject, SetTextColor,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SW_SHOWNORMAL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetLastActivePopup, GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, IsZoomed,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+};
 
 /// 將 Rust `&str` 轉換為以 `\0` 結尾的 Windows UTF-16 寬字串
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -35,22 +39,92 @@ pub fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
     }
 }
 
+unsafe fn work_area_from_monitor(hmon: HMONITOR) -> Option<(i32, i32, i32, i32)> {
+    if hmon.is_null() {
+        return None;
+    }
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+        let r: RECT = mi.rcWork;
+        let w = (r.right - r.left).max(400);
+        let h = (r.bottom - r.top).max(300);
+        Some((r.left, r.top, w, h))
+    } else {
+        None
+    }
+}
+
 /// 查詢指定視窗所在螢幕的可用工作區 `(x, y, width, height)`（自動扣除 Windows 工作列）
 pub fn monitor_work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
-    unsafe {
-        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if !hmon.is_null() {
-            let mut mi: MONITORINFO = std::mem::zeroed();
-            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(hmon, &mut mi) != 0 {
-                let r: RECT = mi.rcWork;
-                let w = (r.right - r.left).max(400);
-                let h = (r.bottom - r.top).max(300);
-                return (r.left, r.top, w, h);
-            }
-        }
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    unsafe { work_area_from_monitor(hmon) }.unwrap_or_else(virtual_screen_bounds)
+}
+
+/// 判斷視窗矩形 `(x, y, w, h)` 是否已偏離工作區 `(wa_x, wa_y, wa_w, wa_h)`（可視重疊不足 80×40 px），
+/// 若已偏離則回傳夾回工作區內的新 `(x, y)`，否則回傳 `None`。
+pub fn clamp_window_to_work_area(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    work_area: (i32, i32, i32, i32),
+) -> Option<(i32, i32)> {
+    let (wa_x, wa_y, wa_w, wa_h) = work_area;
+    let ov_w = ((x.saturating_add(w)).min(wa_x.saturating_add(wa_w)) - x.max(wa_x)).max(0);
+    let ov_h = ((y.saturating_add(h)).min(wa_y.saturating_add(wa_h)) - y.max(wa_y)).max(0);
+    if ov_w >= w.min(80) && ov_h >= h.min(40) && y >= wa_y - 40 {
+        return None;
     }
-    virtual_screen_bounds()
+    let max_x = (wa_x + wa_w - w).max(wa_x);
+    let max_y = (wa_y + wa_h - h).max(wa_y);
+    Some((x.clamp(wa_x, max_x), y.clamp(wa_y, max_y)))
+}
+
+/// 若視窗已偏離所在螢幕工作區（如外接螢幕拔除或休眠喚醒後），將其夾回可視工作區內並回傳 `true`
+pub fn ensure_window_on_screen(hwnd: HWND) -> bool {
+    if hwnd.is_null()
+        || unsafe { IsWindow(hwnd) == 0 || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 }
+    {
+        return false;
+    }
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+        return false;
+    }
+    let w = (r.right - r.left).max(1);
+    let h = (r.bottom - r.top).max(1);
+    let work_area = unsafe {
+        let hmon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        work_area_from_monitor(hmon)
+    }
+    .unwrap_or_else(|| monitor_work_area(hwnd));
+    if let Some((nx, ny)) = clamp_window_to_work_area(r.left, r.top, w, h, work_area)
+        && (nx, ny) != (r.left, r.top)
+    {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                nx,
+                ny,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        return true;
+    }
+    false
+}
+
+/// 確保主視窗及其作用中模態彈出視窗皆位於可視工作區內
+pub fn ensure_window_and_popup_on_screen(hwnd: HWND) {
+    ensure_window_on_screen(hwnd);
+    let popup = unsafe { GetLastActivePopup(hwnd) };
+    if !popup.is_null() && popup != hwnd && unsafe { IsWindow(popup) != 0 } {
+        ensure_window_on_screen(popup);
+    }
 }
 
 /// 依語系選用 Windows 內建原生 UI 字型，避免非繁中系統字型回退或英日文字寬過寬
@@ -1042,5 +1116,46 @@ mod tests {
             DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
         }
+    }
+
+    #[test]
+    fn test_clamp_window_to_work_area_cases() {
+        let wa = (0, 0, 1920, 1040);
+
+        // 1. 完全在螢幕內 -> 不調整
+        assert_eq!(clamp_window_to_work_area(100, 100, 480, 560, wa), None);
+
+        // 2. Windows DWM 隱形邊框微負座標（可視重疊足夠且 y >= wa_y - 40）-> 不誤動
+        assert_eq!(clamp_window_to_work_area(-7, 180, 480, 560, wa), None);
+        assert_eq!(clamp_window_to_work_area(-7, -7, 480, 560, wa), None);
+        assert_eq!(clamp_window_to_work_area(1840, 100, 480, 560, wa), None);
+
+        // 3. 副螢幕拔除後完全 off-screen（右側／左側／上方／下方）-> 拉回工作區內
+        assert_eq!(
+            clamp_window_to_work_area(2200, 100, 480, 560, wa),
+            Some((1440, 100))
+        );
+        assert_eq!(
+            clamp_window_to_work_area(-1920, 200, 480, 560, wa),
+            Some((0, 200))
+        );
+        assert_eq!(
+            clamp_window_to_work_area(200, -100, 480, 560, wa),
+            Some((200, 0))
+        );
+        assert_eq!(
+            clamp_window_to_work_area(200, 1020, 480, 560, wa),
+            Some((200, 480))
+        );
+
+        // 4. 視窗大於工作區且偏離可視區 -> 安全夾回工作區左上角
+        assert_eq!(
+            clamp_window_to_work_area(-300, -200, 2200, 1400, wa),
+            Some((0, 0))
+        );
+        assert_eq!(
+            clamp_window_to_work_area(1500, 800, 2200, 1400, (100, 50, 1280, 720)),
+            Some((100, 50))
+        );
     }
 }

@@ -63,15 +63,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
     HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW, MF_SEPARATOR, MF_STRING,
-    MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW,
-    SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENABLE, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
-    WM_SIZE, WNDCLASSW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    IDC_SIZENWSE, IDC_SIZEWE, IsWindow, IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW, MF_SEPARATOR,
+    MF_STRING, MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENABLE, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 mod draw;
@@ -566,6 +566,7 @@ struct AppState {
     last_minimized: bool,
     is_focused: bool,
     preventing_sleep: bool,
+    suppress_geometry_until: Option<std::time::Instant>,
 
     // 鍵盤無障礙焦點（以 visible_indices() 的 nth 表示，滑鼠操作時設為 None）
     kbd_focus: Option<usize>,
@@ -781,6 +782,12 @@ impl AppState {
 
     /// 記錄目前可視螢幕內的視窗幾何位置與邏輯尺寸
     fn capture_geometry(&mut self) {
+        if self
+            .suppress_geometry_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return;
+        }
         if self.last_minimized || unsafe { IsZoomed(self.hwnd) != 0 } {
             return;
         }
@@ -1500,6 +1507,7 @@ pub fn run_win32_app() {
             last_minimized: false,
             is_focused: false,
             preventing_sleep: false,
+            suppress_geometry_until: None,
             kbd_focus: None,
             kbd_cards: Vec::new(),
             kbd_view: (0, 0),

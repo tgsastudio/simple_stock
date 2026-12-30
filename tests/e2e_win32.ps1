@@ -12,6 +12,8 @@ Add-Type -MemberDefinition '
 [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
 [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
@@ -1130,11 +1132,79 @@ try {
     if ($stdAlphaBack -ne 255) {
         throw "FAIL: Standard mode alpha should be 255 after toggling back from Floating, got $stdAlphaBack"
     }
-    [void][E2EFull.U32]::PostMessageW($main5, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-    if (-not $proc.WaitForExit(4000)) { throw "FAIL: Final exit failed!" }
     Write-Host "[PASS] 13. Floating mode ✕ close, 75% opacity (alpha=$floatAlphaRestart), & independent Std/Floating position memory verified (Float=($($rFloat.Left),$($rFloat.Top)), Std=($($rStdBack.Left),$($rStdBack.Top)))"
 
-    Write-Host "`n=== ALL 19 FULL-FEATURE E2E TESTS PASSED! ==="
+    # 14. 休眠喚醒 (WM_POWERBROADCAST)、螢幕變更 (WM_DISPLAYCHANGE) Off-Screen 拉回、置頂恢復與單一執行個體喚醒模態對話框
+    $r14 = New-Object E2EFull.U32+RECT
+    [void][E2EFull.U32]::GetWindowRect($main5, [ref]$r14)
+    $w14 = $r14.Right - $r14.Left
+    $h14 = $r14.Bottom - $r14.Top
+    # 確保已啟用置頂，再故意撤除 WS_EX_TOPMOST 模擬喚醒後系統重置 Z-order
+    if (([E2EFull.U32]::GetWindowLongW($main5, -20) -band 0x8) -eq 0) {
+        ClickAt $main5 $cStdBack.PinX $cStdBack.TopY
+        Start-Sleep -Milliseconds 250
+    }
+    if (([E2EFull.U32]::GetWindowLongW($main5, -20) -band 0x8) -eq 0) {
+        throw "FAIL: Could not enable Always-on-top before Step 14!"
+    }
+    [void][E2EFull.U32]::SetWindowPos($main5, [IntPtr](-2), 0, 0, 0, 0, 0x0013) # HWND_NOTOPMOST | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    if (([E2EFull.U32]::GetWindowLongW($main5, -20) -band 0x8) -ne 0) {
+        throw "FAIL: Could not temporarily clear WS_EX_TOPMOST for Step 14 test!"
+    }
+    # 14a. 移至螢幕外並送出 WM_DISPLAYCHANGE -> 驗證拉回可視區
+    [void][E2EFull.U32]::MoveWindow($main5, 9999, 200, $w14, $h14, $true)
+    Start-Sleep -Milliseconds 150
+    [void][E2EFull.U32]::SendMessageW($main5, 0x007E, [IntPtr]32, [IntPtr]::Zero) # WM_DISPLAYCHANGE
+    Start-Sleep -Milliseconds 200
+    $rAfterDisp = New-Object E2EFull.U32+RECT
+    [void][E2EFull.U32]::GetWindowRect($main5, [ref]$rAfterDisp)
+    if ($rAfterDisp.Left -ge 4000 -or $rAfterDisp.Left -lt -60) {
+        throw "FAIL: WM_DISPLAYCHANGE did not pull off-screen main window back! got Left=$($rAfterDisp.Left)"
+    }
+    # 14b. 再次移至螢幕外並連續送出 PBT_APMRESUMEAUTOMATIC + PBT_APMRESUMESUSPEND -> 等待 2.5s 防抖計時器觸發
+    [void][E2EFull.U32]::MoveWindow($main5, 9999, 200, $w14, $h14, $true)
+    Start-Sleep -Milliseconds 150
+    $retAuto = [E2EFull.U32]::SendMessageW($main5, 0x0218, [IntPtr]0x0012, [IntPtr]::Zero) # PBT_APMRESUMEAUTOMATIC
+    $retSusp = [E2EFull.U32]::SendMessageW($main5, 0x0218, [IntPtr]0x0007, [IntPtr]::Zero) # PBT_APMRESUMESUSPEND
+    if ($retAuto -ne [IntPtr]1 -or $retSusp -ne [IntPtr]1) {
+        throw "FAIL: WM_POWERBROADCAST should return TRUE(1), got auto=$retAuto susp=$retSusp"
+    }
+    Start-Sleep -Milliseconds 3000
+    $rAfterResume = New-Object E2EFull.U32+RECT
+    [void][E2EFull.U32]::GetWindowRect($main5, [ref]$rAfterResume)
+    if ($rAfterResume.Left -ge 4000 -or $rAfterResume.Left -lt -60) {
+        throw "FAIL: Power resume timer did not pull off-screen main window back! got Left=$($rAfterResume.Left)"
+    }
+    if (([E2EFull.U32]::GetWindowLongW($main5, -20) -band 0x8) -eq 0) {
+        throw "FAIL: Power resume timer did not restore WS_EX_TOPMOST!"
+    }
+    # 14c. 開啟設定模態對話框並移至螢幕外 -> 啟動第二實例驗證自動拉回對話框並喚醒
+    $c14 = GetTopBarCoords $main5
+    ClickAt $main5 $c14.SetX $c14.TopY
+    $set14 = Wait-Window "StockTW_SettingsDlg_v2" 3000 -ProcessId $proc.Id
+    if ($set14 -eq [IntPtr]::Zero) { throw "FAIL: Settings dialog did not open for Step 14c!" }
+    $rDlg = New-Object E2EFull.U32+RECT
+    [void][E2EFull.U32]::GetWindowRect($set14, [ref]$rDlg)
+    [void][E2EFull.U32]::MoveWindow($set14, 9999, 200, ($rDlg.Right - $rDlg.Left), ($rDlg.Bottom - $rDlg.Top), $true)
+    Start-Sleep -Milliseconds 150
+    $dup14 = Start-Process $exe -PassThru
+    if (-not $dup14.WaitForExit(4000)) {
+        Stop-Process -Id $dup14.Id -Force -ErrorAction SilentlyContinue
+        throw "FAIL: Second instance did not exit cleanly during modal dialog wake test!"
+    }
+    Start-Sleep -Milliseconds 250
+    $rDlgAfter = New-Object E2EFull.U32+RECT
+    [void][E2EFull.U32]::GetWindowRect($set14, [ref]$rDlgAfter)
+    if ($rDlgAfter.Left -ge 4000 -or $rDlgAfter.Left -lt -60) {
+        throw "FAIL: Single-instance wake did not pull off-screen modal dialog back! got Left=$($rDlgAfter.Left)"
+    }
+    [void][E2EFull.U32]::PostMessageW($set14, 0x0111, [IntPtr]2, [IntPtr]::Zero) # IDCANCEL
+    [void](Wait-WindowClosed "StockTW_SettingsDlg_v2" 3000 -ProcessId $proc.Id)
+    [void][E2EFull.U32]::PostMessageW($main5, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (-not $proc.WaitForExit(4000)) { throw "FAIL: Final exit failed!" }
+    Write-Host "[PASS] 14. Power resume (WM_POWERBROADCAST), display change (WM_DISPLAYCHANGE) off-screen recovery, topmost restore, & modal wake verified (MainLeft=$($rAfterResume.Left), DlgLeft=$($rDlgAfter.Left))"
+
+    Write-Host "`n=== ALL 20 FULL-FEATURE E2E TESTS PASSED! ==="
 }
 finally {
     if ($proc -and -not $proc.HasExited) {

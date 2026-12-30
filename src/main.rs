@@ -31,7 +31,8 @@ impl Drop for SingleInstanceGuard {
 
 fn wake_existing_window() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        FindWindowW, GetLastActivePopup, IsIconic, IsWindow, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindow,
     };
 
     let cls = win32_util::to_wide("StockTW_MainWindow_v2");
@@ -44,7 +45,14 @@ fn wake_existing_window() {
                 } else {
                     ShowWindow(existing, SW_SHOW);
                 }
-                SetForegroundWindow(existing);
+                win32_util::ensure_window_and_popup_on_screen(existing);
+                let popup = GetLastActivePopup(existing);
+                let fg = if !popup.is_null() && IsWindow(popup) != 0 {
+                    popup
+                } else {
+                    existing
+                };
+                SetForegroundWindow(fg);
             }
             return;
         }

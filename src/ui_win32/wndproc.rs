@@ -1,5 +1,13 @@
 use super::*;
 
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
+const TIMER_POWER_RESUME_ID: usize = 9001;
+const POWER_RESUME_DELAY_MS: u32 = 2500;
+const DISPLAY_CHANGE_SETTLE_MS: u64 = 1500;
+
 pub(super) unsafe extern "system" fn main_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -353,9 +361,67 @@ pub(super) unsafe extern "system" fn main_wndproc(
         }
         WM_EXITSIZEMOVE => {
             let mut st = cell.borrow_mut();
+            st.suppress_geometry_until = None;
             st.capture_geometry();
             if st.try_save_best_effort() {
                 st.repaint();
+            }
+            0
+        }
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMEAUTOMATIC {
+                cell.borrow_mut().suppress_geometry_until = Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_millis(DISPLAY_CHANGE_SETTLE_MS),
+                );
+                unsafe {
+                    SetTimer(hwnd, TIMER_POWER_RESUME_ID, POWER_RESUME_DELAY_MS, None);
+                }
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_TIMER => {
+            if wparam == TIMER_POWER_RESUME_ID {
+                unsafe {
+                    KillTimer(hwnd, TIMER_POWER_RESUME_ID);
+                }
+                crate::quote::reset_shared_agent();
+                crate::win32_util::ensure_window_and_popup_on_screen(hwnd);
+                let always_on_top = {
+                    let st = cell.borrow();
+                    if let Some(w) = &st.worker {
+                        let _ = w.tx.send(WorkerCommand::PowerResume);
+                    }
+                    st.config.always_on_top
+                };
+                crate::detail_window::notify_detail_windows_power_resume();
+                if always_on_top {
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_DISPLAYCHANGE => {
+            cell.borrow_mut().suppress_geometry_until = Some(
+                std::time::Instant::now()
+                    + std::time::Duration::from_millis(DISPLAY_CHANGE_SETTLE_MS),
+            );
+            crate::win32_util::ensure_window_and_popup_on_screen(hwnd);
+            if !cell.borrow().last_minimized {
+                update_floating_region(cell);
+                cell.borrow().repaint();
             }
             0
         }
@@ -819,6 +885,9 @@ pub(super) unsafe extern "system" fn main_wndproc(
             0
         }
         WM_DESTROY => {
+            unsafe {
+                KillTimer(hwnd, TIMER_POWER_RESUME_ID);
+            }
             close_all_detail_windows();
             {
                 let mut st = cell.borrow_mut();

@@ -10,9 +10,7 @@ use crate::i18n::{Lang, QuoteError, resolve_lang};
 use crate::market_hours::{
     MarketPeriodSnapshot, MarketPhase, resolve_market_phase_with_fallback, us_eastern_offset,
 };
-use crate::quote::{
-    IntradayChartData, QuoteData, build_agent, fetch_intraday_chart, sanitize_symbol,
-};
+use crate::quote::{IntradayChartData, QuoteData, fetch_intraday_chart, sanitize_symbol};
 use crate::win32_util::{
     apply_dark_title_bar, draw_text_fit, font_bold_for_lang, font_regular_for_lang,
     font_semibold_for_lang, format_compact_amount, format_compact_volume, format_number,
@@ -69,6 +67,8 @@ pub struct DetailPosSaveSyncReq {
 
 const WM_APP_DETAIL_DATA: u32 = WM_APP + 20;
 const WM_APP_DETAIL_SYNC: u32 = WM_APP + 43;
+const WM_APP_DETAIL_POWER_RESUME: u32 = WM_APP + 44;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
 const VK_ESCAPE: usize = 0x1B;
@@ -85,8 +85,6 @@ static REGISTER_DETAIL_CLASS: Once = Once::new();
 static OPEN_DETAIL_WINDOWS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
 /// 跨視窗同檔持股編輯註冊表（`(stock_key, host_hwnd_usize)`），避免主視窗與詳情視窗同時開啟同檔編輯對話框
 static ACTIVE_POS_EDITS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
-/// 所有詳情子視窗共用之 HTTP/TLS 連線池，避免每次 30s 刷新重建 TLS Connector
-static DETAIL_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 /// 主視窗最近一次同步給所有詳情子視窗的設定快照
 static LATEST_SYNCED_CONFIG: OnceLock<Mutex<Option<AppConfig>>> = OnceLock::new();
 /// 主視窗最近一次同步的雙市場權威交易時段快照（含探測時間戳）
@@ -202,6 +200,14 @@ fn latest_market_periods() -> MarketPeriodSnapshot {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+fn collect_live_detail_hwnds() -> Vec<usize> {
+    let mut guard = open_windows_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h as HWND) != 0 });
+    guard.iter().map(|(_, h)| *h).collect()
+}
+
 /// 同步雙市場權威交易時段快照給所有已開啟之詳情子視窗
 pub fn notify_detail_windows_periods_changed(snapshot: MarketPeriodSnapshot) {
     {
@@ -211,14 +217,7 @@ pub fn notify_detail_windows_periods_changed(snapshot: MarketPeriodSnapshot) {
             .unwrap_or_else(|e| e.into_inner());
         *guard = snapshot;
     }
-    let hwnds: Vec<usize> = {
-        let mut guard = open_windows_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h as HWND) != 0 });
-        guard.iter().map(|(_, h)| *h).collect()
-    };
-    for h in hwnds {
+    for h in collect_live_detail_hwnds() {
         unsafe {
             if IsWindow(h as HWND) != 0 {
                 InvalidateRect(h as HWND, ptr::null(), 0);
@@ -238,14 +237,7 @@ pub fn update_detail_windows_config_snapshot(cfg: &AppConfig) {
 /// 通知所有已開啟之個股詳情子視窗：主視窗設定或自選股清單已變更
 pub fn notify_detail_windows_config_changed(cfg: &AppConfig) {
     update_detail_windows_config_snapshot(cfg);
-    let hwnds: Vec<usize> = {
-        let mut guard = open_windows_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|(_, h)| *h != 0 && unsafe { IsWindow(*h as HWND) != 0 });
-        guard.iter().map(|(_, h)| *h).collect()
-    };
-    for h in hwnds {
+    for h in collect_live_detail_hwnds() {
         unsafe {
             if IsWindow(h as HWND) != 0 {
                 PostMessageW(h as HWND, WM_APP_DETAIL_SYNC, 0, 0);
@@ -254,8 +246,15 @@ pub fn notify_detail_windows_config_changed(cfg: &AppConfig) {
     }
 }
 
-fn shared_detail_agent() -> ureq::Agent {
-    DETAIL_HTTP_AGENT.get_or_init(build_agent).clone()
+/// 通知所有已開啟之個股詳情子視窗：系統休眠喚醒完成，檢查螢幕邊界並強制補抓最新走勢
+pub fn notify_detail_windows_power_resume() {
+    for h in collect_live_detail_hwnds() {
+        unsafe {
+            if IsWindow(h as HWND) != 0 {
+                PostMessageW(h as HWND, WM_APP_DETAIL_POWER_RESUME, 0, 0);
+            }
+        }
+    }
 }
 
 /// 關閉所有已開啟之個股詳情子視窗（主視窗關閉時呼叫，釋放所有計時器與 GDI 資源）
@@ -630,7 +629,7 @@ impl DetailState {
         let include_ext = self.config.include_us_extended && !self.is_index;
         let hwnd_num = self.hwnd as usize;
         let alive = self.alive.clone();
-        let agent = shared_detail_agent();
+        let agent = crate::quote::build_agent();
 
         thread::spawn(move || {
             let res = fetch_intraday_chart(&agent, &item, include_ext);
@@ -1722,6 +1721,25 @@ unsafe extern "system" fn detail_wndproc(
         }
         WM_APP_DETAIL_SYNC => {
             handle_detail_sync(hwnd, &state_rc);
+            0
+        }
+        WM_APP_DETAIL_POWER_RESUME => {
+            crate::win32_util::ensure_window_and_popup_on_screen(hwnd);
+            {
+                let mut st = state_rc.borrow_mut();
+                st.reset_timer();
+                st.last_market_open = st.is_market_open_for_timer();
+                if !st.minimized {
+                    st.start_fetch_with_force(true);
+                }
+            }
+            sync_window_title(&state_rc);
+            state_rc.borrow().repaint();
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            crate::win32_util::ensure_window_and_popup_on_screen(hwnd);
+            state_rc.borrow().repaint();
             0
         }
         WM_ENABLE => {

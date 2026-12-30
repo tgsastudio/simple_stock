@@ -29,6 +29,7 @@ pub const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
 pub enum WorkerCommand {
     UpdateConfig(AppConfig),
     ForceRefresh,
+    PowerResume,
     SetMinimized(bool),
     Shutdown,
 }
@@ -128,6 +129,9 @@ struct WorkerState {
     last_us_probe: Option<Instant>,
     last_tw_probe_utc: Option<i64>,
     last_us_probe_utc: Option<i64>,
+    tw_probe_failed: bool,
+    us_probe_failed: bool,
+    agent_reset_needed: bool,
     config_gen: u64,
     last_emitted_status: Option<WorkerStatus>,
 }
@@ -157,6 +161,9 @@ impl WorkerState {
             last_us_probe: None,
             last_tw_probe_utc: None,
             last_us_probe_utc: None,
+            tw_probe_failed: false,
+            us_probe_failed: false,
+            agent_reset_needed: false,
             config_gen: 0,
             last_emitted_status: None,
         }
@@ -170,6 +177,10 @@ impl WorkerState {
             }
             WorkerCommand::ForceRefresh => {
                 self.force_refresh();
+                true
+            }
+            WorkerCommand::PowerResume => {
+                self.power_resume();
                 true
             }
             WorkerCommand::SetMinimized(is_min) => {
@@ -315,6 +326,8 @@ impl WorkerState {
                 self.tw_indices_initial_done = false;
                 self.tw_indices_attempted = false;
                 self.tw_consecutive_errors = 0;
+                self.last_tw_probe = None;
+                self.tw_probe_failed = false;
             }
             MarketFilter::UsOnly => {
                 self.us_initial_done = false;
@@ -322,12 +335,38 @@ impl WorkerState {
                 self.us_indices_attempted = false;
                 self.last_us_indices_fetch = None;
                 self.us_consecutive_errors = 0;
+                self.last_us_probe = None;
+                self.us_probe_failed = false;
             }
             MarketFilter::FxOnly => {
                 self.fx_initial_done = false;
                 self.fx_consecutive_errors = 0;
             }
         }
+    }
+
+    fn power_resume(&mut self) {
+        self.config_gen = self.config_gen.wrapping_add(1);
+        self.last_emitted_status = None;
+        self.agent_reset_needed = true;
+        self.last_tw_probe = None;
+        self.last_us_probe = None;
+        self.tw_probe_failed = false;
+        self.us_probe_failed = false;
+        self.tw_initial_done = false;
+        self.tw_indices_initial_done = false;
+        self.tw_indices_attempted = false;
+        self.last_tw_fetch = None;
+        self.tw_consecutive_errors = 0;
+        self.us_initial_done = false;
+        self.us_indices_initial_done = false;
+        self.us_indices_attempted = false;
+        self.last_us_fetch = None;
+        self.last_us_indices_fetch = None;
+        self.us_consecutive_errors = 0;
+        self.fx_initial_done = false;
+        self.last_fx_fetch = None;
+        self.fx_consecutive_errors = 0;
     }
 
     fn last_fetch_and_errors(&self) -> (Option<Instant>, u32) {
@@ -345,17 +384,20 @@ impl WorkerState {
         &mut Option<TradingPeriod>,
         &mut Option<Instant>,
         &mut Option<i64>,
+        &mut bool,
     ) {
         match market {
             Market::Tw => (
                 &mut self.tw_period,
                 &mut self.last_tw_probe,
                 &mut self.last_tw_probe_utc,
+                &mut self.tw_probe_failed,
             ),
             Market::Us => (
                 &mut self.us_period,
                 &mut self.last_us_probe,
                 &mut self.last_us_probe_utc,
+                &mut self.us_probe_failed,
             ),
         }
     }
@@ -508,9 +550,17 @@ impl WorkerState {
     }
 }
 
-/// 判斷休市探針重試間隔：若剛探測到休市時段則降頻為 15 分鐘，否則維持 60 秒
-fn probe_interval_for(is_closed_period: bool, probe_utc: Option<i64>, now_ts: i64) -> Duration {
-    if is_closed_period && probe_utc.is_some_and(|t| now_ts.saturating_sub(t) <= 1800) {
+/// 判斷休市探針重試間隔：前次探針失敗時改用 30 秒短冷卻避免鎖死，
+/// 若剛探測到休市時段則降頻為 15 分鐘，否則維持 60 秒
+fn probe_interval_for(
+    is_closed_period: bool,
+    probe_utc: Option<i64>,
+    last_probe_failed: bool,
+    now_ts: i64,
+) -> Duration {
+    if last_probe_failed {
+        Duration::from_secs(30)
+    } else if is_closed_period && probe_utc.is_some_and(|t| now_ts.saturating_sub(t) <= 1800) {
         Duration::from_secs(900)
     } else {
         Duration::from_secs(60)
@@ -540,7 +590,7 @@ fn pick_us_trading_period(
 }
 
 struct WorkerCtx<'a> {
-    agent: &'a ureq::Agent,
+    agent: ureq::Agent,
     cmd_rx: &'a Receiver<WorkerCommand>,
     evt_tx: &'a Sender<WorkerEvent>,
     shutdown: &'a AtomicBool,
@@ -550,6 +600,13 @@ struct WorkerCtx<'a> {
 impl WorkerCtx<'_> {
     fn check_shutdown_or_drain(&self, state: &mut WorkerState) -> bool {
         self.shutdown.load(Ordering::Acquire) || !state.drain_pending(self.cmd_rx, self.shutdown)
+    }
+
+    fn refresh_agent_if_needed(&mut self, state: &mut WorkerState) {
+        if state.agent_reset_needed {
+            self.agent = build_agent();
+            state.agent_reset_needed = false;
+        }
     }
 
     fn emit_updated_force(&self, state: &mut WorkerState) {
@@ -588,11 +645,12 @@ struct UsFetchOutcome {
     periods_dirty: bool,
 }
 
-fn run_worker_loop(ctx: &WorkerCtx<'_>, state: &mut WorkerState) {
+fn run_worker_loop(ctx: &mut WorkerCtx<'_>, state: &mut WorkerState) {
     loop {
         if ctx.check_shutdown_or_drain(state) {
             return;
         }
+        ctx.refresh_agent_if_needed(state);
 
         let status = current_market_status(state.config.include_us_extended);
         let interval_secs = state.config.refresh_mode.interval_secs();
@@ -600,6 +658,7 @@ fn run_worker_loop(ctx: &WorkerCtx<'_>, state: &mut WorkerState) {
         if probe_inactive_markets(ctx, state, status).is_break() {
             return;
         }
+        ctx.refresh_agent_if_needed(state);
 
         let pre_gen = state.config_gen;
         let pre_filter = state.config.market_filter;
@@ -622,7 +681,7 @@ fn run_worker_loop(ctx: &WorkerCtx<'_>, state: &mut WorkerState) {
 }
 
 fn probe_inactive_markets(
-    ctx: &WorkerCtx<'_>,
+    ctx: &mut WorkerCtx<'_>,
     state: &mut WorkerState,
     status: MarketStatus,
 ) -> ControlFlow<()> {
@@ -631,6 +690,7 @@ fn probe_inactive_markets(
     if probe_inactive_market(ctx, state, Market::Tw, status.tw_open).is_break() {
         return ControlFlow::Break(());
     }
+    ctx.refresh_agent_if_needed(state);
     probe_inactive_market(ctx, state, Market::Us, status.us_open)
 }
 
@@ -665,20 +725,24 @@ fn probe_inactive_market(
         return ControlFlow::Continue(());
     }
 
-    let (_, probe_inst, _) = state.market_period_mut(market);
+    let (_, probe_inst, _, _) = state.market_period_mut(market);
     *probe_inst = Some(Instant::now());
-    let probed = fetch_market_trading_period(ctx.agent, symbol);
+    let probed = fetch_market_trading_period(&ctx.agent, symbol);
     if ctx.check_shutdown_or_drain(state) {
         return ControlFlow::Break(());
     }
+    let agent_reset_needed = state.agent_reset_needed;
+    let (slot, _, probe_utc, probe_failed) = state.market_period_mut(market);
     if let Some(tp) = probed {
-        let (slot, _, probe_utc) = state.market_period_mut(market);
+        *probe_failed = false;
         *probe_utc = Some(Utc::now().timestamp());
         if *slot != Some(tp) {
             *slot = Some(tp);
             state.emit_market_periods(ctx.evt_tx);
             (ctx.wake_ui)();
         }
+    } else if !agent_reset_needed {
+        *probe_failed = true;
     }
     ControlFlow::Continue(())
 }
@@ -696,27 +760,31 @@ fn maybe_probe_market_period(
         Market::Tw => tp.is_tw_open(now_ts),
         Market::Us => tp.is_us_open(now_ts, include_us_extended),
     };
-    let (init_done, period, last_probe, last_probe_utc, symbol, expected_filter) = match market {
-        Market::Tw => (
-            state.tw_initial_done,
-            state.tw_period,
-            state.last_tw_probe,
-            state.last_tw_probe_utc,
-            "^TWII",
-            MarketFilter::TwOnly,
-        ),
-        Market::Us => (
-            state.us_initial_done,
-            state.us_period,
-            state.last_us_probe,
-            state.last_us_probe_utc,
-            "^GSPC",
-            MarketFilter::UsOnly,
-        ),
-    };
+    let (init_done, period, last_probe, last_probe_utc, last_probe_failed, symbol, expected_filter) =
+        match market {
+            Market::Tw => (
+                state.tw_initial_done,
+                state.tw_period,
+                state.last_tw_probe,
+                state.last_tw_probe_utc,
+                state.tw_probe_failed,
+                "^TWII",
+                MarketFilter::TwOnly,
+            ),
+            Market::Us => (
+                state.us_initial_done,
+                state.us_period,
+                state.last_us_probe,
+                state.last_us_probe_utc,
+                state.us_probe_failed,
+                "^GSPC",
+                MarketFilter::UsOnly,
+            ),
+        };
     let probe_interval = probe_interval_for(
         period.is_some_and(|tp| !is_open(tp)),
         last_probe_utc,
+        last_probe_failed,
         now_ts,
     );
     let should_probe = (!init_done || calendar_open)
@@ -728,21 +796,25 @@ fn maybe_probe_market_period(
         };
     }
 
-    let (_, probe_inst, _) = state.market_period_mut(market);
+    let (_, probe_inst, _, _) = state.market_period_mut(market);
     *probe_inst = Some(Instant::now());
-    let probed = fetch_market_trading_period(ctx.agent, symbol);
+    let probed = fetch_market_trading_period(&ctx.agent, symbol);
     if ctx.check_shutdown_or_drain(state) {
         return ProbeStep::Shutdown;
     }
 
     let mut periods_dirty = false;
     if let Some(tp) = probed {
-        let (slot, _, probe_utc) = state.market_period_mut(market);
+        let (slot, _, probe_utc, probe_failed) = state.market_period_mut(market);
+        *probe_failed = false;
         *probe_utc = Some(Utc::now().timestamp());
         if *slot != Some(tp) {
             *slot = Some(tp);
             periods_dirty = true;
         }
+    } else if state.config.market_filter == expected_filter && state.config_gen == fetch_gen {
+        let (_, _, _, probe_failed) = state.market_period_mut(market);
+        *probe_failed = true;
     }
     if state.config.market_filter != expected_filter || state.config_gen != fetch_gen {
         if periods_dirty {
@@ -837,8 +909,12 @@ fn poll_tw_market(
         .iter()
         .filter(|s| s.market == Market::Tw)
         .collect();
-    let (res, idx_map) =
-        fetch_tw_batch_with_indices_and_cancel(ctx.agent, &tw_items, want_tw_indices, ctx.shutdown);
+    let (res, idx_map) = fetch_tw_batch_with_indices_and_cancel(
+        &ctx.agent,
+        &tw_items,
+        want_tw_indices,
+        ctx.shutdown,
+    );
     if ctx.check_shutdown_or_drain(state) {
         return ControlFlow::Break(());
     }
@@ -872,6 +948,7 @@ fn apply_tw_fetch_result(
         if let Some(tp) = idx_map.get("^TWII").and_then(|q| q.trading_period) {
             state.last_tw_probe = Some(Instant::now());
             state.last_tw_probe_utc = Some(Utc::now().timestamp());
+            state.tw_probe_failed = false;
             if state.tw_period != Some(tp) {
                 state.tw_period = Some(tp);
                 state.emit_market_periods(ctx.evt_tx);
@@ -989,7 +1066,7 @@ fn poll_us_market(
     let use_extended_stocks = state.use_extended_us_stocks(us_phase_now);
 
     let (map, idx_map, err) = fetch_us_batch_with_indices_and_cancel(
-        ctx.agent,
+        &ctx.agent,
         &us_items,
         use_extended_stocks,
         should_fetch_us_indices,
@@ -1037,6 +1114,7 @@ fn apply_us_fetch_result(ctx: &WorkerCtx<'_>, state: &mut WorkerState, outcome: 
         if let Some(tp) = outcome.indices.get("^GSPC").and_then(|q| q.trading_period) {
             state.last_us_probe = Some(Instant::now());
             state.last_us_probe_utc = Some(Utc::now().timestamp());
+            state.us_probe_failed = false;
             if state.us_period != Some(tp) {
                 state.us_period = Some(tp);
                 periods_dirty = true;
@@ -1119,7 +1197,7 @@ fn poll_fx_market(ctx: &WorkerCtx<'_>, state: &mut WorkerState) -> ControlFlow<(
 
     state.emit_updating(ctx.evt_tx, &ctx.wake_ui);
     let (fx_map, fx_err) =
-        fetch_fx_quotes_with_cancel(ctx.agent, &state.config.fx_watchlist, ctx.shutdown);
+        fetch_fx_quotes_with_cancel(&ctx.agent, &state.config.fx_watchlist, ctx.shutdown);
     if ctx.check_shutdown_or_drain(state) {
         return ControlFlow::Break(());
     }
@@ -1234,16 +1312,15 @@ impl QuoteWorker {
         };
 
         thread::spawn(move || {
-            let agent = build_agent();
             let mut state = WorkerState::new(initial_config);
-            let ctx = WorkerCtx {
-                agent: &agent,
+            let mut ctx = WorkerCtx {
+                agent: build_agent(),
                 cmd_rx: &cmd_rx,
                 evt_tx: &evt_tx,
                 shutdown: &shutdown_worker,
                 wake_ui: &wake_ui,
             };
-            run_worker_loop(&ctx, &mut state);
+            run_worker_loop(&mut ctx, &mut state);
         });
 
         Self {
@@ -1372,15 +1449,15 @@ mod tests {
 
         let now_ts = 1_700_000_000;
         assert_eq!(
-            probe_interval_for(true, Some(now_ts - 60), now_ts),
+            probe_interval_for(true, Some(now_ts - 60), false, now_ts),
             Duration::from_secs(900)
         );
         assert_eq!(
-            probe_interval_for(false, Some(now_ts - 60), now_ts),
+            probe_interval_for(false, Some(now_ts - 60), false, now_ts),
             Duration::from_secs(60)
         );
         assert_eq!(
-            probe_interval_for(true, None, now_ts),
+            probe_interval_for(true, None, false, now_ts),
             Duration::from_secs(60)
         );
     }
@@ -2079,13 +2156,12 @@ mod tests {
 
     #[test]
     fn apply_fetch_results_handle_success_failure_and_index_periods() {
-        let agent = build_agent();
         let (_cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
         let shutdown = AtomicBool::new(false);
         let wake = || {};
         let ctx = WorkerCtx {
-            agent: &agent,
+            agent: build_agent(),
             cmd_rx: &cmd_rx,
             evt_tx: &evt_tx,
             shutdown: &shutdown,
@@ -2339,7 +2415,6 @@ mod tests {
     fn m1_switch_back_within_10s_settles_updating_status_for_all_tabs() {
         use crate::config::RefreshMode;
 
-        let agent = build_agent();
         let (_cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
         let shutdown = AtomicBool::new(false);
@@ -2348,7 +2423,7 @@ mod tests {
             wakes.fetch_add(1, Ordering::Relaxed);
         };
         let ctx = WorkerCtx {
-            agent: &agent,
+            agent: build_agent(),
             cmd_rx: &cmd_rx,
             evt_tx: &evt_tx,
             shutdown: &shutdown,
@@ -2515,13 +2590,12 @@ mod tests {
     fn m3_indices_failure_after_attempt_respects_smart_market_hours_when_closed() {
         use crate::config::RefreshMode;
 
-        let agent = build_agent();
         let (_cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
         let shutdown = AtomicBool::new(false);
         let wake = || {};
         let ctx = WorkerCtx {
-            agent: &agent,
+            agent: build_agent(),
             cmd_rx: &cmd_rx,
             evt_tx: &evt_tx,
             shutdown: &shutdown,
@@ -2633,5 +2707,187 @@ mod tests {
         us_st.us_indices_attempted = true;
         us_st.config.smart_market_hours = false;
         assert!(us_st.force_market_poll(Market::Us));
+    }
+
+    #[test]
+    fn probe_interval_uses_short_retry_after_failure_even_when_closed_period_recent() {
+        let now_ts = 1_700_000_000;
+        assert_eq!(
+            probe_interval_for(true, Some(now_ts - 60), true, now_ts),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            probe_interval_for(false, None, true, now_ts),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            probe_interval_for(true, Some(now_ts - 60), false, now_ts),
+            Duration::from_secs(900)
+        );
+    }
+
+    #[test]
+    fn power_resume_resets_probes_errors_and_marks_agent_and_markets_for_refresh() {
+        let mut st = WorkerState::new(AppConfig::default());
+        st.config_gen = 4;
+        st.last_emitted_status = Some(WorkerStatus::IdleClosed);
+        st.last_tw_probe = Some(Instant::now());
+        st.last_us_probe = Some(Instant::now());
+        st.tw_probe_failed = true;
+        st.us_probe_failed = true;
+        st.tw_initial_done = true;
+        st.tw_indices_initial_done = true;
+        st.tw_indices_attempted = true;
+        st.last_tw_fetch = Some(Instant::now());
+        st.tw_consecutive_errors = 3;
+        st.us_initial_done = true;
+        st.us_indices_initial_done = true;
+        st.us_indices_attempted = true;
+        st.last_us_fetch = Some(Instant::now());
+        st.last_us_indices_fetch = Some(Instant::now());
+        st.us_consecutive_errors = 2;
+        st.fx_initial_done = true;
+        st.last_fx_fetch = Some(Instant::now());
+        st.fx_consecutive_errors = 4;
+
+        assert!(st.apply_command(WorkerCommand::PowerResume));
+        assert_eq!(st.config_gen, 5);
+        assert_eq!(st.last_emitted_status, None);
+        assert!(st.agent_reset_needed);
+        assert!(st.last_tw_probe.is_none());
+        assert!(st.last_us_probe.is_none());
+        assert!(!st.tw_probe_failed);
+        assert!(!st.us_probe_failed);
+        assert!(!st.tw_initial_done);
+        assert!(!st.tw_indices_initial_done);
+        assert!(!st.tw_indices_attempted);
+        assert!(st.last_tw_fetch.is_none());
+        assert_eq!(st.tw_consecutive_errors, 0);
+        assert!(!st.us_initial_done);
+        assert!(!st.us_indices_initial_done);
+        assert!(!st.us_indices_attempted);
+        assert!(st.last_us_fetch.is_none());
+        assert!(st.last_us_indices_fetch.is_none());
+        assert_eq!(st.us_consecutive_errors, 0);
+        assert!(!st.fx_initial_done);
+        assert!(st.last_fx_fetch.is_none());
+        assert_eq!(st.fx_consecutive_errors, 0);
+    }
+
+    #[test]
+    fn force_refresh_clears_active_market_probe_cooldown() {
+        let mut cfg = AppConfig {
+            market_filter: MarketFilter::TwOnly,
+            ..Default::default()
+        };
+        let mut st = WorkerState::new(cfg.clone());
+        st.last_tw_probe = Some(Instant::now());
+        st.tw_probe_failed = true;
+        st.last_us_probe = Some(Instant::now());
+        st.us_probe_failed = true;
+
+        assert!(st.apply_command(WorkerCommand::ForceRefresh));
+        assert!(st.last_tw_probe.is_none());
+        assert!(!st.tw_probe_failed);
+        assert!(st.last_us_probe.is_some());
+        assert!(st.us_probe_failed);
+
+        cfg.market_filter = MarketFilter::UsOnly;
+        assert!(st.apply_command(WorkerCommand::UpdateConfig(cfg)));
+        assert!(st.apply_command(WorkerCommand::ForceRefresh));
+        assert!(st.last_us_probe.is_none());
+        assert!(!st.us_probe_failed);
+    }
+
+    #[test]
+    fn network_outage_backoff_and_recovery_clears_error_state() {
+        use crate::i18n::QuoteErrorKind;
+
+        let cfg = AppConfig {
+            market_filter: MarketFilter::TwOnly,
+            ..Default::default()
+        };
+        let mut st = WorkerState::new(cfg);
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let shutdown = AtomicBool::new(false);
+        let wake_ui = || {};
+        let ctx = WorkerCtx {
+            agent: build_agent(),
+            cmd_rx: &cmd_rx,
+            evt_tx: &evt_tx,
+            shutdown: &shutdown,
+            wake_ui: &wake_ui,
+        };
+
+        // 1. 模擬連續兩次網路中斷（NetworkTimeout / NetworkConnect）
+        apply_tw_fetch_result(
+            &ctx,
+            &mut st,
+            Err(QuoteError::new(QuoteErrorKind::NetworkTimeout)),
+            HashMap::new(),
+            true,
+            false,
+        );
+        assert_eq!(st.tw_consecutive_errors, 1);
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Error(e)) if e.kind == QuoteErrorKind::NetworkTimeout
+        ));
+
+        apply_tw_fetch_result(
+            &ctx,
+            &mut st,
+            Err(QuoteError::new(QuoteErrorKind::NetworkConnect)),
+            HashMap::new(),
+            true,
+            false,
+        );
+        assert_eq!(st.tw_consecutive_errors, 2);
+        assert_eq!(
+            effective_interval(30, st.tw_consecutive_errors),
+            Duration::from_secs(120)
+        );
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(WorkerEvent::Error(e)) if e.kind == QuoteErrorKind::NetworkConnect
+        ));
+
+        // 2. 模擬網路恢復並成功抓回報價 -> 連續錯誤歸零、送出 QuotesUpdated 與 Status(Updated)
+        let mut recovered = HashMap::new();
+        recovered.insert(
+            "TW:2330".to_string(),
+            QuoteData {
+                symbol: "2330".into(),
+                display_name: "台積電".into(),
+                market: Market::Tw,
+                price: 1000.0,
+                prev_close: 990.0,
+                change: 10.0,
+                change_percent: 1.01,
+                open: Some(995.0),
+                high: Some(1005.0),
+                low: Some(992.0),
+                volume: Some(12345),
+                updated_at: "12:00:00".into(),
+                source: "Mock",
+                trading_period: None,
+                intraday_points: Vec::new(),
+            },
+        );
+        apply_tw_fetch_result(&ctx, &mut st, Ok(recovered), HashMap::new(), true, false);
+        assert_eq!(st.tw_consecutive_errors, 0);
+        assert_eq!(st.last_emitted_status, Some(WorkerStatus::Updated));
+        let mut saw_quotes = false;
+        let mut saw_updated = false;
+        while let Ok(evt) = evt_rx.try_recv() {
+            match evt {
+                WorkerEvent::QuotesUpdated(m) if m.contains_key("TW:2330") => saw_quotes = true,
+                WorkerEvent::Status(WorkerStatus::Updated) => saw_updated = true,
+                _ => {}
+            }
+        }
+        assert!(saw_quotes, "network recovery must emit QuotesUpdated");
+        assert!(saw_updated, "network recovery must emit Status(Updated)");
     }
 }
